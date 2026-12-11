@@ -1,0 +1,50 @@
+name: Build soraka.tv APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      live_url:
+        description: 'Live soraka.tv web URL to sync inside the APK'
+        required: false
+        default: 'https://ais-pre-gjqjnr2cthboeumec65nxa-247232385673.asia-northeast1.run.app'
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout soraka.tv APK project
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Debug & Release APKs
+        run: |
+          LIVE_URL="${{ github.event.inputs.live_url || 'https://ais-pre-gjqjnr2cthboeumec65nxa-247232385673.asia-northeast1.run.app' }}"
+          gradle assembleDebug assembleRelease -PSORAKA_LIVE_URL="$LIVE_URL"
+
+      - name: Upload soraka.tv Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: soraka.tv-debug-apk
+          path: 'app/build/outputs/apk/debug/*.apk'
+
+      - name: Upload soraka.tv Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: soraka.tv-release-apk
+          path: 'app/build/outputs/apk/release/*.apk'

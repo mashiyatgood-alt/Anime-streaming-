@@ -1,0 +1,6 @@
+{
+  "name": "soraka.tv",
+  "description": "Minimalist dark-themed anime, donghua, manga, manhwa, and manhua streaming platform with universal worldwide search, multi-language audio/subtitles, and personalized progress bookmarks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

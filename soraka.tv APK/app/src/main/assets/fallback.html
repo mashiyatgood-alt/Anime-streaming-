@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>soraka.tv · Connection & Recovery</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: radial-gradient(circle at 80% 10%, rgba(217, 70, 239, 0.22), transparent 45%),
+          radial-gradient(circle at 15% 85%, rgba(124, 58, 237, 0.2), transparent 45%),
+          #050508;
+        color: #f4f5f7;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+      }
+      .card {
+        width: 100%;
+        max-width: 460px;
+        background: rgba(14, 11, 22, 0.94);
+        border: 1px solid rgba(168, 85, 247, 0.35);
+        border-radius: 24px;
+        padding: 24px;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.85);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 16px;
+      }
+      .logo {
+        width: 44px;
+        height: 44px;
+        border-radius: 14px;
+        background: linear-gradient(135deg, #d946ef, #7c3aed);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 900;
+        font-size: 20px;
+        color: #fff;
+        box-shadow: 0 0 24px rgba(168, 85, 247, 0.55);
+      }
+      .title {
+        font-size: 20px;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+      }
+      .sub {
+        font-size: 12px;
+        color: #c084fc;
+        font-weight: 600;
+      }
+      .status-box {
+        background: rgba(5, 5, 8, 0.85);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 14px;
+        padding: 14px;
+        margin-bottom: 18px;
+        font-size: 13px;
+        line-height: 1.5;
+        color: #cbd0da;
+      }
+      .status-badge {
+        display: inline-block;
+        font-size: 11px;
+        font-weight: 700;
+        color: #f0abfc;
+        background: rgba(168, 85, 247, 0.18);
+        border: 1px solid rgba(168, 85, 247, 0.35);
+        padding: 3px 9px;
+        border-radius: 8px;
+        margin-bottom: 8px;
+      }
+      .actions {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      button {
+        width: 100%;
+        min-height: 46px;
+        border-radius: 13px;
+        border: 1px solid rgba(168, 85, 247, 0.35);
+        font-size: 14px;
+        font-weight: 700;
+        cursor: pointer;
+        padding: 12px 16px;
+        transition: transform 0.15s ease, opacity 0.15s ease;
+      }
+      button:active {
+        transform: scale(0.98);
+      }
+      .btn-primary {
+        background: linear-gradient(135deg, #d946ef, #7c3aed);
+        color: #fff;
+        border: none;
+        box-shadow: 0 8px 24px rgba(168, 85, 247, 0.4);
+      }
+      .btn-secondary {
+        background: #171226;
+        color: #f4f5f7;
+      }
+      .btn-ghost {
+        background: rgba(255, 255, 255, 0.04);
+        color: #cbd0da;
+        border-color: rgba(255, 255, 255, 0.12);
+      }
+      .divider {
+        margin: 18px 0 14px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        padding-top: 14px;
+      }
+      label {
+        display: block;
+        font-size: 12px;
+        font-weight: 700;
+        color: #e9d5ff;
+        margin-bottom: 6px;
+      }
+      .url-row {
+        display: flex;
+        gap: 8px;
+      }
+      input {
+        flex: 1;
+        min-width: 0;
+        height: 44px;
+        border-radius: 12px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: #050508;
+        color: #fff;
+        padding: 0 12px;
+        font-size: 13px;
+      }
+      .url-row button {
+        width: auto;
+        min-width: 88px;
+      }
+      .hint {
+        margin-top: 10px;
+        font-size: 11px;
+        color: #9ba1ae;
+        line-height: 1.45;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="brand">
+        <div class="logo">S</div>
+        <div>
+          <div class="title">soraka.tv</div>
+          <div class="sub">Android Live App · Server &amp; Offline Launcher</div>
+        </div>
+      </div>
+
+      <div class="status-box">
+        <div class="status-badge" id="statusBadge">Connection Needed</div>
+        <div id="statusText">
+          Unable to reach the live soraka.tv server automatically. You can connect via Google Sign-In on the preview server, retry, or enter your deployed server URL below.
+        </div>
+      </div>
+
+      <div class="actions">
+        <button class="btn-primary" type="button" onclick="connectDev()">
+          Sign In &amp; Open App (Dev Server)
+        </button>
+        <button class="btn-secondary" type="button" onclick="retryLive()">
+          Retry Live Server
+        </button>
+        <button class="btn-ghost" type="button" onclick="openBrowser()">
+          Open in Chrome Browser
+        </button>
+      </div>
+
+      <div class="divider">
+        <label for="customUrl">Custom Live Server URL (Optional)</label>
+        <div class="url-row">
+          <input
+            id="customUrl"
+            type="url"
+            placeholder="https://your-soraka-url.run.app"
+            autocomplete="url"
+          />
+          <button class="btn-secondary" type="button" onclick="saveCustom()">Connect</button>
+        </div>
+        <div class="hint">
+          Tip: If the shared link shows HTTP 503, publish/share the app in AI Studio or sign in once using the Dev Server button above. Saved offline manga chapters stay cached on your device.
+        </div>
+      </div>
+    </main>
+
+    <script>
+      (function () {
+        var params = new URLSearchParams(window.location.search);
+        var reason = params.get('reason');
+        var code = params.get('code');
+        var badge = document.getElementById('statusBadge');
+        var text = document.getElementById('statusText');
+        if (code && Number(code) === 503) {
+          badge.textContent = 'Server HTTP 503 · App Not Published';
+          text.textContent =
+            'The public preview server returned HTTP 503 (Service Unavailable). Tap "Sign In & Open App (Dev Server)" below to log in with Google and use soraka.tv right away, or publish/share the app.';
+        } else if (reason) {
+          badge.textContent = code ? 'HTTP ' + code : 'Offline / Unreachable';
+          text.textContent = reason;
+        }
+        try {
+          if (window.SorakaAndroid && window.SorakaAndroid.getCustomUrl) {
+            var saved = window.SorakaAndroid.getCustomUrl();
+            if (saved) document.getElementById('customUrl').value = saved;
+          }
+        } catch (e) {}
+      })();
+
+      function retryLive() {
+        if (window.SorakaAndroid) window.SorakaAndroid.retryLive();
+      }
+      function connectDev() {
+        if (window.SorakaAndroid) window.SorakaAndroid.connectDevServer();
+      }
+      function openBrowser() {
+        if (window.SorakaAndroid) window.SorakaAndroid.openExternal();
+      }
+      function saveCustom() {
+        var val = (document.getElementById('customUrl').value || '').trim();
+        if (!val) {
+          if (window.SorakaAndroid) window.SorakaAndroid.clearCustomUrl();
+          return;
+        }
+        if (window.SorakaAndroid) window.SorakaAndroid.saveCustomUrl(val);
+      }
+    </script>
+  </body>
+</html>

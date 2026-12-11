@@ -1,0 +1,346 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Publicly non-sensitive display profile and streaming preferences for a soraka.tv user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "preferredAudio": {
+          "type": "string",
+          "enum": ["Japanese", "English", "Bangla", "Hindi", "Mandarin", "Korean", "Spanish"]
+        },
+        "preferredSubtitle": {
+          "type": "string",
+          "enum": ["English", "Bangla", "Japanese", "Spanish", "French", "Off"]
+        },
+        "preferredResolution": {
+          "type": "string",
+          "enum": ["Auto", "2160p", "1080p", "720p", "480p"]
+        },
+        "favoriteGenres": {
+          "type": "array",
+          "description": "Up to 12 preferred genres for personalized recommendations."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "preferredAudio",
+        "preferredSubtitle",
+        "preferredResolution",
+        "favoriteGenres",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document storing the user's email address strictly accessible to the owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "LibraryItem": {
+      "title": "LibraryItem",
+      "description": "User watchlist, favorite, or liked anime/manga/manhwa entry.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mediaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["Anime", "Manga", "Manhwa", "Manhua", "Donghua", "Movie"]
+        },
+        "origin": {
+          "type": "string",
+          "enum": ["Japanese", "Chinese", "Korean", "English", "Global"]
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "genres": {
+          "type": "array",
+          "description": "Up to 8 genre labels."
+        },
+        "watchlistStatus": {
+          "type": "string",
+          "enum": ["Watching", "Plan to Watch", "Completed", "On Hold", "None"]
+        },
+        "isFavorite": {
+          "type": "boolean"
+        },
+        "isLiked": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "mediaId",
+        "title",
+        "mediaType",
+        "origin",
+        "coverUrl",
+        "genres",
+        "watchlistStatus",
+        "isFavorite",
+        "isLiked",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProgressBookmark": {
+      "title": "ProgressBookmark",
+      "description": "Viewing or reading progress bookmark tracking episode/timestamp or chapter/page.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mediaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["Anime", "Manga", "Manhwa", "Manhua", "Donghua", "Movie"]
+        },
+        "origin": {
+          "type": "string",
+          "enum": ["Japanese", "Chinese", "Korean", "English", "Global"]
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "genres": {
+          "type": "array",
+          "description": "Up to 8 genre labels."
+        },
+        "episodeNumber": {
+          "type": "number"
+        },
+        "totalEpisodes": {
+          "type": "number"
+        },
+        "timestampSeconds": {
+          "type": "number"
+        },
+        "durationSeconds": {
+          "type": "number"
+        },
+        "chapterNumber": {
+          "type": "number"
+        },
+        "pageNumber": {
+          "type": "number"
+        },
+        "totalPages": {
+          "type": "number"
+        },
+        "percentComplete": {
+          "type": "number"
+        },
+        "bookmarkNote": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "mediaId",
+        "title",
+        "mediaType",
+        "origin",
+        "coverUrl",
+        "genres",
+        "episodeNumber",
+        "totalEpisodes",
+        "timestampSeconds",
+        "durationSeconds",
+        "chapterNumber",
+        "pageNumber",
+        "totalPages",
+        "percentComplete",
+        "bookmarkNote",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MediaReview": {
+      "title": "MediaReview",
+      "description": "User rating, review, and comment on an anime, manga, or manhwa title.",
+      "type": "object",
+      "properties": {
+        "reviewId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mediaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "authorPhoto": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "rating": {
+          "type": "number"
+        },
+        "comment": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        "spoiler": {
+          "type": "boolean"
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "reviewId",
+        "mediaId",
+        "userId",
+        "authorName",
+        "authorPhoto",
+        "rating",
+        "comment",
+        "spoiler",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "User public display profile and playback preferences (no PII)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated user PII (email) strictly restricted to the owning user."
+    },
+    "/users/{userId}/library/{mediaId}": {
+      "schema": { "$ref": "#/entities/LibraryItem" },
+      "description": "User personal library: watchlist status, favorites, and likes."
+    },
+    "/users/{userId}/progress/{mediaId}": {
+      "schema": { "$ref": "#/entities/ProgressBookmark" },
+      "description": "User viewing and reading progress bookmarks for resume & recommendations."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/MediaReview" },
+      "description": "Community ratings, reviews, and comments on media titles."
+    }
+  }
+}

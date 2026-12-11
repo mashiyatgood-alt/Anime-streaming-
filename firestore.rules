@@ -1,0 +1,275 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUrlOrEmpty(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidStringList(arr, maxItems) {
+      return arr is list && arr.size() <= maxItems && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 48));
+    }
+
+    function isValidMediaType(val) {
+      return val in ['Anime', 'Manga', 'Manhwa', 'Manhua', 'Donghua', 'Movie'];
+    }
+
+    function isValidOrigin(val) {
+      return val in ['Japanese', 'Chinese', 'Korean', 'English', 'Global'];
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserPublicProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'preferredAudio', 'preferredSubtitle',
+          'preferredResolution', 'favoriteGenres', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'photoUrl', 'preferredAudio', 'preferredSubtitle',
+          'preferredResolution', 'favoriteGenres', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && (!('photoUrl' in data) || isValidUrlOrEmpty(data.photoUrl, 500))
+        && data.preferredAudio in ['Japanese', 'English', 'Bangla', 'Hindi', 'Mandarin', 'Korean', 'Spanish']
+        && data.preferredSubtitle in ['English', 'Bangla', 'Japanese', 'Spanish', 'French', 'Off']
+        && data.preferredResolution in ['Auto', '2160p', '1080p', '720p', '480p']
+        && isValidStringList(data.favoriteGenres, 12)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLibraryItem(data, userId, mediaId) {
+      return data.keys().hasAll([
+          'userId', 'mediaId', 'title', 'mediaType', 'origin', 'coverUrl',
+          'genres', 'watchlistStatus', 'isFavorite', 'isLiked', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'mediaId', 'title', 'mediaType', 'origin', 'coverUrl',
+          'genres', 'watchlistStatus', 'isFavorite', 'isLiked', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.mediaId)
+        && data.mediaId == mediaId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && isValidMediaType(data.mediaType)
+        && isValidOrigin(data.origin)
+        && isValidUrlOrEmpty(data.coverUrl, 600)
+        && isValidStringList(data.genres, 8)
+        && data.watchlistStatus in ['Watching', 'Plan to Watch', 'Completed', 'On Hold', 'None']
+        && data.isFavorite is bool
+        && data.isLiked is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProgressBookmark(data, userId, mediaId) {
+      return data.keys().hasAll([
+          'userId', 'mediaId', 'title', 'mediaType', 'origin', 'coverUrl', 'genres',
+          'episodeNumber', 'totalEpisodes', 'timestampSeconds', 'durationSeconds',
+          'chapterNumber', 'pageNumber', 'totalPages', 'percentComplete',
+          'bookmarkNote', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'mediaId', 'title', 'mediaType', 'origin', 'coverUrl', 'genres',
+          'episodeNumber', 'totalEpisodes', 'timestampSeconds', 'durationSeconds',
+          'chapterNumber', 'pageNumber', 'totalPages', 'percentComplete',
+          'bookmarkNote', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.mediaId)
+        && data.mediaId == mediaId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && isValidMediaType(data.mediaType)
+        && isValidOrigin(data.origin)
+        && isValidUrlOrEmpty(data.coverUrl, 600)
+        && isValidStringList(data.genres, 8)
+        && data.episodeNumber is number && data.episodeNumber >= 0 && data.episodeNumber <= 5000
+        && data.totalEpisodes is number && data.totalEpisodes >= 0 && data.totalEpisodes <= 5000
+        && data.timestampSeconds is number && data.timestampSeconds >= 0 && data.timestampSeconds <= 86400
+        && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+        && data.chapterNumber is number && data.chapterNumber >= 0 && data.chapterNumber <= 10000
+        && data.pageNumber is number && data.pageNumber >= 0 && data.pageNumber <= 500
+        && data.totalPages is number && data.totalPages >= 0 && data.totalPages <= 500
+        && data.percentComplete is number && data.percentComplete >= 0 && data.percentComplete <= 100
+        && data.bookmarkNote is string && data.bookmarkNote.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaReview(data, reviewId) {
+      return data.keys().hasAll([
+          'reviewId', 'mediaId', 'userId', 'authorName', 'authorPhoto',
+          'rating', 'comment', 'spoiler', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'reviewId', 'mediaId', 'userId', 'authorName', 'authorPhoto',
+          'rating', 'comment', 'spoiler', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.reviewId)
+        && data.reviewId == reviewId
+        && isValidId(data.mediaId)
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80
+        && isValidUrlOrEmpty(data.authorPhoto, 500)
+        && data.rating is number && data.rating >= 1 && data.rating <= 10
+        && data.comment is string && data.comment.size() >= 1 && data.comment.size() <= 1200
+        && data.spoiler is bool
+        && data.isPublic is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Collection Rules
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserPublicProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserPublicProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'photoUrl', 'preferredAudio', 'preferredSubtitle',
+          'preferredResolution', 'favoriteGenres', 'updatedAt'
+        ]);
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && docId == 'info' && isOwner(userId);
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isOwner(userId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isOwner(userId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /library/{mediaId} {
+        allow get: if isValidId(userId) && isValidId(mediaId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(mediaId)
+          && isOwner(userId)
+          && isValidLibraryItem(incoming(), userId, mediaId);
+        allow update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(mediaId)
+          && isOwner(userId)
+          && isValidLibraryItem(incoming(), userId, mediaId);
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(mediaId) && isOwner(userId);
+      }
+
+      match /progress/{mediaId} {
+        allow get: if isValidId(userId) && isValidId(mediaId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(mediaId)
+          && isOwner(userId)
+          && isValidProgressBookmark(incoming(), userId, mediaId);
+        allow update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(mediaId)
+          && isOwner(userId)
+          && isValidProgressBookmark(incoming(), userId, mediaId);
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(mediaId) && isOwner(userId);
+      }
+    }
+
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && (existing().isPublic == true || (isSignedIn() && existing().userId == request.auth.uid));
+      allow list: if resource.data.isPublic == true;
+      allow create: if isVerifiedUser()
+        && isValidId(reviewId)
+        && isValidMediaReview(incoming(), reviewId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(reviewId)
+        && existing().userId == request.auth.uid
+        && isValidMediaReview(incoming(), reviewId)
+        && incoming().reviewId == existing().reviewId
+        && incoming().mediaId == existing().mediaId
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'authorName', 'authorPhoto', 'rating', 'comment', 'spoiler', 'isPublic', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser()
+        && isValidId(reviewId)
+        && existing().userId == request.auth.uid;
+    }
+  }
+}
