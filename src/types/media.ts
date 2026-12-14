@@ -22,7 +22,14 @@ export type WatchlistStatus = 'Watching' | 'Plan to Watch' | 'Completed' | 'On H
 
 export type SearchMode = 'normal' | 'universal';
 
-export type SankaProvider = 'otakudesu' | 'samehadaku' | 'donghua' | 'animestream' | 'animeheaven';
+export type SankaProvider =
+  | 'otakudesu'
+  | 'samehadaku'
+  | 'donghua'
+  | 'animestream'
+  | 'animeheaven'
+  | 'oploverz'
+  | 'animexin';
 
 export interface Episode {
   number: number;
@@ -85,6 +92,8 @@ export interface MediaItem {
   latestReleaseDate?: string;
   otakudesuUrl?: string;
   malId?: number;
+  isAdult?: boolean;
+  contentRating?: 'safe' | 'suggestive' | 'adult';
   featuredMusic?: {
     openings: string[];
     endings: string[];
@@ -92,6 +101,8 @@ export interface MediaItem {
 }
 
 export type SubscriptionTier = 'free' | 'vip' | 'ultimate';
+
+export type UserRole = 'super_admin' | 'admin' | 'moderator' | 'staff' | 'member';
 
 export interface UserSubscription {
   tier: SubscriptionTier;

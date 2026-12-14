@@ -1,0 +1,111 @@
+{
+  "users": {
+    "mashiyatcat@gmail.com": {
+      "email": "mashiyatcat@gmail.com",
+      "displayName": "Verify Otaku",
+      "tier": "ultimate",
+      "status": "whitelisted",
+      "lastSeenMs": 1797238794782,
+      "note": "Root Super Admin",
+      "role": "super_admin"
+    },
+    "mashiyatuse@gmail.com": {
+      "email": "mashiyatuse@gmail.com",
+      "displayName": "Mashiyat",
+      "tier": "ultimate",
+      "status": "whitelisted",
+      "role": "super_admin",
+      "lastSeenMs": 1797152525275,
+      "note": "Verified Super Admin"
+    },
+    "tanvir@soraka.test": {
+      "email": "tanvir@soraka.test",
+      "displayName": "Tanvir",
+      "tier": "free",
+      "status": "active",
+      "lastSeenMs": 1797063451762
+    },
+    "viewer.test@example.com": {
+      "email": "viewer.test@example.com",
+      "displayName": "Test Viewer",
+      "tier": "free",
+      "status": "active",
+      "lastSeenMs": 1797065590118
+    },
+    "viewer2@example.com": {
+      "email": "viewer2@example.com",
+      "displayName": "Viewer Two",
+      "tier": "free",
+      "status": "active",
+      "lastSeenMs": 1797065776386
+    },
+    "viewer.subtest@example.com": {
+      "email": "viewer.subtest@example.com",
+      "displayName": "Sub Tester",
+      "tier": "free",
+      "status": "active",
+      "lastSeenMs": 1797068299879
+    },
+    "live.tester@example.com": {
+      "email": "live.tester@example.com",
+      "displayName": "Live Test Viewer",
+      "tier": "vip",
+      "status": "active",
+      "role": "moderator",
+      "lastSeenMs": 1797149296893
+    },
+    "normal.viewer@example.com": {
+      "email": "normal.viewer@example.com",
+      "displayName": "Normal Viewer",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797149302975
+    },
+    "tester@soraka.tv": {
+      "email": "tester@soraka.tv",
+      "displayName": "Soraka Verifier",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797156231182
+    },
+    "qa@soraka.tv": {
+      "email": "qa@soraka.tv",
+      "displayName": "QA Legend",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797236425977
+    },
+    "verify@soraka.tv": {
+      "email": "verify@soraka.tv",
+      "displayName": "Verify Otaku",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797238673472
+    }
+  },
+  "payments": [],
+  "adConfig": {
+    "enabled": true,
+    "vipSkipsAds": false,
+    "countdownSeconds": 12,
+    "ecpmUsd": 4.5,
+    "adsensePublisherId": "",
+    "adsenseSlotId": "",
+    "directAdUrl": "",
+    "sponsorTitle": "soraka.tv Creator Studio & Partner Network",
+    "sponsorDescription": "Watch this short partner showcase to unlock premium Discord-style UI themes, animated avatar rings, and custom badges free.",
+    "sponsorCtaText": "Visit Official Partner",
+    "sponsorCtaUrl": ""
+  },
+  "adStats": {
+    "totalImpressions": 0,
+    "totalCompletedViews": 0,
+    "totalUnlocks": 0,
+    "lastUpdatedMs": 1797063410303
+  },
+  "customizations": {}
+}

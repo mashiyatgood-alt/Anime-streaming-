@@ -1,6 +1,8 @@
 package tv.soraka.app
 
+import android.accounts.AccountManager
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
@@ -20,6 +22,8 @@ import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -33,6 +37,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.Keep
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
@@ -40,6 +45,12 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -56,6 +67,7 @@ class MainActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val probeExecutor = Executors.newSingleThreadExecutor()
+    private lateinit var localServer: SorakaLocalServer
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -63,6 +75,31 @@ class MainActivity : AppCompatActivity() {
     private var activeUrl: String = BuildConfig.SORAKA_LIVE_URL
     private var splashHidden = false
     private var fallbackScreenShown = false
+    @Volatile
+    private var standaloneInterceptActive = false
+    private val standaloneOriginHost: String by lazy {
+        runCatching { Uri.parse(BuildConfig.SORAKA_LIVE_URL).host.orEmpty().lowercase() }
+            .getOrDefault("")
+    }
+
+    private val googleAccountPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode == Activity.RESULT_OK) {
+                val chosenEmail = result.data
+                    ?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+                    .orEmpty()
+                    .trim()
+                if (chosenEmail.contains("@")) {
+                    val derivedName = chosenEmail.substringBefore("@")
+                    prefs().edit()
+                        .putString("device_google_email", chosenEmail)
+                        .putString("device_google_name", derivedName)
+                        .putBoolean("device_google_optout", false)
+                        .apply()
+                    deliverDeviceGoogleAccountToWeb(chosenEmail, derivedName)
+                }
+            }
+        }
 
     private val splashOptionsRunnable = Runnable {
         if (!splashHidden && !isFinishing) {
@@ -121,6 +158,10 @@ class MainActivity : AppCompatActivity() {
                 swipeRefresh.isRefreshing = false
             }
         }
+
+        localServer = SorakaLocalServer(applicationContext, 47821)
+        localServer.start()
+        installServiceWorkerInterceptor()
 
         configureWebView(webView)
         registerBackNavigation()
@@ -224,12 +265,144 @@ class MainActivity : AppCompatActivity() {
         return raw.contains("SID") || raw.contains("auth") || raw.contains("__")
     }
 
+    private fun buildCleanUserAgent(rawUa: String, appendAppTag: Boolean): String {
+        val cleaned = rawUa
+            .replace("; wv", "")
+            .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+        return if (appendAppTag) {
+            "$cleaned SorakaTV-Android/${BuildConfig.VERSION_NAME}"
+        } else {
+            cleaned
+        }
+    }
+
+    private fun installServiceWorkerInterceptor() {
+        runCatching {
+            ServiceWorkerController.getInstance().setServiceWorkerClient(
+                object : ServiceWorkerClient() {
+                    override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                        return interceptStandaloneRequest(request)
+                    }
+                }
+            )
+        }
+    }
+
+    private class AutoDisconnectInputStream(
+        input: InputStream,
+        private val conn: HttpURLConnection
+    ) : FilterInputStream(input) {
+        override fun close() {
+            try {
+                super.close()
+            } finally {
+                runCatching { conn.disconnect() }
+            }
+        }
+    }
+
+    private fun interceptStandaloneRequest(request: WebResourceRequest?): WebResourceResponse? {
+        if (!standaloneInterceptActive || request == null) return null
+        val uri = request.url ?: return null
+        val host = uri.host.orEmpty().lowercase()
+        if (host.isEmpty() || host != standaloneOriginHost) return null
+
+        val method = request.method.orEmpty().uppercase()
+        if (method != "GET" && method != "HEAD") return null
+
+        val encodedPath = uri.encodedPath.orEmpty().ifEmpty { "/" }
+        val encodedQuery = uri.encodedQuery?.let { "?$it" }.orEmpty()
+        val localTarget = "http://127.0.0.1:${localServer.port}$encodedPath$encodedQuery"
+
+        return try {
+            val conn = (URL(localTarget).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 15000
+                readTimeout = 30000
+                instanceFollowRedirects = false
+                request.requestHeaders?.forEach { (k, v) ->
+                    val lk = k.lowercase()
+                    if (lk == "range" || lk == "accept" || lk == "if-none-match" || lk == "if-modified-since") {
+                        setRequestProperty(k, v)
+                    }
+                }
+            }
+            val statusCode = conn.responseCode
+            val reasonPhrase = conn.responseMessage?.takeIf { it.isNotBlank() } ?: when (statusCode) {
+                200 -> "OK"
+                204 -> "No Content"
+                206 -> "Partial Content"
+                400 -> "Bad Request"
+                404 -> "Not Found"
+                else -> "Error"
+            }
+
+            val rawCt = conn.contentType ?: "application/octet-stream"
+            val mimeType = rawCt.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
+            val charsetMatch = Regex("charset=([^;\\s]+)", RegexOption.IGNORE_CASE).find(rawCt)
+            val encoding = charsetMatch?.groupValues?.getOrNull(1)?.trim()
+                ?: if (mimeType.startsWith("text/") || mimeType.contains("javascript") || mimeType.contains("json") || mimeType.contains("xml")) {
+                    "utf-8"
+                } else {
+                    null
+                }
+
+            val respHeaders = LinkedHashMap<String, String>()
+            conn.headerFields?.forEach { (k, vals) ->
+                if (!k.isNullOrBlank() && !vals.isNullOrEmpty()) {
+                    val lk = k.lowercase()
+                    if (lk != "content-type" && lk != "transfer-encoding" && lk != "connection") {
+                        respHeaders[k] = vals.joinToString(", ")
+                    }
+                }
+            }
+            respHeaders["Access-Control-Allow-Origin"] = BuildConfig.SORAKA_LIVE_URL.trimEnd('/')
+            respHeaders["Access-Control-Allow-Credentials"] = "true"
+
+            val rawStream = if (method == "HEAD") {
+                runCatching { conn.disconnect() }
+                ByteArrayInputStream(ByteArray(0))
+            } else {
+                val baseStream = if (statusCode in 200..399) {
+                    conn.inputStream
+                } else {
+                    conn.errorStream ?: ByteArrayInputStream(ByteArray(0))
+                }
+                AutoDisconnectInputStream(baseStream, conn)
+            }
+
+            WebResourceResponse(
+                mimeType,
+                encoding,
+                statusCode,
+                reasonPhrase,
+                respHeaders,
+                rawStream
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun launchStandaloneApp(statusMessage: String = "Opening soraka.tv...") {
+        fallbackScreenShown = false
+        standaloneInterceptActive = true
+        // Serve the bundled app under the Firebase-authorized HTTPS origin so Google Sign-In
+        // and Firestore work with zero auth/unauthorized-domain errors.
+        val authorizedOrigin = BuildConfig.SORAKA_LIVE_URL.trimEnd('/') + "/"
+        activeUrl = authorizedOrigin
+        webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
+        showSplash(statusMessage)
+        webView.loadUrl(authorizedOrigin)
+    }
+
     private fun probeAndConnect(primaryUrl: String) {
         fallbackScreenShown = false
+        val savedCustom = getSavedCustomUrl()
         if (!isOnline()) {
-            showSplash("Offline mode — opening cached content...")
-            webView.settings.cacheMode = WebSettings.LOAD_CACHE_ONLY
-            webView.loadUrl(primaryUrl)
+            launchStandaloneApp("Offline mode — opening soraka.tv...")
             return
         }
 
@@ -239,35 +412,24 @@ class MainActivity : AppCompatActivity() {
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 if (ok) {
+                    standaloneInterceptActive = false
                     activeUrl = primaryUrl
                     webView.loadUrl(primaryUrl)
                     return@post
                 }
 
-                // If primary (e.g. ais-pre) returned HTTP 503 / >=400, check whether user already has a dev session cookie
-                if (primaryUrl == BuildConfig.SORAKA_LIVE_URL && hasDevSessionCookies()) {
-                    activeUrl = BuildConfig.SORAKA_FALLBACK_URL
-                    splashStatusText.text = "Switching to your signed-in dev session..."
-                    webView.loadUrl(activeUrl)
+                // If the user explicitly configured a custom server URL that failed, show connection switcher
+                if (savedCustom.isNotBlank() && primaryUrl == savedCustom) {
+                    standaloneInterceptActive = false
+                    showFallbackPage(
+                        code = if (code > 0) code else null,
+                        reason = "Saved custom server ($primaryUrl) is unavailable. Switch to the built-in app or update your URL."
+                    )
                     return@post
                 }
 
-                if (code == 503) {
-                    showFallbackPage(
-                        code = 503,
-                        reason = "Live share server returned HTTP 503 (app is not published yet). Tap Sign In & Open App below or enter a published URL."
-                    )
-                } else if (code >= 400) {
-                    showFallbackPage(
-                        code = code,
-                        reason = "Server responded with HTTP $code. You can retry, sign in on the dev server, or set a custom URL."
-                    )
-                } else {
-                    showFallbackPage(
-                        code = null,
-                        reason = "Could not reach server. Check your internet connection or switch servers below."
-                    )
-                }
+                // Remote public preview returned 503/unreachable -> launch built-in standalone soraka.tv app seamlessly on authorized HTTPS origin!
+                launchStandaloneApp("Opening soraka.tv...")
             }
         }
     }
@@ -292,14 +454,21 @@ class MainActivity : AppCompatActivity() {
             useWideViewPort = true
             loadWithOverviewMode = true
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            // Strip "; wv" so Google Sign-In works cleanly inside the app without disallowed_useragent
-            val cleanUa = userAgentString.replace("; wv", "")
-            userAgentString = "$cleanUa SorakaTV-Android/${BuildConfig.VERSION_NAME}"
+            // Pure Chrome Mobile UA (no "; wv", no "Version/4.0", no custom tag) so Google OAuth works cleanly
+            userAgentString = buildCleanUserAgent(userAgentString, appendAppTag = false)
         }
+        suppressRequestedWithHeader(target.settings)
 
         target.addJavascriptInterface(SorakaBridge(), "SorakaAndroid")
 
         target.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                return interceptStandaloneRequest(request) ?: super.shouldInterceptRequest(view, request)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 progressBar.visibility = View.VISIBLE
                 if (url?.startsWith("file:///android_asset/") == true) {
@@ -333,11 +502,8 @@ class MainActivity : AppCompatActivity() {
                 ) { raw ->
                     val cleaned = raw.orEmpty().trim('"')
                     if (cleaned.startsWith("EMPTY:")) {
-                        if (activeUrl == BuildConfig.SORAKA_LIVE_URL && isOnline()) {
-                            showFallbackPage(
-                                code = 503,
-                                reason = "Live server returned an empty or 503 response. Use Dev Server Sign-In or set a live URL."
-                            )
+                        if (!standaloneInterceptActive) {
+                            launchStandaloneApp("Opening soraka.tv...")
                         } else {
                             hideSplash()
                         }
@@ -357,6 +523,8 @@ class MainActivity : AppCompatActivity() {
                 val host = uri.host.orEmpty().lowercase()
                 val customHost = runCatching { Uri.parse(getSavedCustomUrl()).host?.lowercase() }.getOrNull()
                 val isAppHost =
+                    host == "localhost" ||
+                    host == "127.0.0.1" ||
                     host.contains("run.app") ||
                     host.contains("soraka.tv") ||
                     host.contains("firebaseapp.com") ||
@@ -385,15 +553,8 @@ class MainActivity : AppCompatActivity() {
             ) {
                 if (request?.isForMainFrame == true) {
                     val status = errorResponse?.statusCode ?: 500
-                    if (status >= 500 || status == 404) {
-                        showFallbackPage(
-                            code = status,
-                            reason = if (status == 503) {
-                                "Shared preview server returned HTTP 503 (Service Unavailable). Publish the app or sign in via the Dev Server below."
-                            } else {
-                                "Server returned HTTP $status. Please retry or switch servers."
-                            }
-                        )
+                    if ((status >= 500 || status == 404) && !standaloneInterceptActive) {
+                        launchStandaloneApp("Opening soraka.tv...")
                     }
                 }
             }
@@ -406,16 +567,13 @@ class MainActivity : AppCompatActivity() {
                 if (request?.isForMainFrame == true) {
                     progressBar.visibility = View.GONE
                     swipeRefresh.isRefreshing = false
-                    if (!isOnline()) {
-                        showFallbackPage(
-                            code = null,
-                            reason = "You are currently offline and this page isn't cached yet."
-                        )
+                    if (!standaloneInterceptActive) {
+                        launchStandaloneApp("Opening soraka.tv...")
                     } else {
                         val desc = error?.description?.toString().orEmpty()
                         showFallbackPage(
                             code = null,
-                            reason = if (desc.isNotBlank()) "Connection error: $desc" else "Unable to connect to soraka.tv."
+                            reason = if (desc.isNotBlank()) "Connection error: $desc" else "Unable to load soraka.tv."
                         )
                     }
                 }
@@ -477,20 +635,47 @@ class MainActivity : AppCompatActivity() {
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 val popupWebView = WebView(this@MainActivity).apply {
                     setBackgroundColor(Color.parseColor("#050508"))
+                    isFocusable = true
+                    isFocusableInTouchMode = true
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    settings.userAgentString = settings.userAgentString.replace("; wv", "")
+                    settings.databaseEnabled = true
+                    settings.javaScriptCanOpenWindowsAutomatically = true
+                    settings.setSupportMultipleWindows(true)
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    // Pure Chrome Mobile UA (no "; wv", no "Version/4.0", no custom tag) for Google OAuth
+                    settings.userAgentString = buildCleanUserAgent(settings.userAgentString, appendAppTag = false)
+                    suppressRequestedWithHeader(settings)
+                    CookieManager.getInstance().setAcceptCookie(true)
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 }
 
                 val dialog = Dialog(this@MainActivity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
                 dialog.setContentView(popupWebView)
+                dialog.window?.apply {
+                    clearFlags(
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+                    )
+                    setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                }
                 popupWebView.webChromeClient = object : WebChromeClient() {
                     override fun onCloseWindow(window: WebView?) {
                         dialog.dismiss()
                     }
                 }
                 popupWebView.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): WebResourceResponse? {
+                        return interceptStandaloneRequest(request) ?: super.shouldInterceptRequest(view, request)
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        runCatching { CookieManager.getInstance().flush() }
+                    }
+
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
                         request: WebResourceRequest?
@@ -504,6 +689,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 dialog.setOnDismissListener {
+                    runCatching { CookieManager.getInstance().flush() }
                     popupWebView.destroy()
                     popupDialog = null
                 }
@@ -516,8 +702,101 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun suppressRequestedWithHeader(settings: WebSettings) {
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+            }
+        }
+    }
+
+    private fun resolveDeviceGoogleEmailInternal(): String {
+        if (prefs().getBoolean("device_google_optout", false)) return ""
+        val saved = prefs().getString("device_google_email", "").orEmpty().trim()
+        if (saved.contains("@")) return saved
+        val detected = runCatching {
+            AccountManager.get(this)
+                .getAccountsByType("com.google")
+                .firstOrNull { it.name.contains("@") }
+                ?.name
+                .orEmpty()
+                .trim()
+        }.getOrDefault("")
+        if (detected.contains("@")) {
+            val derivedName = detected.substringBefore("@")
+            prefs().edit()
+                .putString("device_google_email", detected)
+                .putString("device_google_name", derivedName)
+                .apply()
+        }
+        return detected
+    }
+
+    private fun deliverDeviceGoogleAccountToWeb(email: String, displayName: String) {
+        val safeEmail = JSONObject.quote(email)
+        val safeName = JSONObject.quote(displayName)
+        val script =
+            "window.__sorakaOnDeviceGoogleAccount && window.__sorakaOnDeviceGoogleAccount($safeEmail, $safeName);"
+        mainHandler.post {
+            runCatching { webView.evaluateJavascript(script, null) }
+        }
+    }
+
+    private fun launchNativeGoogleAccountPicker() {
+        runCatching {
+            val intent = AccountManager.newChooseAccountIntent(
+                null,
+                null,
+                arrayOf("com.google"),
+                "Choose your Google account to sign in automatically to soraka.tv",
+                null,
+                null,
+                null
+            )
+            googleAccountPickerLauncher.launch(intent)
+        }
+    }
+
     @Keep
     inner class SorakaBridge {
+        @JavascriptInterface
+        fun connectLocalApp() {
+            mainHandler.post {
+                launchStandaloneApp("Opening soraka.tv...")
+            }
+        }
+
+        @JavascriptInterface
+        fun getLocalUrl(): String = localServer.baseUrl
+
+        @JavascriptInterface
+        fun isStandaloneMode(): Boolean = standaloneInterceptActive
+
+        @JavascriptInterface
+        fun getDeviceGoogleEmail(): String = resolveDeviceGoogleEmailInternal()
+
+        @JavascriptInterface
+        fun getDeviceGoogleName(): String {
+            val email = resolveDeviceGoogleEmailInternal()
+            if (email.isBlank()) return ""
+            return prefs().getString("device_google_name", "").orEmpty().ifBlank {
+                email.substringBefore("@")
+            }
+        }
+
+        @JavascriptInterface
+        fun pickPhoneGoogleAccount() {
+            mainHandler.post {
+                prefs().edit().putBoolean("device_google_optout", false).apply()
+                launchNativeGoogleAccountPicker()
+            }
+        }
+
+        @JavascriptInterface
+        fun clearDeviceGoogleAutoLogin() {
+            prefs().edit().putBoolean("device_google_optout", true).apply()
+        }
+
         @JavascriptInterface
         fun retryLive() {
             mainHandler.post {
@@ -530,6 +809,7 @@ class MainActivity : AppCompatActivity() {
         fun connectDevServer() {
             mainHandler.post {
                 fallbackScreenShown = false
+                standaloneInterceptActive = false
                 activeUrl = BuildConfig.SORAKA_FALLBACK_URL
                 showSplash("Opening Google Sign-In & Dev Server...")
                 webView.loadUrl(BuildConfig.SORAKA_FALLBACK_URL)
@@ -539,7 +819,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openExternal() {
             mainHandler.post {
-                val target = if (activeUrl.startsWith("http")) activeUrl else BuildConfig.SORAKA_FALLBACK_URL
+                val target = if (activeUrl.startsWith("https://")) activeUrl else BuildConfig.SORAKA_LIVE_URL
                 try {
                     CustomTabsIntent.Builder().build().launchUrl(this@MainActivity, Uri.parse(target))
                 } catch (_: Exception) {
@@ -637,6 +917,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(splashOptionsRunnable)
         probeExecutor.shutdownNow()
+        runCatching { localServer.stop() }
         popupDialog?.dismiss()
         webView.destroy()
         super.onDestroy()

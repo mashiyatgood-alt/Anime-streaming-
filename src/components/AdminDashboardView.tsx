@@ -6,12 +6,13 @@ import {
   CheckCircle,
   CreditCard,
   Crown,
-  Film,
   Lock,
+  Radio,
   RefreshCw,
   Save,
   Search,
   Server,
+  Shield,
   ShieldCheck,
   UserCheck,
   UserPlus,
@@ -26,19 +27,33 @@ import {
 } from '../data/customizationTemplates';
 import { computeAdRevenueEstimateUsd } from '../utils/customization';
 import { usePlatform, type AccountStatus } from '../context/PlatformContext';
+import { useI18n } from '../context/I18nContext';
 import { isSuperAdminEmail } from '../data/subscriptions';
-import type { SubscriptionTier } from '../types/media';
+import {
+  ALL_USER_ROLES,
+  ROLE_DEFINITIONS,
+  canAssignRole,
+  canChangeUserStatus,
+  canChangeUserTier,
+  canManageAds,
+  canReviewPayments,
+  getAssignableRolesForCaller,
+  normalizeUserRole,
+} from '../utils/rbac';
+import type { SubscriptionTier, UserRole } from '../types/media';
 
 interface AdminDashboardViewProps {
   onExitAdmin: () => void;
 }
 
-interface AdminManagedUser {
+export interface AdminManagedUser {
   email: string;
   displayName: string;
   tier: SubscriptionTier;
   status: AccountStatus;
+  role: UserRole;
   lastSeenMs: number;
+  isOnline?: boolean;
   note?: string;
 }
 
@@ -59,10 +74,22 @@ interface AdminPaymentRecord {
 }
 
 export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
-  const { user, extraCatalogItems, refreshUserStatus, refreshAdConfig } = usePlatform();
+  const { locale } = useI18n();
+  const {
+    user,
+    isSuperAdmin,
+    userRole,
+    canAccessAdminConsole,
+    getFirebaseIdToken,
+    extraCatalogItems,
+    refreshUserStatus,
+    refreshAdConfig,
+  } = usePlatform();
   const [activeTab, setActiveTab] = useState<'overview' | 'users' | 'payments' | 'ads' | 'system'>('overview');
+  const [callerRole, setCallerRole] = useState<UserRole>(isSuperAdmin ? 'super_admin' : userRole);
   const [managedUsers, setManagedUsers] = useState<AdminManagedUser[]>([]);
   const [payments, setPayments] = useState<AdminPaymentRecord[]>([]);
+  const [onlineCount, setOnlineCount] = useState(0);
   const [activeParties, setActiveParties] = useState(0);
   const [activeCastSessions, setActiveCastSessions] = useState(0);
   const [adConfigDraft, setAdConfigDraft] = useState<AdNetworkConfig>(DEFAULT_AD_CONFIG);
@@ -77,44 +104,79 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [userSearch, setUserSearch] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserRole, setNewUserRole] = useState<UserRole>('member');
   const [newUserTier, setNewUserTier] = useState<SubscriptionTier>('vip');
   const [newUserStatus, setNewUserStatus] = useState<AccountStatus>('whitelisted');
 
-  const activeAdminEmail = (user?.email || '').trim().toLowerCase();
-  const isSuperAdmin = isSuperAdminEmail(activeAdminEmail);
+  const effectiveRole: UserRole = isSuperAdmin ? 'super_admin' : callerRole || userRole;
+  const assignableRoles = useMemo(() => getAssignableRolesForCaller(effectiveRole), [effectiveRole]);
+  const callerCanReviewPayments = canReviewPayments(effectiveRole);
+  const callerCanManageAds = canManageAds(effectiveRole);
 
-  // Silent redirect rule: never display a 403 page to non-super-admins
+  // Silent redirect rule: never display a 403 page to unauthorized users
   useEffect(() => {
-    if (!isSuperAdmin) {
+    if (!canAccessAdminConsole) {
       onExitAdmin();
     }
-  }, [isSuperAdmin, onExitAdmin]);
+  }, [canAccessAdminConsole, onExitAdmin]);
 
-  const fetchAdminState = useCallback(async () => {
-    if (!isSuperAdmin) return;
-    setLoadingState(true);
+  const buildAdminHeaders = useCallback(
+    async (withJson = false): Promise<Record<string, string> | null> => {
+      let token = await getFirebaseIdToken();
+      if (!token && user?.email && isSuperAdminEmail(user.email)) {
+        token = `local-admin:${encodeURIComponent(user.email.trim().toLowerCase())}`;
+      }
+      if (!token) return null;
+      return withJson
+        ? {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          }
+        : {
+            Authorization: `Bearer ${token}`,
+          };
+    },
+    [getFirebaseIdToken, user]
+  );
+
+  const fetchAdminState = useCallback(async (silent = false) => {
+    if (!canAccessAdminConsole) return;
+    if (!silent) setLoadingState(true);
     try {
-      const res = await fetch('/api/admin/state', {
-        headers: { 'x-admin-email': activeAdminEmail },
-      });
+      const headers = await buildAdminHeaders(false);
+      if (!headers) {
+        onExitAdmin();
+        return;
+      }
+      const res = await fetch('/api/admin/state', { headers });
+      if (res.status === 401 || res.status === 403) {
+        onExitAdmin();
+        return;
+      }
       if (!res.ok) return;
       const data = await res.json();
+      if (data?.callerRole) setCallerRole(normalizeUserRole(data.callerRole));
       if (Array.isArray(data?.users)) setManagedUsers(data.users);
+      if (typeof data?.onlineCount === 'number') setOnlineCount(data.onlineCount);
       if (Array.isArray(data?.payments)) setPayments(data.payments);
       if (typeof data?.activeParties === 'number') setActiveParties(data.activeParties);
       if (typeof data?.activeCastSessions === 'number') setActiveCastSessions(data.activeCastSessions);
       if (data?.adConfig) setAdConfigDraft(data.adConfig);
       if (data?.adStats) setAdStats(data.adStats);
     } finally {
-      setLoadingState(false);
+      if (!silent) setLoadingState(false);
     }
-  }, [isSuperAdmin]);
+  }, [canAccessAdminConsole, buildAdminHeaders, onExitAdmin]);
 
+  // Real-time live polling loop (every 3.5s)
   useEffect(() => {
-    if (isSuperAdmin) {
-      void fetchAdminState();
-    }
-  }, [isSuperAdmin, fetchAdminState]);
+    if (!canAccessAdminConsole) return;
+    void fetchAdminState(false);
+    const interval = setInterval(() => {
+      void fetchAdminState(true);
+    }, 3500);
+    return () => clearInterval(interval);
+  }, [canAccessAdminConsole, fetchAdminState]);
 
   const totalCatalogCount = useMemo(() => {
     return 1450 + Object.keys(extraCatalogItems).length;
@@ -133,7 +195,8 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
         u.email.toLowerCase().includes(q) ||
         u.displayName.toLowerCase().includes(q) ||
         u.status.toLowerCase().includes(q) ||
-        u.tier.toLowerCase().includes(q)
+        u.tier.toLowerCase().includes(q) ||
+        (u.role || 'member').toLowerCase().includes(q)
     );
   }, [managedUsers, userSearch]);
 
@@ -146,16 +209,15 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
 
   const handleModerateUser = async (
     email: string,
-    patch: { status?: AccountStatus; tier?: SubscriptionTier; note?: string }
+    patch: { status?: AccountStatus; tier?: SubscriptionTier; role?: UserRole; note?: string }
   ) => {
     setBusyKey(`user:${email}`);
     try {
+      const headers = await buildAdminHeaders(true);
+      if (!headers) return;
       const res = await fetch('/api/admin/user-moderation', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-admin-email': activeAdminEmail,
-        },
+        headers,
         body: JSON.stringify({ email, ...patch }),
       });
       if (!res.ok) return;
@@ -164,10 +226,12 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
         setManagedUsers((prev) => {
           const exists = prev.some((u) => u.email === data.user.email);
           return exists
-            ? prev.map((u) => (u.email === data.user.email ? data.user : u))
+            ? prev.map((u) => (u.email === data.user.email ? { ...u, ...data.user } : u))
             : [data.user, ...prev];
         });
-        showToast(`Updated ${email}: ${data.user.status.toUpperCase()} · ${data.user.tier.toUpperCase()}`);
+        showToast(
+          `Updated ${email}: Role ${(data.user.role || 'member').toUpperCase()} · Status ${data.user.status.toUpperCase()} · Tier ${data.user.tier.toUpperCase()}`
+        );
         void refreshUserStatus();
       }
     } finally {
@@ -181,12 +245,11 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
   ) => {
     setBusyKey(`pay:${paymentId}`);
     try {
+      const headers = await buildAdminHeaders(true);
+      if (!headers) return;
       const res = await fetch('/api/admin/payment-review', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-admin-email': activeAdminEmail,
-        },
+        headers,
         body: JSON.stringify({ paymentId, decision }),
       });
       if (!res.ok) return;
@@ -198,7 +261,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
         setManagedUsers((prev) => {
           const exists = prev.some((u) => u.email === data.user.email);
           return exists
-            ? prev.map((u) => (u.email === data.user.email ? data.user : u))
+            ? prev.map((u) => (u.email === data.user.email ? { ...u, ...data.user } : u))
             : [data.user, ...prev];
         });
       }
@@ -218,6 +281,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
     const email = newUserEmail.trim().toLowerCase();
     if (!email || !email.includes('@')) return;
     await handleModerateUser(email, {
+      role: newUserRole,
       status: newUserStatus,
       tier: newUserTier,
       note: 'Configured by Super Admin',
@@ -242,12 +306,11 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
     e.preventDefault();
     setBusyKey('ad-config');
     try {
+      const headers = await buildAdminHeaders(true);
+      if (!headers) return;
       const res = await fetch('/api/admin/ad-config', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-admin-email': activeAdminEmail,
-        },
+        headers,
         body: JSON.stringify({ adConfig: adConfigDraft }),
       });
       if (!res.ok) return;
@@ -261,9 +324,11 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
     }
   };
 
-  if (!isSuperAdmin) {
+  if (!canAccessAdminConsole) {
     return null;
   }
+
+  const callerRoleInfo = ROLE_DEFINITIONS[effectiveRole];
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-8 py-8 space-y-8 animate-fade-in text-[#F4F5F7]">
@@ -282,29 +347,32 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
 
         <div className="relative z-10 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="px-3 py-1 rounded-lg bg-gradient-to-r from-[#d946ef] to-[#7c3aed] text-white text-[10px] font-black uppercase tracking-widest shadow-[0_0_16px_rgba(217,70,239,0.5)]">
-              Super Admin Console
+            <span className={`px-3 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest ${callerRoleInfo.badgeClass}`}>
+              {callerRoleInfo.label} Console
             </span>
-            <span className="inline-flex items-center gap-1 text-xs text-emerald-400 font-semibold">
-              <CheckCircle className="w-3.5 h-3.5" /> SECURE ROOT ACCESS
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 text-[11px] font-bold border border-emerald-500/35">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+              <span>LIVE REAL-TIME SYNC</span>
             </span>
           </div>
           <h1 className="font-display text-2xl sm:text-3xl font-black text-white">
-            soraka.tv Moderation & Membership Control
+            soraka.tv Moderation & RBAC Control
           </h1>
           <p className="text-xs sm:text-sm text-[#c084fc]">
-            Root Admin: <span className="font-mono text-white">{user?.email}</span>
+            {callerRoleInfo.label}: <span className="font-mono text-white">{user?.email}</span>
+            <span className="mx-2 text-white/30">·</span>
+            <span className="text-[#9BA1AE]">Live directory updating automatically every 3.5s</span>
           </p>
         </div>
 
         <div className="relative z-10 flex items-center gap-2.5 self-start sm:self-auto">
           <button
             type="button"
-            onClick={() => void fetchAdminState()}
-            className="px-4 py-3 rounded-xl bg-[#161026] hover:bg-[#221938] text-xs font-bold text-[#e9d5ff] border border-[#a855f7]/35 flex items-center gap-1.5"
+            onClick={() => void fetchAdminState(false)}
+            className="px-4 py-3 rounded-xl bg-[#161026] hover:bg-[#221938] text-xs font-bold text-[#e9d5ff] border border-[#a855f7]/35 flex items-center gap-1.5 transition-all shadow-[0_0_12px_rgba(168,85,247,0.2)]"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingState ? 'animate-spin' : ''}`} />
-            <span>Sync</span>
+            <span>Sync Now</span>
           </button>
           <button
             type="button"
@@ -317,7 +385,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
       </div>
 
       {toastMsg && (
-        <div className="p-3.5 rounded-2xl bg-emerald-950/75 border border-emerald-500/50 text-emerald-200 text-xs sm:text-sm font-semibold flex items-center gap-2 animate-fade-in">
+        <div className="p-3.5 rounded-2xl bg-emerald-950/75 border border-emerald-500/50 text-emerald-200 text-xs sm:text-sm font-semibold flex items-center gap-2 animate-fade-in shadow-[0_0_24px_rgba(16,185,129,0.3)]">
           <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{toastMsg}</span>
         </div>
@@ -326,10 +394,10 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
       {/* Admin Navigation Tabs */}
       <div className="flex items-center gap-2 border-b border-[#a855f7]/25 pb-4 overflow-x-auto no-scrollbar">
         {[
-          { id: 'overview', label: 'Overview & Alerts', icon: Activity },
-          { id: 'users', label: `Users (${managedUsers.length})`, icon: Users },
+          { id: 'overview', label: 'Overview & Live KPIs', icon: Activity },
+          { id: 'users', label: `Users (${managedUsers.length} total · ${onlineCount} online)`, icon: Users },
           { id: 'payments', label: `Payments (${pendingPayments.length} Pending)`, icon: CreditCard },
-          { id: 'ads', label: 'Ad Revenue & Tags', icon: BarChart3 },
+          ...(callerCanManageAds ? [{ id: 'ads', label: 'Ad Revenue & Tags', icon: BarChart3 }] : []),
           { id: 'system', label: 'Catalog & Live Rooms', icon: Server },
         ].map((tab) => {
           const isActive = activeTab === tab.id;
@@ -356,6 +424,36 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
       {activeTab === 'overview' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="rounded-2xl bg-[#0e0b16] border border-emerald-500/35 p-5 space-y-3 shadow-[0_0_20px_rgba(16,185,129,0.12)]">
+              <div className="flex items-center justify-between text-[#9BA1AE]">
+                <span className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+                  Active / Online Now
+                </span>
+                <Radio className="w-4 h-4 text-emerald-400" />
+              </div>
+              <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
+                {onlineCount}
+              </p>
+              <p className="text-[11px] text-emerald-300 font-medium">
+                Active in the last 5 minutes across Web & APK
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-3">
+              <div className="flex items-center justify-between text-[#9BA1AE]">
+                <span className="text-xs font-semibold">Tracked Accounts</span>
+                <Users className="w-4 h-4 text-[#d946ef]" />
+              </div>
+              <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
+                {managedUsers.length}
+              </p>
+              <p className="text-[11px] text-[#c084fc] font-medium">
+                {managedUsers.filter((u) => u.tier !== 'free').length} VIP/Legend ·{' '}
+                {managedUsers.filter((u) => u.role && u.role !== 'member').length} Staff/Admins
+              </p>
+            </div>
+
             <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-3">
               <div className="flex items-center justify-between text-[#9BA1AE]">
                 <span className="text-xs font-semibold">Pending Payments</span>
@@ -371,41 +469,14 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
 
             <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-3">
               <div className="flex items-center justify-between text-[#9BA1AE]">
-                <span className="text-xs font-semibold">Tracked Accounts</span>
-                <Users className="w-4 h-4 text-[#d946ef]" />
+                <span className="text-xs font-semibold">Live Streams & Cast</span>
+                <Activity className="w-4 h-4 text-cyan-400" />
               </div>
               <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
-                {managedUsers.length}
+                {activeParties + activeCastSessions}
               </p>
-              <p className="text-[11px] text-[#c084fc] font-medium">
-                {managedUsers.filter((u) => u.status === 'banned' || u.status === 'blocked').length} suspended ·{' '}
-                {managedUsers.filter((u) => u.tier !== 'free').length} VIP/Legend
-              </p>
-            </div>
-
-            <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-3">
-              <div className="flex items-center justify-between text-[#9BA1AE]">
-                <span className="text-xs font-semibold">Live Watch Parties</span>
-                <Activity className="w-4 h-4 text-emerald-400" />
-              </div>
-              <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
-                {activeParties}
-              </p>
-              <p className="text-[11px] text-emerald-400 font-medium">
-                {activeCastSessions} Smart TV cast sessions
-              </p>
-            </div>
-
-            <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-3">
-              <div className="flex items-center justify-between text-[#9BA1AE]">
-                <span className="text-xs font-semibold">Indexed Catalog</span>
-                <Film className="w-4 h-4 text-[#a855f7]" />
-              </div>
-              <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
-                {totalCatalogCount}+
-              </p>
-              <p className="text-[11px] text-[#c084fc] font-medium">
-                Infinite Anime & Manga feeds active
+              <p className="text-[11px] text-cyan-300 font-medium">
+                {activeParties} Watch Parties · {activeCastSessions} Smart TV Cast
               </p>
             </div>
           </div>
@@ -446,26 +517,28 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                         Sender: {p.senderNumber} · TrxID: {p.transactionId}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        disabled={busyKey === `pay:${p.id}`}
-                        onClick={() => void handleReviewPayment(p.id, 'approved')}
-                        className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center gap-1.5"
-                      >
-                        <CheckCircle className="w-3.5 h-3.5" />
-                        <span>Approve & Unlock</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyKey === `pay:${p.id}`}
-                        onClick={() => void handleReviewPayment(p.id, 'rejected')}
-                        className="px-3.5 py-2 rounded-xl bg-red-600/25 hover:bg-red-600/45 border border-red-500/40 text-xs font-bold text-red-200 flex items-center gap-1.5"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        <span>Reject</span>
-                      </button>
-                    </div>
+                    {callerCanReviewPayments && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busyKey === `pay:${p.id}`}
+                          onClick={() => void handleReviewPayment(p.id, 'approved')}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center gap-1.5"
+                        >
+                          <CheckCircle className="w-3.5 h-3.5" />
+                          <span>Approve & Unlock</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyKey === `pay:${p.id}`}
+                          onClick={() => void handleReviewPayment(p.id, 'rejected')}
+                          className="px-3.5 py-2 rounded-xl bg-red-600/25 hover:bg-red-600/45 border border-red-500/40 text-xs font-bold text-red-200 flex items-center gap-1.5"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          <span>Reject</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -474,73 +547,98 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
         </div>
       )}
 
-      {/* User Moderation & Subscription Tier Manager */}
+      {/* User Moderation, RBAC & Subscription Tier Manager */}
       {activeTab === 'users' && (
         <div className="space-y-6">
-          {/* Quick Pre-configure User by Email */}
-          <form
-            onSubmit={(e) => void handleAddOrUpdateUser(e)}
-            className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 flex flex-col lg:flex-row items-stretch lg:items-end gap-3"
-          >
-            <div className="flex-1 space-y-1.5">
-              <label className="text-xs font-bold text-[#CBD0DA] flex items-center gap-1.5">
-                <UserPlus className="w-3.5 h-3.5 text-[#d946ef]" />
-                <span>Add / Moderate User by Email</span>
-              </label>
-              <input
-                type="email"
-                required
-                value={newUserEmail}
-                onChange={(e) => setNewUserEmail(e.target.value)}
-                placeholder="user@example.com"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-[#050508] border border-white/10 focus:border-[#a855f7] text-xs text-white"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-[#CBD0DA]">Access Status</label>
-              <select
-                value={newUserStatus}
-                onChange={(e) => setNewUserStatus(e.target.value as AccountStatus)}
-                className="w-full px-3 py-2.5 rounded-xl bg-[#050508] border border-white/10 text-xs text-white"
-              >
-                <option value="whitelisted">Whitelisted</option>
-                <option value="active">Active</option>
-                <option value="blocked">Blocked</option>
-                <option value="banned">Banned</option>
-              </select>
-            </div>
-            <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-[#CBD0DA]">Subscription Tier</label>
-              <select
-                value={newUserTier}
-                onChange={(e) => setNewUserTier(e.target.value as SubscriptionTier)}
-                className="w-full px-3 py-2.5 rounded-xl bg-[#050508] border border-white/10 text-xs text-white"
-              >
-                <option value="free">Free Explorer</option>
-                <option value="vip">Soraka VIP</option>
-                <option value="ultimate">Otaku Legend</option>
-              </select>
-            </div>
-            <button
-              type="submit"
-              className="soraka-btn-primary px-5 py-2.5 rounded-xl text-xs font-bold text-white min-h-[40px]"
+          {/* Quick Pre-configure User by Email (Super Admin & Admin only) */}
+          {assignableRoles.length > 0 && (
+            <form
+              onSubmit={(e) => void handleAddOrUpdateUser(e)}
+              className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 flex flex-col lg:flex-row items-stretch lg:items-end gap-3"
             >
-              Apply Rule
-            </button>
-          </form>
+              <div className="flex-1 space-y-1.5">
+                <label className="text-xs font-bold text-[#CBD0DA] flex items-center gap-1.5">
+                  <UserPlus className="w-3.5 h-3.5 text-[#d946ef]" />
+                  <span>Add / Moderate User by Email</span>
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={newUserEmail}
+                  onChange={(e) => setNewUserEmail(e.target.value)}
+                  placeholder="user@example.com"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#050508] border border-white/10 focus:border-[#a855f7] text-xs text-white"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-[#CBD0DA]">Role / Permission</label>
+                <select
+                  aria-label="New user role"
+                  value={newUserRole}
+                  onChange={(e) => setNewUserRole(e.target.value as UserRole)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#050508] border border-white/10 text-xs text-white"
+                >
+                  {assignableRoles.map((r) => (
+                    <option key={r} value={r}>
+                      {ROLE_DEFINITIONS[r].label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-[#CBD0DA]">Access Status</label>
+                <select
+                  aria-label="New user access status"
+                  value={newUserStatus}
+                  onChange={(e) => setNewUserStatus(e.target.value as AccountStatus)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#050508] border border-white/10 text-xs text-white"
+                >
+                  <option value="whitelisted">Whitelisted</option>
+                  <option value="active">Active</option>
+                  <option value="blocked">Blocked</option>
+                  <option value="banned">Banned</option>
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-[#CBD0DA]">Subscription Plan</label>
+                <select
+                  aria-label="New user subscription plan"
+                  value={newUserTier}
+                  onChange={(e) => setNewUserTier(e.target.value as SubscriptionTier)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#050508] border border-white/10 text-xs text-white"
+                >
+                  <option value="free">Free Explorer</option>
+                  <option value="vip">Soraka VIP</option>
+                  <option value="ultimate">Otaku Legend</option>
+                </select>
+              </div>
+              <button
+                type="submit"
+                className="soraka-btn-primary px-5 py-2.5 rounded-xl text-xs font-bold text-white min-h-[40px] shrink-0"
+              >
+                Apply Config
+              </button>
+            </form>
+          )}
 
           <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 sm:p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <h2 className="font-display text-lg font-bold text-white">
-                User Moderation, Whitelist & Subscription Tiers
-              </h2>
+              <div>
+                <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
+                  <Users className="w-5 h-5 text-[#d946ef]" />
+                  <span>Real-Time User Directory & RBAC Control</span>
+                </h2>
+                <p className="text-xs text-[#9BA1AE]">
+                  Live updates every 3.5s · {managedUsers.length} registered · {onlineCount} active viewers right now
+                </p>
+              </div>
               <div className="relative w-full sm:w-64">
                 <Search className="w-3.5 h-3.5 text-[#9BA1AE] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="search"
                   value={userSearch}
                   onChange={(e) => setUserSearch(e.target.value)}
-                  placeholder="Search email or status..."
+                  placeholder="Search email, role, or status..."
                   className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#050508] border border-white/10 text-xs text-white focus:outline-none focus:border-[#a855f7]"
                 />
               </div>
@@ -550,22 +648,84 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
               <table className="w-full text-left text-xs text-[#CBD0DA]">
                 <thead className="border-b border-[#a855f7]/25 text-[#c084fc] uppercase tracking-wider">
                   <tr>
-                    <th className="py-3 px-3">Account</th>
+                    <th className="py-3 px-3">Account & Presence</th>
+                    <th className="py-3 px-3">Assigned Role</th>
                     <th className="py-3 px-3">Status</th>
-                    <th className="py-3 px-3">Subscription Tier</th>
-                    <th className="py-3 px-3">Moderation Actions</th>
+                    <th className="py-3 px-3">Subscription Plan</th>
+                    <th className="py-3 px-3">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.06]">
                   {filteredUsers.map((u) => {
                     const isRoot = isSuperAdminEmail(u.email);
+                    const targetRole: UserRole = isRoot ? 'super_admin' : normalizeUserRole(u.role);
                     const busy = busyKey === `user:${u.email}`;
+                    const roleInfo = ROLE_DEFINITIONS[targetRole];
+                    const allowRoleEdit = !isRoot && canAssignRole(effectiveRole, targetRole, 'member');
+                    const allowTierEdit = !isRoot && canChangeUserTier(effectiveRole, targetRole);
+                    const allowStatusEdit = !isRoot && canChangeUserStatus(effectiveRole, targetRole);
+
                     return (
                       <tr key={u.email} className="hover:bg-white/[0.02]">
                         <td className="py-3.5 px-3">
-                          <p className="font-bold text-white font-mono">{u.email}</p>
-                          <p className="text-[11px] text-[#9BA1AE]">{u.displayName}</p>
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <p className="font-bold text-white font-mono">{u.email}</p>
+                              {u.isOnline ? (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                                  Online
+                                </span>
+                              ) : (
+                                <span className="text-[10px] text-white/40">
+                                  {Math.max(1, Math.round((Date.now() - u.lastSeenMs) / 60000))}m ago
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#9BA1AE]">{u.displayName}</p>
+                          </div>
                         </td>
+
+                        {/* Role selector & capabilities */}
+                        <td className="py-3.5 px-3">
+                          {isRoot ? (
+                            <div className="space-y-0.5">
+                              <span className={`inline-block px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider ${roleInfo.badgeClass}`}>
+                                Super Admin (Root)
+                              </span>
+                              <p className="text-[10px] text-amber-300 font-medium">Protected Owner</p>
+                            </div>
+                          ) : allowRoleEdit ? (
+                            <div className="space-y-1">
+                              <select
+                                aria-label={`Role for ${u.email}`}
+                                disabled={busy}
+                                value={targetRole}
+                                onChange={(e) =>
+                                  void handleModerateUser(u.email, {
+                                    role: e.target.value as UserRole,
+                                  })
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-[#141022] border border-[#a855f7]/35 text-xs text-white"
+                              >
+                                {assignableRoles.map((r) => (
+                                  <option key={r} value={r}>
+                                    {ROLE_DEFINITIONS[r].label}
+                                  </option>
+                                ))}
+                              </select>
+                              <p className="text-[10px] text-[#9BA1AE] max-w-[200px] truncate" title={roleInfo.summary}>
+                                {locale === 'bn' ? roleInfo.summaryBn : roleInfo.summary}
+                              </p>
+                            </div>
+                          ) : (
+                            <span className={`inline-block px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase ${roleInfo.badgeClass}`}>
+                              {roleInfo.label}
+                            </span>
+                          )}
+                        </td>
+
+                        {/* Access status */}
                         <td className="py-3.5 px-3">
                           <span
                             className={`px-2.5 py-1 rounded-full text-[11px] font-bold uppercase ${
@@ -581,10 +741,12 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                             {u.status}
                           </span>
                         </td>
+
+                        {/* Subscription Tier selector */}
                         <td className="py-3.5 px-3">
                           {isRoot ? (
-                            <span className="font-bold text-[#f0abfc]">Otaku Legend (Root)</span>
-                          ) : (
+                            <span className="font-bold text-[#f0abfc]">Otaku Legend (Permanent)</span>
+                          ) : allowTierEdit ? (
                             <select
                               aria-label={`Subscription tier for ${u.email}`}
                               disabled={busy}
@@ -600,27 +762,33 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                               <option value="vip">Soraka VIP</option>
                               <option value="ultimate">Otaku Legend</option>
                             </select>
+                          ) : (
+                            <span className="font-semibold text-white uppercase">{u.tier}</span>
                           )}
                         </td>
+
+                        {/* Actions */}
                         <td className="py-3.5 px-3">
                           {isRoot ? (
-                            <span className="text-[11px] text-[#9BA1AE]">Protected Super Admin</span>
-                          ) : (
+                            <span className="text-[11px] text-[#9BA1AE]">Owner</span>
+                          ) : allowStatusEdit ? (
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void handleModerateUser(u.email, { status: 'whitelisted' })}
-                                className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/35 text-[11px] font-bold flex items-center gap-1"
-                              >
-                                <UserCheck className="w-3 h-3" />
-                                <span>Whitelist</span>
-                              </button>
+                              {effectiveRole !== 'moderator' && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleModerateUser(u.email, { status: 'whitelisted' })}
+                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/35 text-[11px] font-bold flex items-center gap-1 transition-all"
+                                >
+                                  <UserCheck className="w-3 h-3" />
+                                  <span>Whitelist</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={busy}
                                 onClick={() => void handleModerateUser(u.email, { status: 'active' })}
-                                className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-white border border-white/15 text-[11px] font-semibold"
+                                className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-white border border-white/15 text-[11px] font-semibold transition-all"
                               >
                                 Active
                               </button>
@@ -628,7 +796,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                                 type="button"
                                 disabled={busy}
                                 onClick={() => void handleModerateUser(u.email, { status: 'blocked' })}
-                                className="px-2.5 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/40 text-amber-300 border border-amber-500/35 text-[11px] font-bold flex items-center gap-1"
+                                className="px-2.5 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/40 text-amber-300 border border-amber-500/35 text-[11px] font-bold flex items-center gap-1 transition-all"
                               >
                                 <UserX className="w-3 h-3" />
                                 <span>Block</span>
@@ -637,12 +805,14 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                                 type="button"
                                 disabled={busy}
                                 onClick={() => void handleModerateUser(u.email, { status: 'banned' })}
-                                className="px-2.5 py-1.5 rounded-lg bg-red-600/25 hover:bg-red-600/45 text-red-300 border border-red-500/40 text-[11px] font-bold flex items-center gap-1"
+                                className="px-2.5 py-1.5 rounded-lg bg-red-600/25 hover:bg-red-600/45 text-red-300 border border-red-500/40 text-[11px] font-bold flex items-center gap-1 transition-all"
                               >
                                 <Ban className="w-3 h-3" />
                                 <span>Ban</span>
                               </button>
                             </div>
+                          ) : (
+                            <span className="text-[11px] text-[#9BA1AE]">Read-only</span>
                           )}
                         </td>
                       </tr>
@@ -650,6 +820,59 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                   })}
                 </tbody>
               </table>
+            </div>
+          </div>
+
+          {/* Role Categories & Permissions Matrix */}
+          <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display text-base sm:text-lg font-bold text-white flex items-center gap-2">
+                  <Shield className="w-4 h-4 text-[#d946ef]" />
+                  <span>
+                    {locale === 'bn'
+                      ? 'রোল ক্যাটাগরি ও ক্ষমতার নিয়মাবলি (RBAC Rules)'
+                      : 'Role Categories & Permission Rules (RBAC)'}
+                  </span>
+                </h3>
+                <p className="text-xs text-[#9BA1AE]">
+                  {locale === 'bn'
+                    ? 'প্রতিটি রোলের সদস্যরা ড্যাশবোর্ডে কী কী করতে পারবে তার তালিকা'
+                    : 'Exact capabilities enforced server-side for every role category'}
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              {ALL_USER_ROLES.map((roleId) => {
+                const def = ROLE_DEFINITIONS[roleId];
+                const caps = locale === 'bn' ? def.capabilitiesBn : def.capabilities;
+                return (
+                  <div
+                    key={roleId}
+                    className="rounded-xl bg-[#141022] border border-white/[0.08] p-4 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider ${def.badgeClass}`}>
+                        {locale === 'bn' ? def.labelBn : def.label}
+                      </span>
+                      <span className="text-[10px] font-mono text-[#9BA1AE]">
+                        {managedUsers.filter((u) => normalizeUserRole(u.role) === roleId).length} users
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#CBD0DA] font-medium">
+                      {locale === 'bn' ? def.summaryBn : def.summary}
+                    </p>
+                    <ul className="space-y-1 text-[11px] text-[#9BA1AE]">
+                      {caps.map((cap, idx) => (
+                        <li key={idx} className="flex items-start gap-1.5">
+                          <CheckCircle className="w-3 h-3 text-[#c084fc] shrink-0 mt-0.5" />
+                          <span>{cap}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -696,7 +919,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                     </p>
                   </div>
 
-                  {p.status === 'pending' && (
+                  {p.status === 'pending' && callerCanReviewPayments && (
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"

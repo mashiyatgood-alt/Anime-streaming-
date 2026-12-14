@@ -28,23 +28,22 @@
         android:padding="24dp"
         android:visibility="visible">
 
-        <TextView
-            android:layout_width="64dp"
-            android:layout_height="64dp"
-            android:background="@drawable/soraka_splash_badge"
-            android:gravity="center"
-            android:text="S"
-            android:textColor="#FFFFFF"
-            android:textSize="28sp"
-            android:textStyle="bold" />
+        <ImageView
+            android:id="@+id/splashLogo"
+            android:layout_width="240dp"
+            android:layout_height="120dp"
+            android:adjustViewBounds="true"
+            android:contentDescription="soraka.tv"
+            android:scaleType="fitCenter"
+            android:src="@drawable/soraka_brand_logo" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="soraka.tv"
-            android:textColor="#F4F5F7"
-            android:textSize="24sp"
+            android:layout_marginTop="10dp"
+            android:text="Worldwide Anime, Donghua &amp; Manga"
+            android:textColor="#E2E4EC"
+            android:textSize="14sp"
             android:textStyle="bold" />
 
         <TextView

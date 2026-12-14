@@ -19,20 +19,21 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
+import type { SorakaAuthUser } from '../utils/localAuth';
 import { AVATAR_DECORATION_OPTIONS } from '../data/customizationTemplates';
 import { useI18n } from '../context/I18nContext';
+import sorakaBrandLogo from '../assets/soraka-brand-logo.png';
 import { usePlatform } from '../context/PlatformContext';
 import type { ReleaseNotification } from '../utils/notifications';
 import { MediaPoster } from './MediaPoster';
 import { PWAInstallButton } from './PWAInstallButton';
-import { isSuperAdminEmail } from '../data/subscriptions';
 
 export type AppRoute = 'discover' | 'manga' | 'schedule' | 'news' | 'search' | 'library' | 'admin';
 
 interface TopNavProps {
   activeRoute: AppRoute;
   onNavigate: (route: AppRoute) => void;
-  user: FirebaseUser | null;
+  user: FirebaseUser | SorakaAuthUser | null;
   onAuthClick: () => void;
   notifications?: ReleaseNotification[];
   onNotificationSelect?: (notif: ReleaseNotification) => void;
@@ -51,6 +52,9 @@ export function TopNav({
   const { locale, toggleLocale, t } = useI18n();
   const {
     profile,
+    isSuperAdmin,
+    canAccessAdminConsole,
+    userRole,
     subscription,
     openPricingModal,
     openCastModal,
@@ -140,8 +144,17 @@ export function TopNav({
             className="flex items-center shrink-0 group focus-visible:outline-2 focus-visible:outline-[#a855f7] rounded-xl py-1"
           >
             <img
-              src="/assets/aistudio/file_000000004b28820894aceba859d6990d_2284d123.png"
+              src={sorakaBrandLogo}
               alt="soraka.tv"
+              loading="eager"
+              decoding="async"
+              onError={(e) => {
+                const img = e.currentTarget;
+                if (!img.dataset.fallbackTried) {
+                  img.dataset.fallbackTried = '1';
+                  img.src = '/pwa-192x192.png';
+                }
+              }}
               className="h-7 sm:h-10 xl:h-11 w-auto object-contain drop-shadow-[0_2px_12px_rgba(168,85,247,0.35)] group-hover:scale-[1.03] transition-transform"
             />
           </button>
@@ -178,7 +191,7 @@ export function TopNav({
               );
             })}
 
-            {user && user.email && isSuperAdminEmail(user.email) && (
+            {canAccessAdminConsole && (
               <button
                 type="button"
                 onClick={() => onNavigate('admin')}
@@ -189,13 +202,28 @@ export function TopNav({
                 }`}
               >
                 <Wrench className="w-3.5 h-3.5 2xl:w-4 2xl:h-4 shrink-0 text-[#f0abfc]" aria-hidden="true" />
-                <span>Admin</span>
+                <span>{isSuperAdmin ? 'Admin' : userRole === 'moderator' ? 'Mod' : userRole === 'staff' ? 'Staff' : 'Admin'}</span>
               </button>
             )}
           </nav>
 
           {/* Zone 3: Language, PWA Install, Watch Party, Cast, VIP, Release Alerts, Account */}
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 min-w-0">
+            {canAccessAdminConsole && (
+              <button
+                type="button"
+                onClick={() => onNavigate('admin')}
+                aria-label="Open Admin Console"
+                className={`xl:hidden px-2 py-1.5 text-[11px] sm:text-xs font-bold rounded-xl border flex items-center gap-1 min-h-[36px] whitespace-nowrap transition-all ${
+                  activeRoute === 'admin'
+                    ? 'bg-gradient-to-r from-red-600 to-[#d946ef] text-white border-[#f0abfc] shadow-[0_0_14px_rgba(217,70,239,0.5)]'
+                    : 'bg-[#a855f7]/25 hover:bg-[#a855f7]/40 text-[#f0abfc] border-[#d946ef]/50'
+                }`}
+              >
+                <Wrench className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{isSuperAdmin ? 'Admin' : userRole === 'moderator' ? 'Mod' : userRole === 'staff' ? 'Staff' : 'Admin'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={toggleLocale}

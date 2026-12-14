@@ -1512,25 +1512,90 @@ test('progressive artwork resolver handles Oujisama Romaji spelling, strips epis
   assert.equal(rejectedWrongOnly, null);
 });
 
-test('soraka.tv APK bundle includes HTTP error recovery, splash overlay, fallback UI, and matching v1.1.0 build', () => {
+test('soraka.tv APK v2.1.1 supports bundled brand logo, native fullscreen VTT subtitles, MangaDex cover Referer proxy, doujinshi spam filtering, AniSkip exact intro/outro, universal alias expansion, broken Blogger iframe rejection, Oploverz Full-HD anime, WeebCentral/MangaDex English Full-HD manga, real brand splash logo, and 100+ language translation', () => {
   const apkDir = path.resolve(process.cwd(), 'soraka.tv APK');
   const apkBinary = path.join(apkDir, 'soraka.tv.apk');
   const fallbackAsset = path.join(apkDir, 'app/src/main/assets/fallback.html');
+  const bundledIndex = path.join(apkDir, 'app/src/main/assets/webapp/index.html');
+  const splashLogoAsset = path.join(apkDir, 'app/src/main/res/drawable-nodpi/soraka_brand_logo.png');
+  const fallbackLogoAsset = path.join(apkDir, 'app/src/main/assets/soraka_brand_logo.png');
+  const fallbackHtml = fs.readFileSync(fallbackAsset, 'utf8');
+  const topNavSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/TopNav.tsx'),
+    'utf8'
+  );
+  const activityMainXml = fs.readFileSync(
+    path.join(apkDir, 'app/src/main/res/layout/activity_main.xml'),
+    'utf8'
+  );
+  const localServerSrc = fs.readFileSync(
+    path.join(apkDir, 'app/src/main/java/tv/soraka/app/SorakaLocalServer.kt'),
+    'utf8'
+  );
+  const netSecCfg = fs.readFileSync(
+    path.join(apkDir, 'app/src/main/res/xml/network_security_config.xml'),
+    'utf8'
+  );
   const mainActivity = fs.readFileSync(
     path.join(apkDir, 'app/src/main/java/tv/soraka/app/MainActivity.kt'),
+    'utf8'
+  );
+  const authModalSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AuthGateModal.tsx'),
     'utf8'
   );
   const buildGradle = fs.readFileSync(path.join(apkDir, 'app/build.gradle.kts'), 'utf8');
   const config = JSON.parse(fs.readFileSync(path.join(apkDir, 'soraka.config.json'), 'utf8'));
 
   assert.equal(fs.existsSync(apkBinary), true);
-  assert.equal(fs.statSync(apkBinary).size > 500_000, true);
+  assert.equal(fs.statSync(apkBinary).size > 5_000_000, true);
   assert.equal(fs.existsSync(fallbackAsset), true);
-  assert.equal(config.versionName, '1.1.0');
-  assert.equal(buildGradle.includes('versionName = "1.1.0"'), true);
+  assert.equal(fs.existsSync(fallbackLogoAsset), true);
+  assert.equal(fallbackHtml.includes('soraka_brand_logo.png'), true);
+  assert.equal(fallbackHtml.includes('<div class="logo">S</div>'), false);
+  assert.equal(topNavSrc.includes('soraka-brand-logo.png'), true);
+  assert.equal(fs.existsSync(bundledIndex), true);
+  assert.equal(fs.existsSync(splashLogoAsset), true);
+  assert.equal(activityMainXml.includes('@drawable/soraka_brand_logo'), true);
+  assert.equal(activityMainXml.includes('android:text="S"'), false);
+  assert.equal(config.versionName, '2.1.1');
+  assert.equal(config.versionCode, 13);
+  assert.equal(buildGradle.includes('versionName = "2.1.1"'), true);
+  assert.equal(buildGradle.includes('versionCode = 13'), true);
+  assert.equal(netSecCfg.includes('127.0.0.1'), true);
+  assert.equal(localServerSrc.includes('class SorakaLocalServer'), true);
+  assert.equal(localServerSrc.includes('expandTitleVariants'), true);
+  assert.equal(localServerSrc.includes('isBloggerVideoEmbedUrl'), true);
+  assert.equal(localServerSrc.includes('isMangaDex -> "https://mangadex.org/"'), true);
+  assert.equal(localServerSrc.includes('Access-Control-Allow-Private-Network: true'), true);
+  assert.equal(localServerSrc.includes('/api/home-feed'), true);
+  assert.equal(localServerSrc.includes('/api/anime/skip-times'), true);
+  assert.equal(localServerSrc.includes('searchOploverz'), true);
+  assert.equal(localServerSrc.includes('queryWeebCentralSearch'), true);
+  assert.equal(localServerSrc.includes('/api/image-proxy'), true);
+  assert.equal(localServerSrc.includes('/api/subtitles/search'), true);
+  assert.equal(localServerSrc.includes('/api/subtitles/fetch'), true);
+  assert.equal(localServerSrc.includes('/api/subtitles/translate'), true);
+  assert.equal(localServerSrc.includes('queryShikimori'), true);
+  assert.equal(localServerSrc.includes('path.startsWith("/api/admin/")'), true);
+  assert.equal(mainActivity.includes('launchStandaloneApp'), true);
+  assert.equal(mainActivity.includes('interceptStandaloneRequest'), true);
+  assert.equal(mainActivity.includes('ServiceWorkerController'), true);
+  assert.equal(mainActivity.includes('isStandaloneMode'), true);
+  assert.equal(mainActivity.includes('setRequestedWithHeaderOriginAllowList'), true);
+  assert.equal(mainActivity.includes('newChooseAccountIntent'), true);
+  assert.equal(mainActivity.includes('getDeviceGoogleEmail'), true);
+  assert.equal(mainActivity.includes('pickPhoneGoogleAccount'), true);
+  assert.equal(mainActivity.includes('SorakaLocalServer'), true);
   assert.equal(mainActivity.includes('onReceivedHttpError'), true);
   assert.equal(mainActivity.includes('onRenderProcessGone'), true);
   assert.equal(mainActivity.includes('SorakaBridge'), true);
-  assert.equal(mainActivity.includes('replace("; wv", "")'), true);
+  assert.equal(mainActivity.includes('buildCleanUserAgent'), true);
   assert.equal(mainActivity.includes('file:///android_asset/fallback.html'), true);
+  // AuthGateModal supports Continue with Google, Auto Phone Google Login, Sign In, and Create Account
+  assert.equal(authModalSrc.includes('signInWithGoogle'), true);
+  assert.equal(authModalSrc.includes('signInWithPhoneGoogleAccount'), true);
+  assert.equal(authModalSrc.includes('signInWithEmail'), true);
+  assert.equal(authModalSrc.includes('signUpWithEmail'), true);
 });
+

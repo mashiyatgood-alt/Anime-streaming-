@@ -143,7 +143,9 @@ export function MangaReaderModal({
   const [chapterNum, setChapterNum] = useState<number>(
     initialChapterNumber || savedProg?.chapterNumber || 1
   );
-  const [sourcePref, setSourcePref] = useState<'auto' | 'mangadex' | 'komiku'>('auto');
+  const [sourcePref, setSourcePref] = useState<
+    'auto' | 'weebcentral' | 'mangadex' | 'mangapill' | 'mangakatana' | 'komiku'
+  >('auto');
   const [activeSource, setActiveSource] = useState<string>('auto');
   const [availableSources, setAvailableSources] = useState<SourceInfo[]>([]);
 
@@ -200,8 +202,17 @@ export function MangaReaderModal({
     }
 
     setLoadingChapters(true);
+    const chapterParams = new URLSearchParams({
+      title: item.title,
+      source: sourcePref,
+    });
+    if (item.nativeTitle) chapterParams.set('nativeTitle', item.nativeTitle);
+    if (Array.isArray(item.aliases) && item.aliases.length > 0) {
+      chapterParams.set('aliases', item.aliases.slice(0, 6).join('|'));
+    }
+    if (item.isAdult) chapterParams.set('includeAdult', '1');
     fetch(
-      `/api/manga/${encodeURIComponent(item.id)}/chapters?title=${encodeURIComponent(item.title)}&source=${sourcePref}`
+      `/api/manga/${encodeURIComponent(item.id)}/chapters?${chapterParams.toString()}`
     )
       .then((r) => r.json())
       .then((data) => {
@@ -297,6 +308,7 @@ export function MangaReaderModal({
     const params = new URLSearchParams({
       mediaId: item.id,
       title: item.title,
+      aliases: (item.aliases || []).slice(0, 6).join('|'),
       chapter: String(activeChapter.number),
       externalChapterId: activeChapter.externalChapterId || '',
     });
@@ -768,20 +780,30 @@ export function MangaReaderModal({
           </button>
 
           {enabledSources.length > 1 && (
-            <SmartDropdown<'auto' | 'mangadex' | 'komiku'>
+            <SmartDropdown<'auto' | 'weebcentral' | 'mangadex' | 'mangapill' | 'mangakatana' | 'komiku'>
               ariaLabel="Switch comic source"
               value={
                 sourcePref === 'auto'
-                  ? ((activeSource === 'mangadex' || activeSource === 'komiku'
+                  ? ((activeSource === 'weebcentral' ||
+                      activeSource === 'mangadex' ||
+                      activeSource === 'mangapill' ||
+                      activeSource === 'mangakatana' ||
+                      activeSource === 'komiku'
                       ? activeSource
-                      : 'auto') as 'auto' | 'mangadex' | 'komiku')
+                      : 'auto') as
+                      | 'auto'
+                      | 'weebcentral'
+                      | 'mangadex'
+                      | 'mangapill'
+                      | 'mangakatana'
+                      | 'komiku')
                   : sourcePref
               }
               onChange={(val) => setSourcePref(val)}
-              minMenuWidth={200}
+              minMenuWidth={220}
               buttonClassName="min-h-[38px] py-1.5"
               options={enabledSources.map((s) => ({
-                value: s.id as 'mangadex' | 'komiku',
+                value: s.id as 'weebcentral' | 'mangadex' | 'mangapill' | 'komiku',
                 label: s.label,
               }))}
             />
@@ -871,7 +893,7 @@ export function MangaReaderModal({
               Chapter pages are temporarily unavailable on this mirror.
             </p>
             <p className="text-xs text-[#9BA1AE]">
-              Tap retry below or switch between MangaDex & Komiku sources to load real scanned pages.
+              Tap retry below or switch between English Full-HD mirrors (WeebCentral, MangaDex HD, MangaPill).
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2.5">
               <button
@@ -884,10 +906,18 @@ export function MangaReaderModal({
               </button>
               <button
                 type="button"
-                onClick={() => setSourcePref((prev) => (prev === 'komiku' ? 'mangadex' : 'komiku'))}
+                onClick={() =>
+                  setSourcePref((prev) =>
+                    prev === 'weebcentral'
+                      ? 'mangadex'
+                      : prev === 'mangadex'
+                        ? 'mangapill'
+                        : 'weebcentral'
+                  )
+                }
                 className="px-4 py-2 text-xs font-semibold rounded-xl bg-[#161224] hover:bg-[#221b38] text-[#e9d5ff] border border-[#a855f7]/35"
               >
-                Switch Source ({sourcePref === 'komiku' ? 'MangaDex' : 'Komiku'})
+                Switch English Mirror
               </button>
             </div>
           </div>

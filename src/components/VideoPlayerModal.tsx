@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
   Bookmark,
+  Captions,
   Cast,
   Check,
   ChevronLeft,
@@ -10,7 +11,12 @@ import {
   DownloadCloud,
   FastForward,
   Lock,
+  Maximize,
+  Minimize,
+  Pause,
+  Play,
   RefreshCw,
+  RotateCcw,
   SkipForward,
   Users,
   X,
@@ -29,9 +35,12 @@ import {
   findMirrorForResolution,
   getAnimeSagaGroups,
   resolveMediaEpisodes,
-  shouldShowSkipIntro,
-  shouldShowSkipOutro,
 } from '../utils/episodeHelpers';
+import {
+  EMPTY_SKIP_TIMES,
+  findActiveSkipSegment,
+  type EpisodeSkipTimes,
+} from '../utils/aniSkip';
 import {
   cancelOfflineEpisodeDownload,
   getOfflineEpisode,
@@ -42,9 +51,25 @@ import {
 import { calculateVideoProgressPercent, formatDuration } from '../utils/progress';
 import { isFrameBlockedStreamUrl, isSafeEmbedUrl } from '../utils/sankaMapper';
 import { shouldApplyRemoteSeek } from '../utils/watchParty';
+import {
+  findActiveSubtitleCues,
+  getCachedSubtitleCues,
+  loadSubtitlePrefs,
+  normalizeSubtitleLanguage,
+  parseSeasonAndEpisode,
+  saveCachedSubtitleCues,
+  saveSubtitlePrefs,
+  serializeCuesToVtt,
+  type OnlineSubtitleTrack,
+  type SubtitleCue,
+  type SubtitleStylePrefs,
+} from '../utils/subtitleEngine';
+import { findTranslateLanguage } from '../utils/translateLanguages';
 import { AuthGateModal } from './AuthGateModal';
 import { MediaPoster } from './MediaPoster';
 import { SmartDropdown } from './SmartDropdown';
+import { SorakaVideoOverlayControls } from './SorakaVideoOverlayControls';
+import { SubtitleDrawer, type AvailableSubtitleLang } from './SubtitleDrawer';
 import { WatchPartyPanel, type FloatingPartyReaction } from './WatchPartyPanel';
 
 interface VideoPlayerModalProps {
@@ -268,6 +293,31 @@ export function VideoPlayerModal({
   );
   const [floatingReactions, setFloatingReactions] = useState<FloatingPartyReaction[]>([]);
 
+  // Online Human-Made Subtitles (CC) state
+  const [subDrawerOpen, setSubDrawerOpen] = useState<boolean>(false);
+  const [subPrefs, setSubPrefs] = useState<SubtitleStylePrefs>(() => loadSubtitlePrefs());
+  const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(true);
+  const [subTracks, setSubTracks] = useState<OnlineSubtitleTrack[]>([]);
+  const [subLanguages, setSubLanguages] = useState<AvailableSubtitleLang[]>([]);
+  const [subResolvedTitle, setSubResolvedTitle] = useState<string>(item.title);
+  const [subSearching, setSubSearching] = useState<boolean>(false);
+  const [subSearchError, setSubSearchError] = useState<string | null>(null);
+  const [activeSubTrack, setActiveSubTrack] = useState<OnlineSubtitleTrack | null>(null);
+  const [activeSubCues, setActiveSubCues] = useState<SubtitleCue[]>([]);
+  const [loadingSubTrackId, setLoadingSubTrackId] = useState<string | null>(null);
+  const [translatingSubLang, setTranslatingSubLang] = useState<string | null>(null);
+  const [subOffsetSec, setSubOffsetSec] = useState<number>(0);
+  const [subClockSec, setSubClockSec] = useState<number>(0);
+  const [iframeSubRunning, setIframeSubRunning] = useState<boolean>(true);
+  const [videoDuration, setVideoDuration] = useState<number>(0);
+  const [bufferedEnd, setBufferedEnd] = useState<number>(0);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState<boolean>(false);
+  const [pseudoFullscreen, setPseudoFullscreen] = useState<boolean>(false);
+  const [customHudVisible, setCustomHudVisible] = useState<boolean>(true);
+  const [episodeSkipTimes, setEpisodeSkipTimes] = useState<EpisodeSkipTimes>(EMPTY_SKIP_TIMES);
+
+  const originalSubTrackRef = useRef<OnlineSubtitleTrack | null>(null);
+  const originalSubCuesRef = useRef<SubtitleCue[]>([]);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const failedUrlsRef = useRef<Set<string>>(new Set());
@@ -278,6 +328,11 @@ export function VideoPlayerModal({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const timeRef = useRef(currentTime);
   timeRef.current = currentTime;
+  const subPrefsRef = useRef(subPrefs);
+  subPrefsRef.current = subPrefs;
+  const subtitlesEnabledRef = useRef(subtitlesEnabled);
+  subtitlesEnabledRef.current = subtitlesEnabled;
+  const subSearchSeqRef = useRef(0);
 
   const flashControlFeedback = useCallback((msg: string) => {
     setControlFeedback(msg);
@@ -285,6 +340,433 @@ export function VideoPlayerModal({
       setControlFeedback((prev) => (prev === msg ? null : prev));
     }, 2600);
   }, []);
+
+  const parsedSubQuery = useMemo(
+    () => parseSeasonAndEpisode(item.title, currentEpisode?.number || 1),
+    [item.title, currentEpisode?.number]
+  );
+
+  const isDirectVideoStream = Boolean(sankaStreamUrl) && streamKind === 'video';
+
+  const handleUpdateSubPrefs = useCallback((patch: Partial<SubtitleStylePrefs>) => {
+    setSubPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveSubtitlePrefs(next);
+      return next;
+    });
+  }, []);
+
+  const handleSelectSubtitleTrack = useCallback(
+    async (track: OnlineSubtitleTrack, options?: { silent?: boolean }) => {
+      setLoadingSubTrackId(track.id);
+      setSubSearchError(null);
+      try {
+        let cues = getCachedSubtitleCues(track.url);
+        if (!cues) {
+          const res = await fetch(
+            `/api/subtitles/fetch?url=${encodeURIComponent(track.url)}`
+          );
+          const data = await res.json().catch(() => null);
+          if (!res.ok || !Array.isArray(data?.cues) || data.cues.length === 0) {
+            throw new Error(data?.error || 'Could not load subtitle file from source');
+          }
+          cues = data.cues as SubtitleCue[];
+          saveCachedSubtitleCues(track.url, cues);
+        }
+
+        originalSubTrackRef.current = track;
+        originalSubCuesRef.current = cues;
+        setActiveSubTrack(track);
+        setActiveSubCues(cues);
+        setSubtitlesEnabled(true);
+        setSubOffsetSec(0);
+        handleUpdateSubPrefs({ preferredLang: track.languageCode });
+        if (!isDirectVideoStream) {
+          setIframeSubRunning(true);
+        }
+        if (!options?.silent) {
+          flashControlFeedback(`Subtitles Loaded: ${track.languageNative}`);
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Failed to download selected subtitle track.';
+        setSubSearchError(msg);
+      } finally {
+        setLoadingSubTrackId(null);
+      }
+    },
+    [flashControlFeedback, handleUpdateSubPrefs, isDirectVideoStream]
+  );
+
+  const runOnlineSubtitleSearch = useCallback(
+    async (
+      query: string,
+      season: number,
+      episode: number,
+      options?: { autoPickPreferred?: boolean }
+    ) => {
+      const reqSeq = ++subSearchSeqRef.current;
+      setSubSearching(true);
+      setSubSearchError(null);
+      try {
+        const params = new URLSearchParams({
+          title: item.title,
+          q: query,
+          season: String(season),
+          episode: String(episode),
+          mediaType: item.mediaType,
+        });
+        const res = await fetch(`/api/subtitles/search?${params.toString()}`);
+        const data = await res.json().catch(() => null);
+        if (reqSeq !== subSearchSeqRef.current) return;
+        if (!res.ok || !data) {
+          throw new Error(data?.error || 'Online subtitle search temporarily unavailable.');
+        }
+        const nextTracks: OnlineSubtitleTrack[] = Array.isArray(data.tracks) ? data.tracks : [];
+        const nextLangs: AvailableSubtitleLang[] = Array.isArray(data.availableLanguages)
+          ? data.availableLanguages
+          : [];
+        setSubTracks(nextTracks);
+        setSubLanguages(nextLangs);
+        setSubResolvedTitle(
+          typeof data.resolvedTitle === 'string' && data.resolvedTitle
+            ? data.resolvedTitle
+            : query
+        );
+
+        const prefLang = subPrefsRef.current.preferredLang;
+        if (
+          options?.autoPickPreferred &&
+          subtitlesEnabledRef.current &&
+          prefLang &&
+          nextTracks.length > 0
+        ) {
+          const match = nextTracks.find((t) => t.languageCode === prefLang);
+          if (match) {
+            void handleSelectSubtitleTrack(match, { silent: true });
+          }
+        }
+      } catch (err) {
+        if (reqSeq !== subSearchSeqRef.current) return;
+        setSubTracks([]);
+        setSubLanguages([]);
+        setSubSearchError(
+          err instanceof Error ? err.message : 'Could not search online subtitles.'
+        );
+      } finally {
+        if (reqSeq === subSearchSeqRef.current) {
+          setSubSearching(false);
+        }
+      }
+    },
+    [handleSelectSubtitleTrack, item.mediaType, item.title]
+  );
+
+  // Auto-search online community subtitles whenever series or episode changes
+  useEffect(() => {
+    setActiveSubTrack(null);
+    setActiveSubCues([]);
+    setSubOffsetSec(0);
+    setSubClockSec(0);
+    setSubResolvedTitle(parsedSubQuery.baseTitle);
+    void runOnlineSubtitleSearch(
+      parsedSubQuery.baseTitle,
+      parsedSubQuery.season,
+      parsedSubQuery.episode,
+      { autoPickPreferred: true }
+    );
+  }, [
+    item.id,
+    parsedSubQuery.baseTitle,
+    parsedSubQuery.episode,
+    parsedSubQuery.season,
+    runOnlineSubtitleSearch,
+  ]);
+
+  // High-precision subtitle playback clock (120ms polling on direct <video>, 200ms smooth timer on iframe)
+  useEffect(() => {
+    if (!subtitlesEnabled || activeSubCues.length === 0) return;
+    if (isDirectVideoStream) {
+      const timer = window.setInterval(() => {
+        if (videoRef.current) {
+          setSubClockSec(videoRef.current.currentTime);
+        }
+      }, 120);
+      return () => window.clearInterval(timer);
+    }
+
+    if (!iframeSubRunning) return;
+    const timer = window.setInterval(() => {
+      setSubClockSec((prev) => {
+        const next = prev + 0.2 * playbackRate;
+        const maxDur = currentEpisode?.durationSeconds || 1500;
+        return next >= maxDur ? maxDur : next;
+      });
+    }, 200);
+    return () => window.clearInterval(timer);
+  }, [
+    activeSubCues.length,
+    currentEpisode?.durationSeconds,
+    iframeSubRunning,
+    isDirectVideoStream,
+    playbackRate,
+    subtitlesEnabled,
+  ]);
+
+  const isStageFullscreen = isNativeFullscreen || pseudoFullscreen;
+
+  useEffect(() => {
+    const syncFs = () => {
+      const fsEl =
+        document.fullscreenElement ||
+        (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement ||
+        null;
+      // If a nested <video> or <iframe> entered fullscreen instead of our stage wrapper,
+      // exit native child fullscreen and activate stage fullscreen so subtitles NEVER disappear!
+      if (fsEl && stageRef.current && fsEl !== stageRef.current && stageRef.current.contains(fsEl)) {
+        const doc = document as Document & { webkitExitFullscreen?: () => Promise<void> | void };
+        if (doc.exitFullscreen) {
+          void doc.exitFullscreen().catch(() => {});
+        } else if (doc.webkitExitFullscreen) {
+          void doc.webkitExitFullscreen();
+        }
+        setPseudoFullscreen(true);
+        setIsNativeFullscreen(false);
+        return;
+      }
+      setIsNativeFullscreen(Boolean(fsEl && stageRef.current && fsEl === stageRef.current));
+    };
+    const onFsError = () => {
+      setPseudoFullscreen(true);
+    };
+    document.addEventListener('fullscreenchange', syncFs);
+    document.addEventListener('webkitfullscreenchange', syncFs as EventListener);
+    document.addEventListener('fullscreenerror', onFsError);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFs);
+      document.removeEventListener('webkitfullscreenchange', syncFs as EventListener);
+      document.removeEventListener('fullscreenerror', onFsError);
+    };
+  }, []);
+
+  const handleToggleFullscreen = useCallback(() => {
+    const el = stageRef.current as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    if (isNativeFullscreen || doc.fullscreenElement || doc.webkitFullscreenElement) {
+      if (doc.exitFullscreen) {
+        void doc.exitFullscreen().catch(() => {});
+      } else if (doc.webkitExitFullscreen) {
+        void doc.webkitExitFullscreen();
+      }
+      setPseudoFullscreen(false);
+      return;
+    }
+    if (pseudoFullscreen) {
+      setPseudoFullscreen(false);
+      return;
+    }
+    if (el?.requestFullscreen) {
+      el.requestFullscreen()
+        .then(() => {
+          try {
+            const scr = window.screen as Screen & {
+              orientation?: { lock?: (mode: string) => Promise<void> };
+            };
+            void scr.orientation?.lock?.('landscape').catch(() => {});
+          } catch {
+            // orientation lock optional
+          }
+        })
+        .catch(() => {
+          setPseudoFullscreen(true);
+        });
+    } else if (el?.webkitRequestFullscreen) {
+      try {
+        el.webkitRequestFullscreen();
+      } catch {
+        setPseudoFullscreen(true);
+      }
+    } else {
+      setPseudoFullscreen(true);
+    }
+  }, [isNativeFullscreen, pseudoFullscreen]);
+
+  const handleSeekTo = useCallback((nextTime: number) => {
+    const v = videoRef.current;
+    const clamped = Math.max(0, nextTime);
+    if (v) {
+      v.currentTime = clamped;
+    }
+    timeRef.current = clamped;
+    setCurrentTime(clamped);
+    setSubClockSec(clamped);
+    if (Date.now() > remoteSyncGuardUntilRef.current) {
+      setPlaybackSignal((prev) => ({ seq: prev.seq + 1, kind: 'seek' }));
+    }
+  }, []);
+
+  const handleTranslateActiveSubtitle = useCallback(
+    async (targetLang: string) => {
+      const sourceCues =
+        originalSubCuesRef.current.length > 0 ? originalSubCuesRef.current : activeSubCues;
+      const baseTrack = originalSubTrackRef.current || activeSubTrack;
+      if (!baseTrack || sourceCues.length === 0) return;
+
+      const langOpt = findTranslateLanguage(targetLang);
+      setTranslatingSubLang(langOpt.code);
+      setSubSearchError(null);
+      try {
+        const res = await fetch('/api/subtitles/translate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            cues: sourceCues,
+            targetLang: langOpt.code,
+            sourceLang: 'auto',
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !Array.isArray(data?.cues) || data.cues.length === 0) {
+          throw new Error(data?.error || 'Subtitle translation failed');
+        }
+        const meta = normalizeSubtitleLanguage(langOpt.code);
+        const finalNative = langOpt.nativeName || meta.native;
+        const finalLabel = langOpt.name || meta.label;
+        setActiveSubCues(data.cues as SubtitleCue[]);
+        setActiveSubTrack({
+          ...baseTrack,
+          id: `${baseTrack.id}-tr-${langOpt.code}`,
+          languageCode: langOpt.code,
+          languageLabel: finalLabel,
+          languageNative: finalNative,
+          isTranslated: true,
+        });
+        setSubtitlesEnabled(true);
+        handleUpdateSubPrefs({ preferredLang: langOpt.code });
+        flashControlFeedback(`Subtitles Translated → ${finalNative}`);
+      } catch (err) {
+        setSubSearchError(
+          err instanceof Error ? err.message : 'Could not translate active subtitle track.'
+        );
+      } finally {
+        setTranslatingSubLang(null);
+      }
+    },
+    [activeSubCues, activeSubTrack, flashControlFeedback, handleUpdateSubPrefs]
+  );
+
+  const handleRestoreOriginalSubtitle = useCallback(() => {
+    if (!originalSubTrackRef.current || originalSubCuesRef.current.length === 0) return;
+    setActiveSubTrack(originalSubTrackRef.current);
+    setActiveSubCues(originalSubCuesRef.current);
+    setSubtitlesEnabled(true);
+    flashControlFeedback(`Restored Original: ${originalSubTrackRef.current.languageNative}`);
+  }, [flashControlFeedback]);
+
+  const handleUploadLocalSubtitle = useCallback(
+    (fileName: string, cues: SubtitleCue[]) => {
+      const localTrack: OnlineSubtitleTrack = {
+        id: `local-${Date.now()}`,
+        title: fileName.replace(/\.(srt|vtt|ass|ssa)$/i, ''),
+        fileName,
+        languageCode: 'local',
+        languageLabel: 'Local Sub',
+        languageNative: 'Local',
+        url: '',
+        source: 'Device File',
+        format: /\.vtt$/i.test(fileName)
+          ? 'vtt'
+          : /\.ass$|\.ssa$/i.test(fileName)
+            ? 'ass'
+            : 'srt',
+      };
+      setActiveSubTrack(localTrack);
+      setActiveSubCues(cues);
+      setSubtitlesEnabled(true);
+      setSubOffsetSec(0);
+      if (!isDirectVideoStream) {
+        setIframeSubRunning(true);
+      }
+      flashControlFeedback(`Loaded Local Sub: ${cues.length} lines`);
+    },
+    [flashControlFeedback, isDirectVideoStream]
+  );
+
+  const activeVisibleSubCues = useMemo(() => {
+    if (!subtitlesEnabled || activeSubCues.length === 0) return [];
+    const lookupTime = isDirectVideoStream
+      ? videoRef.current?.currentTime ?? subClockSec
+      : subClockSec;
+    return findActiveSubtitleCues(activeSubCues, lookupTime, subOffsetSec);
+  }, [activeSubCues, isDirectVideoStream, subClockSec, subOffsetSec, subtitlesEnabled]);
+
+  // Native WebVTT <track> fallback: stays 'hidden' during normal & stageRef fullscreen (zero double subs)
+  // and switches to 'showing' automatically if iOS/Android WebView ever forces native <video> fullscreen.
+  const nativeTrackRef = useRef<HTMLTrackElement | null>(null);
+  const [nativeVttBlobUrl, setNativeVttBlobUrl] = useState<string>('');
+
+  useEffect(() => {
+    if (!subtitlesEnabled || activeSubCues.length === 0 || !isDirectVideoStream) {
+      setNativeVttBlobUrl('');
+      return;
+    }
+    const vttText = serializeCuesToVtt(activeSubCues, subOffsetSec);
+    if (!vttText) {
+      setNativeVttBlobUrl('');
+      return;
+    }
+    const blob = new Blob([vttText], { type: 'text/vtt;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    setNativeVttBlobUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [activeSubCues, isDirectVideoStream, subOffsetSec, subtitlesEnabled]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const syncNativeTrackMode = (forceShowing?: boolean) => {
+      const textTracks = video.textTracks;
+      if (!textTracks || textTracks.length === 0) return;
+      const fsEl =
+        document.fullscreenElement ||
+        (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement ||
+        null;
+      const isVideoElementFullscreen =
+        typeof forceShowing === 'boolean' ? forceShowing : fsEl === video;
+      const desiredMode: TextTrackMode =
+        subtitlesEnabled && isVideoElementFullscreen ? 'showing' : 'hidden';
+      for (let i = 0; i < textTracks.length; i += 1) {
+        if (textTracks[i].mode !== desiredMode) {
+          textTracks[i].mode = desiredMode;
+        }
+      }
+    };
+
+    syncNativeTrackMode();
+    const onWebkitBegin = () => syncNativeTrackMode(true);
+    const onWebkitEnd = () => syncNativeTrackMode(false);
+    const onFsChange = () => syncNativeTrackMode();
+
+    video.addEventListener('webkitbeginfullscreen', onWebkitBegin);
+    video.addEventListener('webkitendfullscreen', onWebkitEnd);
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+
+    return () => {
+      video.removeEventListener('webkitbeginfullscreen', onWebkitBegin);
+      video.removeEventListener('webkitendfullscreen', onWebkitEnd);
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+    };
+  }, [nativeVttBlobUrl, subtitlesEnabled, sankaStreamUrl, streamKind]);
 
   useEffect(() => {
     setActiveWatchPartyCode(partyCode);
@@ -391,15 +873,18 @@ export function VideoPlayerModal({
       .then((r) => (r.ok ? r.json() : null))
       .then(async (sankaData) => {
         if (!active) return;
-        if (applyStreamData(sankaData)) return;
-
-        // If episodeId mirror failed, cross-resolve across all providers by title + aliases
-        if (currentEpisode?.sankaEpisodeId) {
+        const primaryApplied = applyStreamData(sankaData);
+        // If primary episode mirror failed OR returned only a third-party iframe, cross-resolve across all
+        // providers by title + official aliases so we upgrade to a direct <video> HLS/MP4 stream whenever available!
+        if (currentEpisode?.sankaEpisodeId && (!primaryApplied || sankaData?.streamKind !== 'video')) {
           const altRes = await fetch(titleResolveUrl).catch(() => null);
           const altData = altRes && altRes.ok ? await altRes.json() : null;
           if (!active) return;
-          if (applyStreamData(altData)) return;
+          if (altData && (!primaryApplied || altData.streamKind === 'video')) {
+            if (applyStreamData(altData)) return;
+          }
         }
+        if (primaryApplied) return;
 
         if (offlinePlaybackUrl) {
           setSankaStreamUrl(offlinePlaybackUrl);
@@ -700,6 +1185,11 @@ export function VideoPlayerModal({
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
+        capLevelToPlayerSize: false,
+        abrEwmaDefaultEstimate: 5_000_000,
+        abrBandWidthFactor: 0.95,
+        abrBandWidthUpFactor: 0.85,
+        startLevel: -1,
         maxBufferLength: 35,
         maxMaxBufferLength: 90,
         backBufferLength: 30,
@@ -709,9 +1199,55 @@ export function VideoPlayerModal({
         loader: OfflineAwareHlsLoader as any,
       });
       hlsRef.current = hls;
+      const pickBestHlsLevel = (targetRes: VideoResolution) => {
+        const levels = hls.levels || [];
+        if (levels.length === 0) return;
+        const maxHeight =
+          targetRes === '360p'
+            ? 360
+            : targetRes === '480p'
+              ? 480
+              : targetRes === '720p'
+                ? 720
+                : targetRes === '1080p'
+                  ? 1080
+                  : 4320;
+        let bestIdx = levels.length - 1;
+        let bestHeight = -1;
+        levels.forEach((lvl, idx) => {
+          const h = Number(lvl.height || 0);
+          if (h > 0 && h <= maxHeight && h >= bestHeight) {
+            bestHeight = h;
+            bestIdx = idx;
+          }
+        });
+        if (bestHeight < 0) {
+          // Pick highest available level when stream heights are unlabeled or higher than cap
+          let highestIdx = 0;
+          let highestScore = -1;
+          levels.forEach((lvl, idx) => {
+            const score = Number(lvl.height || 0) * 100000 + Number(lvl.bitrate || 0);
+            if (score >= highestScore) {
+              highestScore = score;
+              highestIdx = idx;
+            }
+          });
+          bestIdx = highestIdx;
+        }
+        if (targetRes === 'Auto') {
+          hls.autoLevelCapping = -1;
+          hls.currentLevel = -1;
+          hls.nextLoadLevel = bestIdx;
+        } else {
+          hls.autoLevelCapping = bestIdx;
+          hls.currentLevel = bestIdx;
+          hls.nextLevel = bestIdx;
+        }
+      };
       hls.loadSource(sankaStreamUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        pickBestHlsLevel(resolution);
         video.playbackRate = playbackRate;
         void video.play().catch(() => {});
       });
@@ -741,6 +1277,82 @@ export function VideoPlayerModal({
 
     void handleVideoPlaybackFailure();
   }, [handleVideoPlaybackFailure, isCurrentHls, playbackRate, sankaStreamUrl, streamKind]);
+
+  // Dynamically switch HLS quality level when user picks a resolution (1080p/720p/480p/360p/Auto)
+  useEffect(() => {
+    const hls = hlsRef.current;
+    if (!hls || !hls.levels || hls.levels.length === 0) return;
+    const maxHeight =
+      resolution === '360p'
+        ? 360
+        : resolution === '480p'
+          ? 480
+          : resolution === '720p'
+            ? 720
+            : resolution === '1080p'
+              ? 1080
+              : 4320;
+    let bestIdx = hls.levels.length - 1;
+    let bestHeight = -1;
+    hls.levels.forEach((lvl, idx) => {
+      const h = Number(lvl.height || 0);
+      if (h > 0 && h <= maxHeight && h >= bestHeight) {
+        bestHeight = h;
+        bestIdx = idx;
+      }
+    });
+    if (resolution === 'Auto') {
+      hls.autoLevelCapping = -1;
+      hls.currentLevel = -1;
+    } else if (bestHeight > 0) {
+      hls.autoLevelCapping = bestIdx;
+      hls.currentLevel = bestIdx;
+      hls.nextLevel = bestIdx;
+    }
+  }, [resolution]);
+
+  // Fetch exact verified AniSkip v2 timestamps (OP / Recap / ED) for the active episode
+  useEffect(() => {
+    let active = true;
+    setEpisodeSkipTimes(EMPTY_SKIP_TIMES);
+    const epNumber = currentEpisode?.number || 1;
+    const malMatch = String(item.id || '').match(/^(?:mal|jikan)-(\d+)$/i);
+    const resolvedMalId =
+      typeof item.malId === 'number' && item.malId > 0
+        ? String(item.malId)
+        : malMatch
+          ? malMatch[1]
+          : '';
+    const params = new URLSearchParams({
+      title: item.title,
+      episode: String(epNumber),
+    });
+    if (resolvedMalId) {
+      params.set('malId', resolvedMalId);
+    }
+    if (Array.isArray(item.aliases) && item.aliases.length > 0) {
+      params.set('aliases', item.aliases.slice(0, 4).join('||'));
+    }
+    if (currentEpisode?.durationSeconds && currentEpisode.durationSeconds > 60) {
+      params.set('duration', String(Math.round(currentEpisode.durationSeconds)));
+    }
+    fetch(`/api/anime/skip-times?${params.toString()}`)
+      .then((res) => (res.ok ? res.json() : EMPTY_SKIP_TIMES))
+      .then((data: EpisodeSkipTimes) => {
+        if (!active) return;
+        if (data && typeof data === 'object' && data.found) {
+          setEpisodeSkipTimes(data);
+        } else {
+          setEpisodeSkipTimes(EMPTY_SKIP_TIMES);
+        }
+      })
+      .catch(() => {
+        if (active) setEpisodeSkipTimes(EMPTY_SKIP_TIMES);
+      });
+    return () => {
+      active = false;
+    };
+  }, [item.id, item.malId, item.title, item.aliases, currentEpisode?.number, currentEpisode?.durationSeconds]);
 
   // Apply real playbackRate directly to HTML5 <video> element
   useEffect(() => {
@@ -852,11 +1464,17 @@ export function VideoPlayerModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (subDrawerOpen) {
+          setSubDrawerOpen(false);
+        } else {
+          onClose();
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [onClose, subDrawerOpen]);
 
   const handleBookmarkTimestamp = async () => {
     const totalEps = Math.max(item.episodeCount || 0, episodes.length);
@@ -886,22 +1504,27 @@ export function VideoPlayerModal({
     setIsBuffering(false);
   };
 
-  const handleSkipIntro = () => {
-    const targetTime = Math.min(currentEpisode.durationSeconds - 2, currentEpisode.introEndSeconds + 1);
+  const activeSkipSegment = useMemo(
+    () => findActiveSkipSegment(currentTime, episodeSkipTimes),
+    [currentTime, episodeSkipTimes]
+  );
+
+  const handleSkipSegment = () => {
+    if (!activeSkipSegment) return;
+    if (activeSkipSegment.type === 'ed' && hasNextEpisode && nextEpisodeObj) {
+      handleSelectEpisode(nextEpisodeObj.number);
+      return;
+    }
+    const effectiveDuration =
+      videoDuration > 60 ? videoDuration : currentEpisode.durationSeconds || 1440;
+    const targetTime = Math.min(effectiveDuration - 1, activeSkipSegment.end);
     if (videoRef.current) {
       videoRef.current.currentTime = targetTime;
     }
     setCurrentTime(targetTime);
     setPlaybackSignal((prev) => ({ seq: prev.seq + 1, kind: 'seek' }));
-    flashControlFeedback(`Skipped Intro → ${formatDuration(targetTime)}`);
+    flashControlFeedback(`Skipped ${activeSkipSegment.type === 'recap' ? 'Recap' : activeSkipSegment.type === 'ed' ? 'Outro' : 'Intro'} → ${formatDuration(targetTime)}`);
   };
-
-  const showSkipIntro = shouldShowSkipIntro(
-    currentTime,
-    currentEpisode.introStartSeconds,
-    currentEpisode.introEndSeconds
-  );
-  const showSkipOutro = shouldShowSkipOutro(currentTime, currentEpisode.durationSeconds);
 
   const handleResolutionChange = (val: VideoResolution) => {
     if (!isResolutionAllowed(subscription.tier, val, user?.email)) {
@@ -1073,8 +1696,8 @@ export function VideoPlayerModal({
       className="fixed inset-0 z-50 bg-[#050508]/95 backdrop-blur-md flex flex-col overflow-y-auto animate-modal-in"
     >
       {/* Top Player Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 sm:px-6 py-3 border-b border-[#a855f7]/20 bg-[#08060e]">
-        <div className="min-w-0 flex-1">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-2.5 px-4 sm:px-6 py-3 border-b border-[#a855f7]/20 bg-[#08060e]">
+        <div className="min-w-0 w-full sm:w-auto sm:flex-1">
           <p className="text-xs text-[#9BA1AE] truncate">
             {item.origin} · {item.mediaType} · {activeServerLabel} · {resolution} · {playbackRate}x
           </p>
@@ -1084,6 +1707,28 @@ export function VideoPlayerModal({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            data-testid="cc-sub-button"
+            onClick={() => setSubDrawerOpen(true)}
+            aria-label="Open online subtitles and CC"
+            title="Online human-made subtitles (Bangla, English, Hindi & more)"
+            className={`px-2.5 py-2 text-xs font-bold rounded-lg border flex items-center gap-1.5 whitespace-nowrap min-h-[38px] transition-colors ${
+              subtitlesEnabled && activeSubTrack
+                ? 'bg-[#a855f7]/30 border-[#d946ef] text-[#f0abfc] shadow-[0_0_16px_rgba(168,85,247,0.3)]'
+                : 'bg-[#141022] hover:bg-[#1e1833] text-[#e9d5ff] border-[#a855f7]/35'
+            }`}
+          >
+            <Captions className="w-4 h-4 text-[#d946ef]" aria-hidden="true" />
+            <span>
+              {subtitlesEnabled && activeSubTrack
+                ? `CC · ${activeSubTrack.languageCode.toUpperCase()}`
+                : subTracks.length > 0
+                  ? `CC (${subTracks.length})`
+                  : 'CC / Sub'}
+            </span>
+          </button>
+
           {hasNextEpisode && (
             <button
               type="button"
@@ -1202,10 +1847,17 @@ export function VideoPlayerModal({
             <div
               ref={stageRef}
               data-stream-kind={sankaStreamUrl ? streamKind : fallbackYoutubeId ? 'youtube' : 'none'}
-              className="relative aspect-video w-full rounded-xl overflow-hidden bg-black border border-[#a855f7]/25"
+              data-fullscreen={isStageFullscreen ? 'true' : 'false'}
+              className={
+                pseudoFullscreen
+                  ? 'fixed inset-0 z-[9999] w-screen h-screen bg-black overflow-hidden'
+                  : isNativeFullscreen
+                    ? 'relative w-screen h-screen bg-black overflow-hidden'
+                    : 'relative aspect-video w-full rounded-xl overflow-hidden bg-black border border-[#a855f7]/25'
+              }
             >
               {controlFeedback && (
-                <div className="pointer-events-none absolute top-3 right-3 z-30 px-3 py-1.5 rounded-lg bg-[#0e0b16]/90 border border-[#d946ef]/50 text-xs font-bold text-[#f0abfc] shadow-lg animate-fade-in">
+                <div className="pointer-events-none absolute top-3 right-3 z-40 px-3 py-1.5 rounded-lg bg-[#0e0b16]/90 border border-[#d946ef]/50 text-xs font-bold text-[#f0abfc] shadow-lg animate-fade-in">
                   {controlFeedback}
                 </div>
               )}
@@ -1233,76 +1885,165 @@ export function VideoPlayerModal({
               {sankaStreamUrl ? (
                 <div className="relative w-full h-full bg-black">
                   {streamKind === 'video' ? (
-                    <video
-                      ref={videoRef}
-                      key={offlineDirectBlobUrl || sankaStreamUrl}
-                      src={isCurrentHls ? undefined : offlineDirectBlobUrl || sankaStreamUrl}
-                      controls
-                      autoPlay
-                      playsInline
-                      preload="auto"
-                      onLoadedMetadata={(e) => {
-                        e.currentTarget.playbackRate = playbackRate;
-                      }}
-                      onLoadedData={() => setIsBuffering(false)}
-                      onCanPlay={() => setIsBuffering(false)}
-                      onPlaying={() => setIsBuffering(false)}
-                      onWaiting={() => setIsBuffering(true)}
-                      onStalled={() => setIsBuffering(true)}
-                      onPlay={(e) => {
-                        e.currentTarget.playbackRate = playbackRate;
-                        setIsBuffering(false);
-                        setIsPlaying(true);
-                        if (Date.now() > remoteSyncGuardUntilRef.current) {
-                          timeRef.current = e.currentTarget.currentTime;
-                          setCurrentTime(e.currentTarget.currentTime);
-                          setPlaybackSignal((prev) => ({ seq: prev.seq + 1, kind: 'play' }));
-                        }
-                      }}
-                      onPause={(e) => {
-                        setIsBuffering(false);
-                        setIsPlaying(false);
-                        if (Date.now() > remoteSyncGuardUntilRef.current) {
-                          timeRef.current = e.currentTarget.currentTime;
-                          setCurrentTime(e.currentTarget.currentTime);
-                          setPlaybackSignal((prev) => ({ seq: prev.seq + 1, kind: 'pause' }));
-                        }
-                      }}
-                      onSeeked={(e) => {
-                        const seekTime = e.currentTarget.currentTime;
-                        timeRef.current = seekTime;
-                        setCurrentTime(seekTime);
-                        if (Date.now() > remoteSyncGuardUntilRef.current) {
-                          setPlaybackSignal((prev) => ({ seq: prev.seq + 1, kind: 'seek' }));
-                        }
-                      }}
-                      onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                      onError={() => {
-                        setIsBuffering(false);
-                        void handleVideoPlaybackFailure();
-                      }}
-                      onEnded={() => {
-                        setIsBuffering(false);
-                        setIsPlaying(false);
-                        if (hasNextEpisode) {
-                          if (autoNextEnabled) {
-                            setUpNextCountdown(5);
-                          } else {
-                            handleSelectEpisode(currentEpisode.number + 1);
+                    <>
+                      <video
+                        ref={videoRef}
+                        key={offlineDirectBlobUrl || sankaStreamUrl}
+                        src={isCurrentHls ? undefined : offlineDirectBlobUrl || sankaStreamUrl}
+                        autoPlay
+                        playsInline
+                        preload="auto"
+                        onLoadedMetadata={(e) => {
+                          e.currentTarget.playbackRate = playbackRate;
+                          if (Number.isFinite(e.currentTarget.duration)) {
+                            setVideoDuration(e.currentTarget.duration);
                           }
+                        }}
+                        onDurationChange={(e) => {
+                          if (Number.isFinite(e.currentTarget.duration)) {
+                            setVideoDuration(e.currentTarget.duration);
+                          }
+                        }}
+                        onProgress={(e) => {
+                          const b = e.currentTarget.buffered;
+                          if (b && b.length > 0) {
+                            setBufferedEnd(b.end(b.length - 1));
+                          }
+                        }}
+                        onLoadedData={() => setIsBuffering(false)}
+                        onCanPlay={() => setIsBuffering(false)}
+                        onPlaying={() => setIsBuffering(false)}
+                        onWaiting={() => setIsBuffering(true)}
+                        onStalled={() => setIsBuffering(true)}
+                        onPlay={(e) => {
+                          e.currentTarget.playbackRate = playbackRate;
+                          setIsBuffering(false);
+                          setIsPlaying(true);
+                          if (Date.now() > remoteSyncGuardUntilRef.current) {
+                            timeRef.current = e.currentTarget.currentTime;
+                            setCurrentTime(e.currentTarget.currentTime);
+                            setPlaybackSignal((prev) => ({ seq: prev.seq + 1, kind: 'play' }));
+                          }
+                        }}
+                        onPause={(e) => {
+                          setIsBuffering(false);
+                          setIsPlaying(false);
+                          if (Date.now() > remoteSyncGuardUntilRef.current) {
+                            timeRef.current = e.currentTarget.currentTime;
+                            setCurrentTime(e.currentTarget.currentTime);
+                            setPlaybackSignal((prev) => ({ seq: prev.seq + 1, kind: 'pause' }));
+                          }
+                        }}
+                        onSeeked={(e) => {
+                          const seekTime = e.currentTarget.currentTime;
+                          timeRef.current = seekTime;
+                          setCurrentTime(seekTime);
+                          setSubClockSec(seekTime);
+                          if (Date.now() > remoteSyncGuardUntilRef.current) {
+                            setPlaybackSignal((prev) => ({ seq: prev.seq + 1, kind: 'seek' }));
+                          }
+                        }}
+                        onTimeUpdate={(e) => {
+                          const t = e.currentTarget.currentTime;
+                          setCurrentTime(t);
+                          setSubClockSec(t);
+                        }}
+                        onError={() => {
+                          setIsBuffering(false);
+                          void handleVideoPlaybackFailure();
+                        }}
+                        onEnded={() => {
+                          setIsBuffering(false);
+                          setIsPlaying(false);
+                          if (hasNextEpisode) {
+                            if (autoNextEnabled) {
+                              setUpNextCountdown(5);
+                            } else {
+                              handleSelectEpisode(currentEpisode.number + 1);
+                            }
+                          }
+                        }}
+                        className="w-full h-full bg-black object-contain"
+                      >
+                        {nativeVttBlobUrl && (
+                          <track
+                            ref={nativeTrackRef}
+                            kind="subtitles"
+                            src={nativeVttBlobUrl}
+                            srcLang={activeSubTrack?.languageCode || 'en'}
+                            label={activeSubTrack?.languageNative || 'Subtitles'}
+                          />
+                        )}
+                      </video>
+                      <SorakaVideoOverlayControls
+                        videoRef={videoRef}
+                        stageRef={stageRef}
+                        title={item.title}
+                        episodeLabel={`Ep ${currentEpisode.number} · ${currentEpisode.title}`}
+                        isPlaying={isPlaying}
+                        isBuffering={isBuffering}
+                        currentTime={currentTime}
+                        duration={videoDuration || currentEpisode.durationSeconds || 0}
+                        bufferedEnd={bufferedEnd}
+                        playbackRate={playbackRate}
+                        onPlaybackRateChange={(rate) => {
+                          setPlaybackRate(rate);
+                          if (videoRef.current) videoRef.current.playbackRate = rate;
+                          flashControlFeedback(`Speed ${rate}x`);
+                        }}
+                        subtitlesEnabled={subtitlesEnabled}
+                        activeSubtitleLabel={activeSubTrack?.languageNative || null}
+                        onOpenSubtitles={() => setSubDrawerOpen(true)}
+                        onToggleSubtitles={() => {
+                          setSubtitlesEnabled((prev) => {
+                            const next = !prev;
+                            flashControlFeedback(next ? 'Subtitles ON (CC)' : 'Subtitles OFF');
+                            return next;
+                          });
+                        }}
+                        hasNextEpisode={hasNextEpisode}
+                        onNextEpisode={
+                          hasNextEpisode && nextEpisodeObj
+                            ? () => handleSelectEpisode(nextEpisodeObj.number)
+                            : undefined
                         }
-                      }}
-                      className="w-full h-full bg-black"
-                    />
+                        isFullscreen={isStageFullscreen}
+                        onToggleFullscreen={handleToggleFullscreen}
+                        onSeekTo={handleSeekTo}
+                        onHudVisibilityChange={setCustomHudVisible}
+                      />
+                    </>
                   ) : (
-                    <iframe
-                      key={sankaStreamUrl}
-                      title={`${item.title} Episode ${currentEpisode.number} (${activeServerLabel})`}
-                      src={sankaStreamUrl}
-                      allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
-                      referrerPolicy="strict-origin-when-cross-origin"
-                      className="w-full h-full border-0"
-                    />
+                    <>
+                      <iframe
+                        key={sankaStreamUrl}
+                        title={`${item.title} Episode ${currentEpisode.number} (${activeServerLabel})`}
+                        src={sankaStreamUrl}
+                        allow="autoplay; encrypted-media; picture-in-picture"
+                        referrerPolicy="strict-origin-when-cross-origin"
+                        className="w-full h-full border-0"
+                      />
+                      <button
+                        type="button"
+                        data-testid="iframe-stage-fullscreen-btn"
+                        onClick={handleToggleFullscreen}
+                        aria-label={isStageFullscreen ? 'Exit fullscreen' : 'Enter fullscreen with subtitles'}
+                        title={isStageFullscreen ? 'Exit Fullscreen' : 'Fullscreen (keeps CC subtitles visible)'}
+                        className="absolute top-3 right-3 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-black/75 hover:bg-[#7c3aed] text-white text-xs font-bold border border-[#a855f7]/50 backdrop-blur-sm shadow-lg transition-colors"
+                      >
+                        {isStageFullscreen ? (
+                          <>
+                            <Minimize className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Exit Fullscreen</span>
+                          </>
+                        ) : (
+                          <>
+                            <Maximize className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Fullscreen (CC)</span>
+                          </>
+                        )}
+                      </button>
+                    </>
                   )}
                   {isBuffering && streamKind === 'video' && (
                     <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35 z-20">
@@ -1324,10 +2065,30 @@ export function VideoPlayerModal({
                     src={buildYoutubeEmbedUrl(fallbackYoutubeId, {
                       playbackQuality: resolution,
                     })}
-                    allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                    allow="autoplay; encrypted-media; picture-in-picture"
                     referrerPolicy="strict-origin-when-cross-origin"
                     className="w-full h-full border-0"
                   />
+                  <button
+                    type="button"
+                    data-testid="iframe-stage-fullscreen-btn"
+                    onClick={handleToggleFullscreen}
+                    aria-label={isStageFullscreen ? 'Exit fullscreen' : 'Enter fullscreen with subtitles'}
+                    title={isStageFullscreen ? 'Exit Fullscreen' : 'Fullscreen (keeps CC subtitles visible)'}
+                    className="absolute top-3 right-3 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-black/75 hover:bg-[#7c3aed] text-white text-xs font-bold border border-[#a855f7]/50 backdrop-blur-sm shadow-lg transition-colors"
+                  >
+                    {isStageFullscreen ? (
+                      <>
+                        <Minimize className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Exit Fullscreen</span>
+                      </>
+                    ) : (
+                      <>
+                        <Maximize className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Fullscreen (CC)</span>
+                      </>
+                    )}
+                  </button>
                 </div>
               ) : (
                 <div className="relative w-full h-full flex items-center justify-center bg-[#090710] overflow-hidden">
@@ -1403,27 +2164,97 @@ export function VideoPlayerModal({
                 </div>
               )}
 
-              {/* Smart Skip Intro & Skip Outro Buttons */}
-              {showSkipIntro && !loadingStream && upNextCountdown === null && (
+              {/* Verified AniSkip Intro / Recap / Outro Button (never shown without verified timestamps or on errored/unloaded streams) */}
+              {activeSkipSegment &&
+                !loadingStream &&
+                !resolvingSeries &&
+                !streamError &&
+                upNextCountdown === null &&
+                ((Boolean(sankaStreamUrl) &&
+                  (isDirectVideoStream ? videoDuration > 60 && currentTime > 0 : isPlaying)) ||
+                  (!sankaStreamUrl && Boolean(fallbackYoutubeId) && isPlaying)) && (
                 <button
                   type="button"
-                  onClick={handleSkipIntro}
-                  className="absolute bottom-16 right-4 z-30 px-4 py-2 rounded-xl bg-[#0e0b16]/90 hover:bg-[#7c3aed] text-white text-xs font-bold border border-[#a855f7]/60 shadow-[0_6px_24px_rgba(124,58,237,0.45)] flex items-center gap-1.5 transition-colors"
+                  data-testid="skip-segment-btn"
+                  onClick={handleSkipSegment}
+                  className={
+                    activeSkipSegment.type === 'ed' && hasNextEpisode && nextEpisodeObj
+                      ? 'soraka-btn-primary absolute top-3 right-3 sm:top-auto sm:bottom-20 sm:right-4 z-30 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-white text-[11px] sm:text-xs font-bold flex items-center gap-1.5 shadow-[0_6px_24px_rgba(217,70,239,0.5)]'
+                      : 'absolute top-3 right-3 sm:top-auto sm:bottom-20 sm:right-4 z-30 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-[#0e0b16]/90 hover:bg-[#7c3aed] text-white text-[11px] sm:text-xs font-bold border border-[#a855f7]/60 shadow-[0_6px_24px_rgba(124,58,237,0.45)] flex items-center gap-1.5 transition-colors'
+                  }
                 >
-                  <FastForward className="w-3.5 h-3.5 text-[#f0abfc]" aria-hidden="true" />
-                  <span>Skip Intro</span>
+                  {activeSkipSegment.type === 'ed' && hasNextEpisode && nextEpisodeObj ? (
+                    <>
+                      <SkipForward className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Skip Outro · Next Ep {nextEpisodeObj.number}</span>
+                    </>
+                  ) : (
+                    <>
+                      <FastForward className="w-3.5 h-3.5 text-[#f0abfc]" aria-hidden="true" />
+                      <span>{activeSkipSegment.label}</span>
+                    </>
+                  )}
                 </button>
               )}
 
-              {showSkipOutro && hasNextEpisode && nextEpisodeObj && upNextCountdown === null && (
-                <button
-                  type="button"
-                  onClick={() => handleSelectEpisode(nextEpisodeObj.number)}
-                  className="soraka-btn-primary absolute bottom-16 right-4 z-30 px-4 py-2 rounded-xl text-white text-xs font-bold flex items-center gap-1.5 shadow-[0_6px_24px_rgba(217,70,239,0.5)]"
+              {/* Synced Online Subtitle Overlay (Stays 100% visible in Fullscreen!) */}
+              {subtitlesEnabled && activeVisibleSubCues.length > 0 && (
+                <div
+                  data-testid="subtitle-overlay"
+                  aria-live="polite"
+                  className={`pointer-events-none absolute inset-x-0 z-30 flex flex-col items-center gap-1 px-4 sm:px-10 text-center transition-all duration-200 ${
+                    subPrefs.verticalPosition === 'raised'
+                      ? isStageFullscreen
+                        ? 'bottom-28 sm:bottom-32'
+                        : 'bottom-20 sm:bottom-24'
+                      : isDirectVideoStream
+                        ? customHudVisible
+                          ? isStageFullscreen
+                            ? 'bottom-24 sm:bottom-28'
+                            : 'bottom-20 sm:bottom-24'
+                          : isStageFullscreen
+                            ? 'bottom-8 sm:bottom-12'
+                            : 'bottom-5 sm:bottom-7'
+                        : 'bottom-4 sm:bottom-8'
+                  }`}
                 >
-                  <SkipForward className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Skip Outro · Next Ep {nextEpisodeObj.number}</span>
-                </button>
+                  {activeVisibleSubCues.map((cue, idx) => (
+                    <div
+                      key={`${cue.start}-${idx}`}
+                      className={`max-w-[92%] sm:max-w-[82%] rounded-lg px-3.5 py-1.5 font-semibold leading-snug whitespace-pre-line break-words ${
+                        subPrefs.fontSize === 'sm'
+                          ? isStageFullscreen
+                            ? 'text-sm sm:text-lg'
+                            : 'text-xs sm:text-sm'
+                          : subPrefs.fontSize === 'lg'
+                            ? isStageFullscreen
+                              ? 'text-xl sm:text-3xl'
+                              : 'text-base sm:text-xl'
+                            : subPrefs.fontSize === 'xl'
+                              ? isStageFullscreen
+                                ? 'text-2xl sm:text-4xl'
+                                : 'text-lg sm:text-2xl'
+                              : isStageFullscreen
+                                ? 'text-lg sm:text-2xl'
+                                : 'text-sm sm:text-base'
+                      } ${
+                        subPrefs.textColor === 'yellow'
+                          ? 'text-amber-300'
+                          : subPrefs.textColor === 'cyan'
+                            ? 'text-cyan-200'
+                            : 'text-white'
+                      } ${
+                        subPrefs.bgOpacity === 'none'
+                          ? 'bg-transparent [text-shadow:0_2px_6px_rgba(0,0,0,0.98),0_0_3px_#000,0_0_8px_#000]'
+                          : subPrefs.bgOpacity === 'solid'
+                            ? 'bg-black/95 shadow-lg'
+                            : 'bg-black/75 backdrop-blur-[2px] shadow-md'
+                      }`}
+                    >
+                      {cue.text}
+                    </div>
+                  ))}
+                </div>
               )}
 
               {/* Auto-Next Countdown Overlay */}
@@ -1455,7 +2286,116 @@ export function VideoPlayerModal({
                   </div>
                 </div>
               )}
+
+              {/* Subtitle Drawer mounted inside Fullscreen stage when Fullscreen is active */}
+              {isStageFullscreen && (
+                <SubtitleDrawer
+                  containerMode="absolute"
+                  isOpen={subDrawerOpen}
+                  onClose={() => setSubDrawerOpen(false)}
+                  defaultTitle={parsedSubQuery.baseTitle}
+                  defaultSeason={parsedSubQuery.season}
+                  defaultEpisode={parsedSubQuery.episode}
+                  mediaType={item.mediaType}
+                  subtitlesEnabled={subtitlesEnabled}
+                  onToggleEnabled={(enabled) => {
+                    setSubtitlesEnabled(enabled);
+                    flashControlFeedback(enabled ? 'Subtitles Enabled (CC)' : 'Subtitles Hidden (CC OFF)');
+                  }}
+                  tracks={subTracks}
+                  availableLanguages={subLanguages}
+                  resolvedTitle={subResolvedTitle}
+                  searching={subSearching}
+                  searchError={subSearchError}
+                  activeTrack={activeSubTrack}
+                  activeCues={activeSubCues}
+                  loadingTrackId={loadingSubTrackId}
+                  translatingLang={translatingSubLang}
+                  offsetSeconds={subOffsetSec}
+                  onOffsetChange={(next) => setSubOffsetSec(next)}
+                  prefs={subPrefs}
+                  onUpdatePrefs={handleUpdateSubPrefs}
+                  onSearch={(q, s, e) => void runOnlineSubtitleSearch(q, s, e)}
+                  onSelectTrack={(track) => void handleSelectSubtitleTrack(track)}
+                  onTranslateActive={(lang) => void handleTranslateActiveSubtitle(lang)}
+                  onRestoreOriginal={handleRestoreOriginalSubtitle}
+                  hasOriginalTrack={Boolean(originalSubTrackRef.current && originalSubCuesRef.current.length > 0)}
+                  onUploadLocalFile={handleUploadLocalSubtitle}
+                />
+              )}
             </div>
+
+            {/* Compact Subtitle Sync Bar (shown when subtitles active on iframe embeds or when offset adjusted) */}
+            {activeSubTrack && activeSubCues.length > 0 && subtitlesEnabled && !isDirectVideoStream && (
+              <div
+                data-testid="iframe-subtitle-sync-bar"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#120d21] border border-[#a855f7]/35 px-3 py-2 text-xs"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setIframeSubRunning((v) => !v)}
+                    aria-label={iframeSubRunning ? 'Pause subtitle timer' : 'Play subtitle timer'}
+                    className="p-1.5 rounded-lg bg-[#a855f7] hover:bg-[#9333ea] text-white shrink-0"
+                  >
+                    {iframeSubRunning ? (
+                      <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                  </button>
+                  <span className="font-mono-nums font-bold text-[#f0abfc] shrink-0">
+                    {formatDuration(subClockSec)}
+                  </span>
+                  <span className="text-[11px] text-[#CBD0DA] truncate">
+                    CC Sync · {activeSubTrack.languageNative}
+                    {subOffsetSec !== 0 ? ` (${subOffsetSec > 0 ? '+' : ''}${subOffsetSec.toFixed(1)}s)` : ''}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 flex-wrap">
+                  {[-5, -1, 1, 5].map((delta) => (
+                    <button
+                      key={delta}
+                      type="button"
+                      onClick={() => setSubClockSec((t) => Math.max(0, t + delta))}
+                      className="px-2 py-1 rounded-md bg-[#1d1533] hover:bg-[#2a1f47] text-[11px] font-mono-nums font-semibold text-white border border-white/10"
+                    >
+                      {delta > 0 ? `+${delta}s` : `${delta}s`}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setSubClockSec(0)}
+                    title="Reset subtitle timer to 00:00"
+                    aria-label="Reset subtitle timer"
+                    className="p-1.5 rounded-md bg-[#1d1533] hover:bg-[#2a1f47] text-[#CBD0DA] border border-white/10"
+                  >
+                    <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubDrawerOpen(true)}
+                    className="px-2.5 py-1 rounded-md bg-[#a855f7]/25 hover:bg-[#a855f7]/40 text-[11px] font-bold text-[#f0abfc] border border-[#a855f7]/40"
+                  >
+                    CC Settings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleFullscreen}
+                    aria-label={isStageFullscreen ? 'Exit fullscreen' : 'Fullscreen with subtitles'}
+                    className="px-2.5 py-1 rounded-md bg-[#7c3aed] hover:bg-[#6d28d9] text-[11px] font-bold text-white flex items-center gap-1"
+                  >
+                    {isStageFullscreen ? (
+                      <Minimize className="w-3 h-3" aria-hidden="true" />
+                    ) : (
+                      <Maximize className="w-3 h-3" aria-hidden="true" />
+                    )}
+                    <span>{isStageFullscreen ? 'Exit' : 'Fullscreen'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {partyOpen && (
@@ -1716,6 +2656,42 @@ export function VideoPlayerModal({
           </div>
         </div>
       </div>
+
+      {/* Online Subtitles (CC) Drawer (when not in stage fullscreen) */}
+      {!isStageFullscreen && (
+        <SubtitleDrawer
+          isOpen={subDrawerOpen}
+          onClose={() => setSubDrawerOpen(false)}
+          defaultTitle={parsedSubQuery.baseTitle}
+          defaultSeason={parsedSubQuery.season}
+          defaultEpisode={parsedSubQuery.episode}
+          mediaType={item.mediaType}
+          subtitlesEnabled={subtitlesEnabled}
+          onToggleEnabled={(enabled) => {
+            setSubtitlesEnabled(enabled);
+            flashControlFeedback(enabled ? 'Subtitles Enabled (CC)' : 'Subtitles Hidden (CC OFF)');
+          }}
+          tracks={subTracks}
+          availableLanguages={subLanguages}
+          resolvedTitle={subResolvedTitle}
+          searching={subSearching}
+          searchError={subSearchError}
+          activeTrack={activeSubTrack}
+          activeCues={activeSubCues}
+          loadingTrackId={loadingSubTrackId}
+          translatingLang={translatingSubLang}
+          offsetSeconds={subOffsetSec}
+          onOffsetChange={(next) => setSubOffsetSec(next)}
+          prefs={subPrefs}
+          onUpdatePrefs={handleUpdateSubPrefs}
+          onSearch={(q, s, e) => void runOnlineSubtitleSearch(q, s, e)}
+          onSelectTrack={(track) => void handleSelectSubtitleTrack(track)}
+          onTranslateActive={(lang) => void handleTranslateActiveSubtitle(lang)}
+          onRestoreOriginal={handleRestoreOriginalSubtitle}
+          hasOriginalTrack={Boolean(originalSubTrackRef.current && originalSubCuesRef.current.length > 0)}
+          onUploadLocalFile={handleUploadLocalSubtitle}
+        />
+      )}
     </div>
   );
 }

@@ -347,7 +347,8 @@ export function classifyStreamUrl(url?: string): StreamKind {
 
 export function detectBlockedEmbedHtml(html: string): boolean {
   if (!html) return false;
-  return /loaded in sandbox mode|remove sandbox attribute|disable sandbox|please contact the site administrator|1xbet|melbet|mostbet|parimatch|betwinner|sandbox mode is not allowed|sandboxed iframe|krakenfiles\.com|cannot be embedded|sandboxed/i.test(
+  if (/"streams"\s*:\s*\[\s*\]/i.test(html)) return true;
+  return /loaded in sandbox mode|remove sandbox attribute|disable sandbox|please contact the site administrator|1xbet|melbet|mostbet|parimatch|betwinner|sandbox mode is not allowed|sandboxed iframe|krakenfiles\.com|cannot be embedded|sandboxed|an error occurred\.?\s*please try again later|this video is unavailable|playback on other websites has been disabled|file was deleted|video has been removed/i.test(
     html
   );
 }
@@ -366,7 +367,9 @@ export function extractDirectVideoUrlFromHtml(html: string): string {
     normalized.matchAll(/"(https?:\/\/[^"'\s\\]*googlevideo\.com\/videoplayback[^"'\s\\]+)"/gi)
   ).map((m) => m[1]);
   const preferredGv =
+    gvMatches.find((u) => /[?&]itag=37\b/i.test(u)) ||
     gvMatches.find((u) => /[?&]itag=22\b/i.test(u)) ||
+    gvMatches.find((u) => /[?&]itag=59\b/i.test(u)) ||
     gvMatches.find((u) => /[?&]itag=18\b/i.test(u)) ||
     gvMatches.find((u) => !/[?&]mime=audio/i.test(u));
   if (preferredGv && !/doubleclick|1xbet|ads|tracker|banner/i.test(preferredGv)) {
@@ -1181,6 +1184,9 @@ export function cleanEpisodeTitleForArtworkLookup(rawTitle: string): string {
   return clean;
 }
 
+const EDITION_SUFFIX_RE =
+  /\s*(?:\((?:digital\s*)?(?:official\s*)?(?:full\s*)?colou?red(?:\s*comics?)?(?:\s*edition)?\)|(?:digital\s+)?(?:official\s+)?(?:full\s+)?colou?red(?:\s+comics?)?(?:\s+edition)?|(?:fan\s+)?colou?red(?:\s+edition)?|remastered|uncensored|complete\s+edition|omnibus)\s*$/i;
+
 export function buildProgressiveTitleQueries(rawTitle: string): string[] {
   const base = cleanEpisodeTitleForArtworkLookup(rawTitle) || cleanSankaTitle(rawTitle);
   if (!base || base === 'Untitled Anime' || /^\d+$/.test(base)) return [];
@@ -1194,6 +1200,10 @@ export function buildProgressiveTitleQueries(rawTitle: string): string[] {
   };
 
   push(base);
+  const withoutEdition = base.replace(EDITION_SUFFIX_RE, '').trim();
+  if (withoutEdition && withoutEdition.length >= 2 && withoutEdition !== base) {
+    push(withoutEdition);
+  }
   if (/oujisama/i.test(base)) {
     push(base.replace(/oujisama/gi, 'Ouji-sama'));
   }
@@ -1216,6 +1226,11 @@ export function pickBestArtworkCandidate<T>(
 ): { item: T; score: number } | null {
   const cleanQuery = cleanEpisodeTitleForArtworkLookup(queryTitle) || cleanSankaTitle(queryTitle);
   if (!cleanQuery || candidates.length === 0) return null;
+  const queryForms = [cleanQuery];
+  const stripped = cleanQuery.replace(EDITION_SUFFIX_RE, '').trim();
+  if (stripped.length >= 2 && stripped.toLowerCase() !== cleanQuery.toLowerCase()) {
+    queryForms.push(stripped);
+  }
 
   let best: { item: T; score: number } | null = null;
   for (const cand of candidates) {
@@ -1223,7 +1238,13 @@ export function pickBestArtworkCandidate<T>(
       .map((t) => String(t || '').trim())
       .filter((t) => t.length >= 2);
     if (candTitles.length === 0) continue;
-    const score = Math.max(...candTitles.map((t) => scoreTitleMatch(cleanQuery, t)));
+    let score = 0;
+    for (const qf of queryForms) {
+      for (const t of candTitles) {
+        const s = scoreTitleMatch(qf, t);
+        if (s > score) score = s;
+      }
+    }
     if (score >= minScore && (!best || score > best.score)) {
       best = { item: cand, score };
     }

@@ -1,7 +1,19 @@
 import React, { useState } from 'react';
-import { AlertCircle, CheckCircle2, Film, Loader2, Lock, ShieldCheck, Sparkles, Tv, UserPlus } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Film,
+  Loader2,
+  Lock,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Tv,
+  UserPlus,
+} from 'lucide-react';
 import { usePlatform } from '../context/PlatformContext';
 import { useI18n } from '../context/I18nContext';
+import sorakaBrandLogo from '../assets/soraka-brand-logo.png';
 
 interface AuthGateModalProps {
   isOpen: boolean;
@@ -11,7 +23,17 @@ interface AuthGateModalProps {
 }
 
 export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: AuthGateModalProps) {
-  const { user, authError, clearAuthError, signInWithGoogle, signInWithEmail, signUpWithEmail } = usePlatform();
+  const {
+    user,
+    authError,
+    detectedDeviceGoogleEmail,
+    isAndroidApk,
+    clearAuthError,
+    signInWithGoogle,
+    signInWithPhoneGoogleAccount,
+    signInWithEmail,
+    signUpWithEmail,
+  } = usePlatform();
   const { locale } = useI18n();
 
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
@@ -33,6 +55,19 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
       await signInWithGoogle();
     } catch (err: any) {
       setLocalError(err?.message || 'Google sign-in was cancelled or blocked.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePhoneAutoLogin = async () => {
+    setLoading(true);
+    setLocalError(null);
+    clearAuthError();
+    try {
+      await signInWithPhoneGoogleAccount();
+    } catch (err: any) {
+      setLocalError(err?.message || 'Could not detect a Google account on this device.');
     } finally {
       setLoading(false);
     }
@@ -88,15 +123,23 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
         <div className="absolute top-10 right-10 w-72 h-72 rounded-full bg-[#d946ef]/15 blur-[100px]" />
       </div>
 
-      <div className="relative w-full max-w-md my-auto rounded-3xl bg-[#0e0b16]/98 border border-[#a855f7]/40 p-6 sm:p-8 shadow-[0_25px_80px_rgba(0,0,0,0.95)] space-y-6 text-center">
+      <div className="relative w-full max-w-md my-auto rounded-3xl bg-[#0e0b16]/98 border border-[#a855f7]/40 p-5 sm:p-7 shadow-[0_25px_80px_rgba(0,0,0,0.95)] space-y-5 text-center">
         {/* Brand & Glowing Badge Header */}
-        <div className="space-y-3">
+        <div className="space-y-2.5">
           <div className="flex justify-center">
             <div className="relative inline-block">
               <img
-                src="/assets/aistudio/file_000000004b28820894aceba859d6990d_2284d123.png"
+                src={sorakaBrandLogo}
                 alt="soraka.tv"
-                className="h-11 sm:h-12 w-auto object-contain mx-auto drop-shadow-[0_0_20px_rgba(168,85,247,0.7)]"
+                loading="eager"
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  if (!img.dataset.fallbackTried) {
+                    img.dataset.fallbackTried = '1';
+                    img.src = '/pwa-192x192.png';
+                  }
+                }}
+                className="h-10 sm:h-11 w-auto object-contain mx-auto drop-shadow-[0_0_20px_rgba(168,85,247,0.7)]"
               />
               <span className="absolute -top-2 -right-3 px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-gradient-to-r from-[#d946ef] to-[#7c3aed] text-white shadow-[0_0_12px_rgba(217,70,239,0.7)] border border-white/20">
                 VIP
@@ -106,7 +149,7 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
 
           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1b122c] border border-[#a855f7]/40 text-xs font-bold text-[#e9d5ff]">
             <Lock className="w-3.5 h-3.5 text-[#d946ef]" />
-            <span>{isBn ? 'সাইন ইন / সাইন আপ ছাড়া দেখা বা পড়া যাবে না' : 'Sign In Required To Access Content'}</span>
+            <span>{isBn ? 'সাইন ইন / সাইন আপ করে ভেতরে যান' : 'Sign In or Create Account'}</span>
           </div>
 
           <h2 className="text-xl sm:text-2xl font-display font-extrabold text-white tracking-tight leading-tight">
@@ -127,8 +170,8 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
           <p className="text-xs sm:text-sm text-[#CBD0DA] leading-relaxed max-w-sm mx-auto">
             {reason ||
               (isBn
-                ? 'Soraka.Tv-তে আনলিমিটেড অ্যানিমে স্ট্রিম এবং মাঙ্গা চ্যাপ্টার ফ্রিতে পড়তে দ্রুত সাইন ইন অথবা সাইন আপ করুন।'
-                : 'Sign in or sign up to stream 1080p anime, read full manga chapters, and sync your watch history.')}
+                ? 'ফোনের গুগল অ্যাকাউন্ট দিয়ে এক ক্লিকে অটো-লগইন করুন অথবা ইমেইল দিয়ে অ্যাকাউন্ট খুলুন।'
+                : 'Sign in with Google in one tap or use your email and password below.')}
           </p>
         </div>
 
@@ -160,24 +203,55 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
 
         {/* Error Alert */}
         {displayError && (
-          <div className="flex items-start gap-2 p-3 rounded-xl bg-purple-950/60 border border-[#a855f7]/50 text-xs text-[#f5d0fe] text-left animate-shake">
+          <div
+            role="alert"
+            className="flex items-start gap-2 p-3 rounded-xl bg-purple-950/60 border border-[#a855f7]/50 text-xs text-[#f5d0fe] text-left animate-shake"
+          >
             <AlertCircle className="w-4 h-4 text-[#d946ef] shrink-0 mt-0.5" />
             <span className="leading-snug">{displayError}</span>
           </div>
         )}
 
-        {/* Google One-Click Fast Sign In */}
-        <div className="space-y-3">
+        {/* Primary Google & Device Auto-Login Actions */}
+        <div className="space-y-2.5">
+          {(isAndroidApk || detectedDeviceGoogleEmail) && (
+            <button
+              type="button"
+              onClick={() => void handlePhoneAutoLogin()}
+              disabled={loading}
+              className="w-full min-h-[46px] px-4 py-3 rounded-xl bg-gradient-to-r from-[#d946ef] via-[#a855f7] to-[#7c3aed] hover:from-[#c026d3] hover:to-[#6d28d9] text-white font-bold text-sm flex items-center justify-center gap-2.5 shadow-[0_0_24px_rgba(168,85,247,0.5)] hover:shadow-[0_0_32px_rgba(217,70,239,0.7)] transition-all disabled:opacity-50 cursor-pointer active:scale-[0.98]"
+            >
+              {loading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Smartphone className="w-4 h-4 shrink-0" aria-hidden="true" />
+              )}
+              <span className="truncate">
+                {detectedDeviceGoogleEmail
+                  ? isBn
+                    ? `অটো লগইন (${detectedDeviceGoogleEmail})`
+                    : `Auto Sign In (${detectedDeviceGoogleEmail})`
+                  : isBn
+                    ? 'ফোনের গুগল ইমেইল দিয়ে অটো লগইন'
+                    : "Auto Sign In with Phone's Google Account"}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => void handleGoogleSignIn()}
             disabled={loading}
-            className="w-full min-h-[46px] px-4 py-3 rounded-xl bg-gradient-to-r from-[#d946ef] via-[#a855f7] to-[#7c3aed] hover:from-[#c026d3] hover:to-[#6d28d9] text-white font-bold text-sm flex items-center justify-center gap-2.5 shadow-[0_0_24px_rgba(168,85,247,0.5)] hover:shadow-[0_0_32px_rgba(217,70,239,0.7)] transition-all disabled:opacity-50 cursor-pointer active:scale-[0.98]"
+            className={`w-full min-h-[46px] px-4 py-3 rounded-xl font-bold text-sm flex items-center justify-center gap-2.5 transition-all disabled:opacity-50 cursor-pointer active:scale-[0.98] ${
+              isAndroidApk || detectedDeviceGoogleEmail
+                ? 'bg-[#191229] hover:bg-[#23193b] border border-[#a855f7]/50 text-white'
+                : 'bg-gradient-to-r from-[#d946ef] via-[#a855f7] to-[#7c3aed] hover:from-[#c026d3] hover:to-[#6d28d9] text-white shadow-[0_0_24px_rgba(168,85,247,0.5)] hover:shadow-[0_0_32px_rgba(217,70,239,0.7)]'
+            }`}
           >
             {loading ? (
               <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
-              <svg className="w-4 h-4 shrink-0 fill-current" viewBox="0 0 24 24">
+              <svg className="w-4 h-4 shrink-0 fill-current" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#FFFFFF" />
                 <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#FFFFFF" />
                 <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" fill="#FFFFFF" />
@@ -187,7 +261,7 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
             <span>{isBn ? 'গুগল দিয়ে সরাসরি সাইন ইন করুন' : 'Continue with Google'}</span>
           </button>
 
-          <div className="relative flex items-center justify-center">
+          <div className="relative flex items-center justify-center pt-0.5">
             <div className="border-t border-white/10 flex-1" />
             <span className="bg-[#0e0b16] px-3 text-[11px] font-semibold text-[#9BA1AE] uppercase tracking-wider whitespace-nowrap shrink-0">
               {isBn ? 'অথবা ইমেইল ব্যবহার করুন' : 'or with email'}
@@ -204,7 +278,7 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
                 setLocalError(null);
                 clearAuthError();
               }}
-              className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+              className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
                 mode === 'signin'
                   ? 'bg-gradient-to-r from-[#a855f7] to-[#7c3aed] text-white shadow'
                   : 'text-[#9BA1AE] hover:text-white'
@@ -219,7 +293,7 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
                 setLocalError(null);
                 clearAuthError();
               }}
-              className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+              className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
                 mode === 'signup'
                   ? 'bg-gradient-to-r from-[#d946ef] to-[#a855f7] text-white shadow'
                   : 'text-[#9BA1AE] hover:text-white'
@@ -230,12 +304,13 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
           </div>
 
           {/* Email / Password Form */}
-          <form onSubmit={handleEmailAuth} className="space-y-3 pt-1">
+          <form onSubmit={handleEmailAuth} className="space-y-2.5 pt-0.5">
             {mode === 'signup' && (
               <div>
                 <input
                   type="text"
                   required
+                  aria-label="Your Name"
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder={isBn ? 'আপনার নাম (যেমন: তানভীর)' : 'Your Name'}
@@ -248,6 +323,7 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
               <input
                 type="email"
                 required
+                aria-label="Email Address"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="name@example.com"
@@ -259,6 +335,7 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
               <input
                 type="password"
                 required
+                aria-label="Password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={isBn ? 'পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)' : 'Password (min. 6 characters)'}
@@ -269,7 +346,7 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
             <button
               type="submit"
               disabled={loading}
-              className="w-full min-h-[42px] px-4 py-2.5 rounded-xl bg-[#1b142c] hover:bg-[#251a3d] border border-[#a855f7]/50 text-[#f0abfc] hover:text-white font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all disabled:opacity-50"
+              className="w-full min-h-[42px] px-4 py-2.5 rounded-xl bg-[#1b142c] hover:bg-[#251a3d] border border-[#a855f7]/50 text-[#f0abfc] hover:text-white font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all disabled:opacity-50 cursor-pointer"
             >
               {loading ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -288,11 +365,11 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
           </form>
         </div>
 
-        {/* Inescapable Note */}
+        {/* Footer Note */}
         <p className="text-[11px] text-[#9BA1AE]/80 leading-relaxed pt-1 border-t border-white/[0.06]">
           {isBn
-            ? '⚠️ সাইন ইন বা সাইন আপ না করে Soraka.Tv-র কোনো কন্টেন্ট অ্যাক্সেস করা যাবে না।'
-            : '🔒 Unauthenticated visitors cannot bypass this screen. Sign in to unlock.'}
+            ? 'ডাউনলোড করা অফলাইন মাঙ্গা ইন্টারনেট ছাড়াই পড়া যায়। ফোনের গুগল ইমেইল যুক্ত করলে পরের বার অটো লগইন হবে।'
+            : 'Link your phone Google account once for instant auto-login on every launch. Offline manga stays readable without internet.'}
         </p>
       </div>
     </div>

@@ -14,7 +14,7 @@ interface MediaPosterProps {
 }
 
 const EAGER_PROXY_RE =
-  /^(http:\/\/|https?:\/\/[^/]*(otakudesu|samehadaku|komiku|desustream|wp\.com|blogspot|blogger)\.)/i;
+  /^(http:\/\/|https?:\/\/[^/]*(otakudesu|samehadaku|komiku|desustream|shikimori|mangadex|wp\.com|blogspot|blogger)\.)/i;
 
 function getInitialImageSource(rawSrc: string, title = ''): { url: string; usedProxy: boolean } {
   const trimmed = String(rawSrc || '').trim();

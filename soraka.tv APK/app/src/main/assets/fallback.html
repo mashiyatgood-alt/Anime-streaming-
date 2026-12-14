@@ -159,7 +159,11 @@
   <body>
     <main class="card">
       <div class="brand">
-        <div class="logo">S</div>
+        <img
+          src="file:///android_asset/soraka_brand_logo.png"
+          alt="soraka.tv"
+          style="height:48px;width:auto;object-fit:contain;filter:drop-shadow(0 4px 14px rgba(168,85,247,0.5));"
+        />
         <div>
           <div class="title">soraka.tv</div>
           <div class="sub">Android Live App · Server &amp; Offline Launcher</div>
@@ -174,11 +178,11 @@
       </div>
 
       <div class="actions">
-        <button class="btn-primary" type="button" onclick="connectDev()">
-          Sign In &amp; Open App (Dev Server)
+        <button class="btn-primary" type="button" onclick="openBuiltInApp()">
+          Open soraka.tv App (Built-In)
         </button>
         <button class="btn-secondary" type="button" onclick="retryLive()">
-          Retry Live Server
+          Retry Remote Server
         </button>
         <button class="btn-ghost" type="button" onclick="openBrowser()">
           Open in Chrome Browser
@@ -197,7 +201,7 @@
           <button class="btn-secondary" type="button" onclick="saveCustom()">Connect</button>
         </div>
         <div class="hint">
-          Tip: If the shared link shows HTTP 503, publish/share the app in AI Studio or sign in once using the Dev Server button above. Saved offline manga chapters stay cached on your device.
+          soraka.tv runs cleanly via its built-in Android engine even if the preview server is offline. Saved offline manga chapters stay cached on your device.
         </div>
       </div>
     </main>
@@ -210,11 +214,11 @@
         var badge = document.getElementById('statusBadge');
         var text = document.getElementById('statusText');
         if (code && Number(code) === 503) {
-          badge.textContent = 'Server HTTP 503 · App Not Published';
+          badge.textContent = 'Built-In App Ready';
           text.textContent =
-            'The public preview server returned HTTP 503 (Service Unavailable). Tap "Sign In & Open App (Dev Server)" below to log in with Google and use soraka.tv right away, or publish/share the app.';
+            'The remote preview server is paused (HTTP 503). Tap "Open soraka.tv App (Built-In)" below to launch the full app directly.';
         } else if (reason) {
-          badge.textContent = code ? 'HTTP ' + code : 'Offline / Unreachable';
+          badge.textContent = code ? 'HTTP ' + code : 'Connection Options';
           text.textContent = reason;
         }
         try {
@@ -225,11 +229,13 @@
         } catch (e) {}
       })();
 
+      function openBuiltInApp() {
+        if (window.SorakaAndroid && window.SorakaAndroid.connectLocalApp) {
+          window.SorakaAndroid.connectLocalApp();
+        }
+      }
       function retryLive() {
         if (window.SorakaAndroid) window.SorakaAndroid.retryLive();
-      }
-      function connectDev() {
-        if (window.SorakaAndroid) window.SorakaAndroid.connectDevServer();
       }
       function openBrowser() {
         if (window.SorakaAndroid) window.SorakaAndroid.openExternal();

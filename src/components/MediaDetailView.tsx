@@ -142,7 +142,7 @@ export function MediaDetailView({
       }
       setLoadingEpisodes(true);
       fetch(
-        `/api/manga/${encodeURIComponent(baseItem.id)}/chapters?title=${encodeURIComponent(baseItem.title)}`
+        `/api/manga/${encodeURIComponent(baseItem.id)}/chapters?title=${encodeURIComponent(baseItem.title)}${baseItem.isAdult ? '&includeAdult=1' : ''}`
       )
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
@@ -153,7 +153,9 @@ export function MediaDetailView({
             chapterCount: Math.max(baseItem.chapterCount || 0, data.chapters.length),
           };
           setFetchedDetail(merged);
-          registerMediaItems([merged]);
+          if (!baseItem.isAdult) {
+            registerMediaItems([merged]);
+          }
         })
         .catch(() => {})
         .finally(() => {

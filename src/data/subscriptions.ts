@@ -103,9 +103,39 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
 
 export const SUPER_ADMIN_EMAILS = ['mashiyatcat@gmail.com', 'mashiyatuse@gmail.com'];
 
+export interface VerifiedAdminCandidate {
+  email?: string | null;
+  emailVerified?: boolean;
+  isLocalSession?: boolean;
+  providerId?: string | null;
+}
+
 export function isSuperAdminEmail(email?: string | null): boolean {
   if (!email) return false;
   return SUPER_ADMIN_EMAILS.includes(email.trim().toLowerCase());
+}
+
+/**
+ * Super Admin check: requires a verified Google account session (via Firebase Auth
+ * or authenticated Android device Google session) whose email is in SUPER_ADMIN_EMAILS.
+ * Disallows arbitrary local password sessions or unverified accounts.
+ */
+export function isVerifiedSuperAdmin(user?: VerifiedAdminCandidate | null): boolean {
+  if (!user || !user.email) return false;
+  const email = user.email.trim().toLowerCase();
+  if (!isSuperAdminEmail(email)) return false;
+
+  // Reject local password accounts
+  if (user.isLocalSession && user.providerId !== 'google.com') {
+    return false;
+  }
+
+  // Reject explicitly unverified emails
+  if (user.emailVerified === false) {
+    return false;
+  }
+
+  return true;
 }
 
 export function isEpisodeAllowed(tier: SubscriptionTier = 'free', _episodeNumber = 1, userEmail?: string | null): boolean {

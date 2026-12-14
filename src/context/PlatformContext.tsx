@@ -1,14 +1,29 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
+  getRedirectResult,
+  GoogleAuthProvider,
   onAuthStateChanged,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User,
 } from 'firebase/auth';
 import { auth, googleProvider } from '../lib/firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  clearAutoLoginOptOut,
+  clearLocalAuthSession,
+  createDeviceGoogleSession,
+  createLocalEmailAccount,
+  isAutoLoginOptedOut,
+  loadLocalAuthSession,
+  signInLocalEmailAccount,
+  type SorakaAuthUser,
+} from '../utils/localAuth';
 import {
   createMediaReview,
   deleteProgressBookmark,
@@ -32,13 +47,23 @@ import type {
   SubtitleLanguage,
   SubscriptionTier,
   UserProfile,
+  UserRole,
   UserSubscription,
   VideoResolution,
   WatchlistStatus,
 } from '../types/media';
+import { hasConsoleAccess, normalizeUserRole } from '../utils/rbac';
 import { computePersonalizedRecommendations } from '../utils/recommendations';
 import { normalizeMediaId } from '../utils/validation';
-import { isSuperAdminEmail } from '../data/subscriptions';
+import { isVerifiedSuperAdmin } from '../data/subscriptions';
+import {
+  clearAgeVerification18,
+  filterHomepageSfwItems,
+  isAgeVerified18,
+  saveAgeVerification18,
+  verifyBirthDate18,
+  type AgeValidationResult,
+} from '../utils/ageVerification';
 import {
   createCustomCollection,
   removeCollectionById,
@@ -325,9 +350,18 @@ export interface RewardedAdPromptState {
 }
 
 interface PlatformContextValue {
-  user: User | null;
+  user: User | SorakaAuthUser | null;
+  isSuperAdmin: boolean;
+  userRole: UserRole;
+  canAccessAdminConsole: boolean;
+  getFirebaseIdToken: () => Promise<string | null>;
+  ageVerified18: boolean;
+  verifyAge18: (birthYear: number, birthMonth?: number, birthDay?: number) => AgeValidationResult;
+  revokeAgeVerification18: () => void;
   authReady: boolean;
   authError: string | null;
+  detectedDeviceGoogleEmail: string | null;
+  isAndroidApk: boolean;
   profile: UserProfile;
   library: Record<string, LibraryEntry>;
   progress: Record<string, ProgressEntry>;
@@ -341,6 +375,7 @@ interface PlatformContextValue {
   readNotificationIds: Record<string, boolean>;
   registerMediaItems: (items: MediaItem[]) => void;
   signInWithGoogle: () => Promise<void>;
+  signInWithPhoneGoogleAccount: () => Promise<void>;
   signInWithEmail: (email: string, pass: string) => Promise<void>;
   signUpWithEmail: (email: string, pass: string, displayName: string) => Promise<void>;
   clearAuthError: () => void;
@@ -459,9 +494,57 @@ const PlatformContext = createContext<PlatformContextValue | null>(null);
 
 export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const initialLocal = useMemo(() => loadLocalState(), []);
-  const [user, setUser] = useState<User | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [localSessionUser, setLocalSessionUser] = useState<SorakaAuthUser | null>(() =>
+    loadLocalAuthSession()
+  );
+  const [detectedDeviceGoogleEmail, setDetectedDeviceGoogleEmail] = useState<string | null>(() => {
+    try {
+      const bridge = (window as any)?.SorakaAndroid;
+      const raw = typeof bridge?.getDeviceGoogleEmail === 'function' ? String(bridge.getDeviceGoogleEmail() || '').trim() : '';
+      return raw || null;
+    } catch {
+      return null;
+    }
+  });
+  const isAndroidApk = useMemo(() => {
+    try {
+      return Boolean((window as any)?.SorakaAndroid);
+    } catch {
+      return false;
+    }
+  }, []);
+  const user: User | SorakaAuthUser | null = firebaseUser || localSessionUser;
+  const isSuperAdmin = useMemo(() => isVerifiedSuperAdmin(user), [user]);
+  const [ageVerified18, setAgeVerified18] = useState<boolean>(() => isAgeVerified18());
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+
+  const getFirebaseIdToken = useCallback(async (): Promise<string | null> => {
+    if (!firebaseUser) return null;
+    try {
+      return await firebaseUser.getIdToken();
+    } catch {
+      return null;
+    }
+  }, [firebaseUser]);
+
+  const verifyAge18 = useCallback(
+    (birthYear: number, birthMonth = 1, birthDay = 1): AgeValidationResult => {
+      const result = verifyBirthDate18(birthYear, birthMonth, birthDay);
+      if (result.valid) {
+        saveAgeVerification18(birthYear);
+        setAgeVerified18(true);
+      }
+      return result;
+    },
+    []
+  );
+
+  const revokeAgeVerification18 = useCallback(() => {
+    clearAgeVerification18();
+    setAgeVerified18(false);
+  }, []);
 
   const [localState, setLocalState] = useState<LocalPersistedState>(initialLocal);
   const [cloudProfile, setCloudProfile] = useState<UserProfile | null>(null);
@@ -534,6 +617,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   });
   const pendingAdUnlockCallbackRef = useRef<((nextState: UserCustomizationState) => void) | null>(null);
   const [serverTier, setServerTier] = useState<SubscriptionTier | null>(null);
+  const [serverRole, setServerRole] = useState<UserRole>('member');
   const [pendingPayment, setPendingPayment] = useState<PendingPaymentSummary | null>(null);
 
   useEffect(() => {
@@ -545,16 +629,57 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   }, [localState]);
 
   useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, async (firebaseUser) => {
-      setUser(firebaseUser);
+    // Register native Android Google Account picker callback for automatic / 1-tap phone Gmail login
+    const w = window as any;
+    w.__sorakaOnDeviceGoogleAccount = (email: string, displayName?: string) => {
+      try {
+        const cleanEmail = String(email || '').trim().toLowerCase();
+        if (!cleanEmail) return;
+        setDetectedDeviceGoogleEmail(cleanEmail);
+        const session = createDeviceGoogleSession(cleanEmail, displayName || cleanEmail.split('@')[0]);
+        setLocalSessionUser(session);
+        setAuthError(null);
+      } catch (err: any) {
+        setAuthError(err?.message || 'Could not sign in with your phone Google account.');
+      }
+    };
+
+    // Auto-login on Android APK if a phone Google account is already detected and user didn't explicitly sign out
+    try {
+      const bridge = w.SorakaAndroid;
+      if (bridge && typeof bridge.getDeviceGoogleEmail === 'function' && !isAutoLoginOptedOut()) {
+        const phoneEmail = String(bridge.getDeviceGoogleEmail() || '').trim();
+        const phoneName =
+          typeof bridge.getDeviceGoogleName === 'function'
+            ? String(bridge.getDeviceGoogleName() || '').trim()
+            : '';
+        if (phoneEmail) {
+          setDetectedDeviceGoogleEmail(phoneEmail);
+          setLocalSessionUser((prev) => prev || createDeviceGoogleSession(phoneEmail, phoneName));
+        }
+      }
+    } catch {
+      // Ignore bridge inspection failure
+    }
+
+    void getRedirectResult(auth).catch(() => {
+      // Ignore empty redirect state on initial load
+    });
+
+    const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
+      setFirebaseUser(fbUser);
       setAuthReady(true);
-      if (firebaseUser) {
+      if (fbUser) {
+        // Never allow a stale local session to coexist with a real Firebase user
+        setLocalSessionUser(null);
+        clearLocalAuthSession(false);
+        clearAutoLoginOptOut();
         try {
           await ensureUserDocuments(
-            firebaseUser.uid,
-            firebaseUser.displayName || 'Soraka Viewer',
-            firebaseUser.email,
-            firebaseUser.photoURL
+            fbUser.uid,
+            fbUser.displayName || 'Soraka Viewer',
+            fbUser.email,
+            fbUser.photoURL
           );
         } catch (err) {
           console.error(err);
@@ -567,16 +692,68 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     });
 
     return () => {
+      delete w.__sorakaOnDeviceGoogleAccount;
       unsubAuth();
       unsubReviews();
     };
   }, []);
+
+  // Google Identity Services (GIS) One Tap: automatically detects & signs in with the Google account
+  // already logged in on the user's phone/browser (Web & Chrome PWA).
+  useEffect(() => {
+    if (!authReady || firebaseUser || localSessionUser || isAutoLoginOptedOut()) return;
+    const clientId = String((firebaseConfig as any)?.oAuthClientId || '').trim();
+    if (!clientId) return;
+
+    let cancelled = false;
+    let attempts = 0;
+
+    const initOneTap = () => {
+      if (cancelled) return;
+      const gis = (window as any)?.google?.accounts?.id;
+      if (!gis) {
+        attempts += 1;
+        if (attempts < 12) {
+          window.setTimeout(initOneTap, 500);
+        }
+        return;
+      }
+      try {
+        gis.initialize({
+          client_id: clientId,
+          auto_select: true,
+          cancel_on_tap_outside: false,
+          itp_support: true,
+          use_fedcm_for_prompt: true,
+          callback: async (response: { credential?: string }) => {
+            if (!response?.credential || cancelled) return;
+            try {
+              const credential = GoogleAuthProvider.credential(response.credential);
+              await signInWithCredential(auth, credential);
+              setAuthError(null);
+            } catch (err) {
+              console.warn('Google One-Tap credential sign-in skipped:', err);
+            }
+          },
+        });
+        gis.prompt();
+      } catch {
+        // Non-fatal if GIS is blocked by browser privacy extensions or offline mode
+      }
+    };
+
+    initOneTap();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, firebaseUser, localSessionUser]);
 
   const refreshUserStatus = useCallback(async () => {
     const email = user?.email?.trim().toLowerCase();
     if (!email) {
       setAccountStatus('active');
       setServerTier(null);
+      setServerRole('member');
       setPendingPayment(null);
       return;
     }
@@ -599,6 +776,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       if (data?.tier === 'free' || data?.tier === 'vip' || data?.tier === 'ultimate') {
         setServerTier(data.tier);
       }
+      if (data?.role) {
+        setServerRole(normalizeUserRole(data.role));
+      }
       setPendingPayment(data?.pendingPayment || null);
     } catch {
       // keep existing status on transient network error
@@ -612,13 +792,23 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       setCloudProgress({});
       setAccountStatus('active');
       setServerTier(null);
+      setServerRole('member');
       setPendingPayment(null);
       return;
     }
 
-    const unsubProf = subscribeUserProfile(user.uid, (p) => setCloudProfile(p));
-    const unsubLib = subscribeUserLibrary(user.uid, (l) => setCloudLibrary(l));
-    const unsubProg = subscribeUserProgress(user.uid, (pr) => setCloudProgress(pr));
+    let unsubProf: (() => void) | null = null;
+    let unsubLib: (() => void) | null = null;
+    let unsubProg: (() => void) | null = null;
+    if (firebaseUser) {
+      unsubProf = subscribeUserProfile(firebaseUser.uid, (p) => setCloudProfile(p));
+      unsubLib = subscribeUserLibrary(firebaseUser.uid, (l) => setCloudLibrary(l));
+      unsubProg = subscribeUserProgress(firebaseUser.uid, (pr) => setCloudProgress(pr));
+    } else {
+      setCloudProfile(null);
+      setCloudLibrary({});
+      setCloudProgress({});
+    }
 
     if (user.email) {
       fetch('/api/users/heartbeat', {
@@ -647,6 +837,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
             ) {
               setServerTier(data.user.tier);
             }
+            if (data.user.role) {
+              setServerRole(normalizeUserRole(data.user.role));
+            }
           }
           if (data?.pendingPayment !== undefined) {
             setPendingPayment(data.pendingPayment || null);
@@ -657,19 +850,29 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
     const statusPoll = window.setInterval(() => {
       void refreshUserStatus();
-    }, 20000);
+    }, 10000);
 
     return () => {
-      unsubProf();
-      unsubLib();
-      unsubProg();
+      unsubProf?.();
+      unsubLib?.();
+      unsubProg?.();
       window.clearInterval(statusPoll);
     };
-  }, [authReady, user, localState.profile.displayName, refreshUserStatus]);
+  }, [authReady, user, firebaseUser, localState.profile.displayName, refreshUserStatus]);
 
   const activeProfile = useMemo(() => {
     void customAppearanceVersion;
-    const base = user && cloudProfile ? cloudProfile : localState.profile;
+    const base =
+      firebaseUser && cloudProfile
+        ? cloudProfile
+        : localSessionUser
+          ? {
+              ...localState.profile,
+              uid: localSessionUser.uid,
+              displayName: localSessionUser.displayName || localState.profile.displayName,
+              photoUrl: localSessionUser.photoURL || localState.profile.photoUrl,
+            }
+          : localState.profile;
     const uidKey = user ? user.uid : 'guest-viewer';
     const custom = loadCustomProfileAppearance(uidKey);
     return {
@@ -677,7 +880,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       photoUrl: custom.photoUrl !== undefined ? custom.photoUrl : base.photoUrl,
       bannerUrl: custom.bannerUrl !== undefined ? custom.bannerUrl : base.bannerUrl,
     };
-  }, [user, cloudProfile, localState.profile, customAppearanceVersion]);
+  }, [user, firebaseUser, localSessionUser, cloudProfile, localState.profile, customAppearanceVersion]);
 
   const activeUidKey = user ? user.uid : 'guest-viewer';
 
@@ -696,11 +899,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       familyStore.profiles[0]
     );
   }, [familyStore]);
-  const activeLibrary = user ? cloudLibrary : localState.library;
-  const activeProgress = user ? cloudProgress : localState.progress;
+  const activeLibrary = firebaseUser ? cloudLibrary : localState.library;
+  const activeProgress = firebaseUser ? cloudProgress : localState.progress;
 
   const stateRef = useRef({
     user,
+    firebaseUser,
     activeProfile,
     activeLibrary,
     activeProgress,
@@ -709,6 +913,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   });
   stateRef.current = {
     user,
+    firebaseUser,
     activeProfile,
     activeLibrary,
     activeProgress,
@@ -739,7 +944,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
   const recommendations = useMemo(() => {
     return computePersonalizedRecommendations(
-      fullCatalog,
+      filterHomepageSfwItems(fullCatalog),
       Object.values(activeProgress),
       Object.values(activeLibrary),
       activeProfile.favoriteGenres,
@@ -761,29 +966,148 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const signInWithPhoneGoogleAccount = useCallback(async () => {
+    setAuthError(null);
+    clearAutoLoginOptOut();
+    const bridge = (window as any)?.SorakaAndroid;
+
+    // 1. Inside Android APK: use the phone's already-signed-in Google email directly or launch native Android Account Picker
+    if (bridge) {
+      try {
+        const savedEmail =
+          typeof bridge.getDeviceGoogleEmail === 'function'
+            ? String(bridge.getDeviceGoogleEmail() || '').trim()
+            : '';
+        const savedName =
+          typeof bridge.getDeviceGoogleName === 'function'
+            ? String(bridge.getDeviceGoogleName() || '').trim()
+            : '';
+        if (savedEmail) {
+          if (auth.currentUser) {
+            await signOut(auth).catch(() => {});
+            setFirebaseUser(null);
+          }
+          const session = createDeviceGoogleSession(savedEmail, savedName);
+          setDetectedDeviceGoogleEmail(savedEmail);
+          setLocalSessionUser(session);
+          return;
+        }
+        if (typeof bridge.pickPhoneGoogleAccount === 'function') {
+          bridge.pickPhoneGoogleAccount();
+          return;
+        }
+      } catch (err: any) {
+        setAuthError(err?.message || 'Unable to access your phone Google account.');
+        throw err;
+      }
+    }
+
+    // 2. On Web / Chrome / Mobile browser: prompt Google One Tap (auto-detects phone/browser Google account)
+    const gis = (window as any)?.google?.accounts?.id;
+    if (gis && typeof gis.prompt === 'function') {
+      try {
+        gis.prompt();
+        return;
+      } catch {
+        // Fall through to standard popup
+      }
+    }
+
+    await signInWithPopup(auth, googleProvider);
+  }, []);
+
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
+    clearAutoLoginOptOut();
+    const bridge = (window as any)?.SorakaAndroid;
+
+    // Pass phone Google email as login_hint if available so Google skips email entry
+    if (detectedDeviceGoogleEmail) {
+      googleProvider.setCustomParameters({ login_hint: detectedDeviceGoogleEmail });
+    }
+
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err: any) {
+      const code = String(err?.code || '');
+
+      // On Android APK, if WebView popup fails or is blocked, fall back to native Phone Google Account Picker immediately!
+      if (bridge && typeof bridge.pickPhoneGoogleAccount === 'function') {
+        if (
+          code === 'auth/popup-blocked' ||
+          code === 'auth/operation-not-supported-in-this-environment' ||
+          code === 'auth/unauthorized-domain' ||
+          code === 'auth/network-request-failed' ||
+          code === 'auth/internal-error'
+        ) {
+          bridge.pickPhoneGoogleAccount();
+          return;
+        }
+      }
+
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirectErr: any) {
+          const rMsg = redirectErr?.message || 'Google sign-in redirect failed.';
+          setAuthError(rMsg);
+          throw redirectErr;
+        }
+      }
+      if (code === 'auth/unauthorized-domain') {
+        const host = window.location.hostname || 'this domain';
+        const msg = `Google Sign-In is not authorized for "${host}". Use Email Sign-In / Create Account below, or install soraka.tv APK v1.4.0.`;
+        setAuthError(msg);
+        throw new Error(msg);
+      }
+      if (code === 'auth/popup-closed-by-user') {
+        const msg = 'Google sign-in window was closed before finishing. Tap "Continue with Google" to try again.';
+        setAuthError(msg);
+        throw new Error(msg);
+      }
       const msg = err?.message || 'Google sign-in was cancelled or blocked by the browser.';
       setAuthError(msg);
       throw err;
     }
-  }, []);
+  }, [detectedDeviceGoogleEmail]);
 
   const signInWithEmail = useCallback(async (email: string, pass: string) => {
     setAuthError(null);
+    clearAutoLoginOptOut();
     try {
       await signInWithEmailAndPassword(auth, email.trim(), pass);
     } catch (err: any) {
+      const code = String(err?.code || '');
+      // If Email/Password isn't yet toggled on in Firebase Console (or offline/unauthorized domain),
+      // use the secure salted SHA-256 local account store so Sign In always works immediately.
+      if (
+        code === 'auth/operation-not-allowed' ||
+        code === 'auth/unauthorized-domain' ||
+        code === 'auth/network-request-failed'
+      ) {
+        try {
+          const session = await signInLocalEmailAccount(email, pass);
+          if (auth.currentUser) {
+            await signOut(auth).catch(() => {});
+            setFirebaseUser(null);
+          }
+          setLocalSessionUser(session);
+          return;
+        } catch (localErr: any) {
+          const lMsg = localErr?.message || 'Invalid email or password.';
+          setAuthError(lMsg);
+          throw new Error(lMsg);
+        }
+      }
       const msg =
-        err?.code === 'auth/invalid-credential' ||
-        err?.code === 'auth/user-not-found' ||
-        err?.code === 'auth/wrong-password'
+        code === 'auth/invalid-credential' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/wrong-password'
           ? 'Invalid email or password. Please verify your credentials.'
-          : err?.code === 'auth/operation-not-allowed'
-          ? 'Email authentication is not enabled on this Firebase project. Please continue with Google.'
           : err?.message || 'Failed to sign in with email.';
       setAuthError(msg);
       throw new Error(msg);
@@ -793,6 +1117,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const signUpWithEmail = useCallback(
     async (email: string, pass: string, displayName: string) => {
       setAuthError(null);
+      clearAutoLoginOptOut();
       try {
         const cred = await createUserWithEmailAndPassword(auth, email.trim(), pass);
         if (cred.user && displayName.trim()) {
@@ -803,13 +1128,31 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } catch (err: any) {
+        const code = String(err?.code || '');
+        if (
+          code === 'auth/operation-not-allowed' ||
+          code === 'auth/unauthorized-domain' ||
+          code === 'auth/network-request-failed'
+        ) {
+          try {
+            const session = await createLocalEmailAccount(email, pass, displayName);
+            if (auth.currentUser) {
+              await signOut(auth).catch(() => {});
+              setFirebaseUser(null);
+            }
+            setLocalSessionUser(session);
+            return;
+          } catch (localErr: any) {
+            const lMsg = localErr?.message || 'Failed to create account.';
+            setAuthError(lMsg);
+            throw new Error(lMsg);
+          }
+        }
         const msg =
-          err?.code === 'auth/email-already-in-use'
+          code === 'auth/email-already-in-use'
             ? 'An account with this email already exists. Please sign in instead.'
-            : err?.code === 'auth/weak-password'
+            : code === 'auth/weak-password'
             ? 'Password must be at least 6 characters.'
-            : err?.code === 'auth/operation-not-allowed'
-            ? 'Email sign-up is not enabled on this Firebase project. Please continue with Google.'
             : err?.message || 'Failed to create account.';
         setAuthError(msg);
         throw new Error(msg);
@@ -823,11 +1166,27 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const signOutUser = useCallback(async () => {
-    await signOut(auth);
+    clearLocalAuthSession(true);
+    setLocalSessionUser(null);
+    try {
+      (window as any)?.google?.accounts?.id?.disableAutoSelect?.();
+    } catch {
+      // ignore GIS error
+    }
+    try {
+      (window as any)?.SorakaAndroid?.clearDeviceGoogleAutoLogin?.();
+    } catch {
+      // ignore bridge error
+    }
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore Firebase signOut error if not signed into Firebase
+    }
   }, []);
 
   const updateProfilePrefs = useCallback(async (prefs: Partial<UserProfile>) => {
-    const { user: curUser, activeProfile: curProfile } = stateRef.current;
+    const { user: curUser, firebaseUser: curFirebaseUser, activeProfile: curProfile } = stateRef.current;
     const uidKey = curUser ? curUser.uid : 'guest-viewer';
     const nextProfile: UserProfile = {
       ...curProfile,
@@ -845,12 +1204,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       setCustomAppearanceVersion((v) => v + 1);
     }
 
-    if (curUser) {
+    if (curFirebaseUser) {
       // Firestore users/{uid} enforces strict schema (no bannerUrl, photoUrl <= 500 chars)
       const safeCloudPhotoUrl =
         nextProfile.photoUrl && nextProfile.photoUrl.length <= 450 ? nextProfile.photoUrl : '';
       const { bannerUrl: _omitBanner, ...firestoreSafeBase } = nextProfile;
-      await updateUserPreferences(curUser.uid, {
+      await updateUserPreferences(curFirebaseUser.uid, {
         ...firestoreSafeBase,
         photoUrl: safeCloudPhotoUrl,
       });
@@ -861,7 +1220,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
   const upsertLibraryLocalOrCloud = useCallback(
     async (item: MediaItem, updater: (existing: LibraryEntry) => LibraryEntry) => {
-      const { user: curUser, activeLibrary: curLib, cloudLibrary: curCloudLib } = stateRef.current;
+      const {
+        user: curUser,
+        firebaseUser: curFirebaseUser,
+        activeLibrary: curLib,
+        cloudLibrary: curCloudLib,
+      } = stateRef.current;
       const safeId = normalizeMediaId(item.id);
       const uid = curUser ? normalizeMediaId(curUser.uid) : 'guest-viewer';
       const existing = curLib[safeId] || {
@@ -878,8 +1242,8 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         updatedAtMs: Date.now(),
       };
       const next = updater({ ...existing, updatedAtMs: Date.now() });
-      if (curUser) {
-        await upsertLibraryEntry(curUser.uid, next, Boolean(curCloudLib[safeId]));
+      if (curFirebaseUser) {
+        await upsertLibraryEntry(curFirebaseUser.uid, next, Boolean(curCloudLib[safeId]));
       } else {
         setLocalState((prev) => ({
           ...prev,
@@ -916,7 +1280,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       item: MediaItem,
       update: Partial<Omit<ProgressEntry, 'userId' | 'mediaId' | 'title' | 'mediaType' | 'origin' | 'coverUrl' | 'genres' | 'updatedAtMs'>>
     ) => {
-      const { user: curUser, activeProgress: curProg, cloudProgress: curCloudProg } = stateRef.current;
+      const {
+        user: curUser,
+        firebaseUser: curFirebaseUser,
+        activeProgress: curProg,
+        cloudProgress: curCloudProg,
+      } = stateRef.current;
       const safeId = normalizeMediaId(item.id);
       const uid = curUser ? normalizeMediaId(curUser.uid) : 'guest-viewer';
       const existing = curProg[safeId] || {
@@ -943,8 +1312,8 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         ...update,
         updatedAtMs: Date.now(),
       };
-      if (curUser) {
-        await upsertProgressBookmark(curUser.uid, next, Boolean(curCloudProg[safeId]));
+      if (curFirebaseUser) {
+        await upsertProgressBookmark(curFirebaseUser.uid, next, Boolean(curCloudProg[safeId]));
       } else {
         setLocalState((prev) => ({
           ...prev,
@@ -956,10 +1325,10 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   );
 
   const removeProgressBookmark = useCallback(async (mediaId: string) => {
-    const { user: curUser } = stateRef.current;
+    const { firebaseUser: curFirebaseUser } = stateRef.current;
     const safeId = normalizeMediaId(mediaId);
-    if (curUser) {
-      await deleteProgressBookmark(curUser.uid, safeId);
+    if (curFirebaseUser) {
+      await deleteProgressBookmark(curFirebaseUser.uid, safeId);
     } else {
       setLocalState((prev) => {
         const nextProg = { ...prev.progress };
@@ -971,7 +1340,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
   const submitReview = useCallback(
     async (mediaId: string, rating: number, comment: string, spoiler: boolean) => {
-      const { user: curUser, activeProfile: curProfile } = stateRef.current;
+      const { user: curUser, firebaseUser: curFirebaseUser, activeProfile: curProfile } = stateRef.current;
       const safeMediaId = normalizeMediaId(mediaId);
       const uid = curUser ? normalizeMediaId(curUser.uid) : 'guest-viewer';
       const review: ReviewEntry = {
@@ -987,7 +1356,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         createdAtMs: Date.now(),
       };
 
-      if (curUser) {
+      if (curFirebaseUser) {
         await createMediaReview(review);
       } else {
         setLocalState((prev) => ({
@@ -1329,10 +1698,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     [user?.email]
   );
 
-  const isSuperAdminAccount = useMemo(
-    () => Boolean(user?.email && isSuperAdminEmail(user.email)),
-    [user?.email]
-  );
+  const isSuperAdminAccount = isSuperAdmin;
 
   const refreshAdConfig = useCallback(async () => {
     try {
@@ -1398,16 +1764,23 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const persistCustomizationState = useCallback(
     (nextState: UserCustomizationState) => {
       saveCustomizationLocal(customizationUserKey, nextState);
-      void fetch('/api/customization', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userKey: customizationUserKey,
-          customization: nextState,
-        }),
-      }).catch(() => {});
+      void (async () => {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        const token = await getFirebaseIdToken();
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
+        }
+        await fetch('/api/customization', {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({
+            userKey: customizationUserKey,
+            customization: nextState,
+          }),
+        });
+      })().catch(() => {});
     },
-    [customizationUserKey]
+    [customizationUserKey, getFirebaseIdToken]
   );
 
   const isItemUnlocked = useCallback(
@@ -1561,6 +1934,8 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       user,
       authReady,
       authError,
+      detectedDeviceGoogleEmail,
+      isAndroidApk,
       profile: activeProfile,
       library: activeLibrary,
       progress: activeProgress,
@@ -1574,6 +1949,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       readNotificationIds: localState.readNotificationIds,
       registerMediaItems,
       signInWithGoogle,
+      signInWithPhoneGoogleAccount,
       signInWithEmail,
       signUpWithEmail,
       clearAuthError,
@@ -1610,23 +1986,19 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       closeWatchPartyLauncher,
       markNotificationRead,
       markAllNotificationsRead,
-      subscription:
-        user && user.email && isSuperAdminEmail(user.email)
-          ? {
-              tier: 'ultimate' as SubscriptionTier,
-              billingCycle: 'yearly' as const,
-              renewsAtMs: Date.now() + 365 * 86400000,
-              paymentMethod: 'Card' as const,
-              status: 'active' as const,
-            }
-          : {
-              ...(localState.subscription || DEFAULT_SUBSCRIPTION),
-              tier: user ? serverTier || 'free' : 'free',
-            },
-      accountStatus:
-        user && user.email && isSuperAdminEmail(user.email)
-          ? ('whitelisted' as AccountStatus)
-          : accountStatus,
+      subscription: isSuperAdmin
+        ? {
+            tier: 'ultimate' as SubscriptionTier,
+            billingCycle: 'yearly' as const,
+            renewsAtMs: Date.now() + 365 * 86400000,
+            paymentMethod: 'Card' as const,
+            status: 'active' as const,
+          }
+        : {
+            ...(localState.subscription || DEFAULT_SUBSCRIPTION),
+            tier: user ? serverTier || 'free' : 'free',
+          },
+      accountStatus: isSuperAdmin ? ('whitelisted' as AccountStatus) : accountStatus,
       pendingPayment,
       refreshUserStatus,
       submitPaymentVerification,
@@ -1660,11 +2032,32 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       resetCustomizationToDefault,
       isItemUnlocked,
       refreshAdConfig,
+      isSuperAdmin,
+      userRole: isSuperAdmin ? ('super_admin' as UserRole) : serverRole,
+      canAccessAdminConsole:
+        isSuperAdmin ||
+        (Boolean(firebaseUser) &&
+          accountStatus !== 'banned' &&
+          accountStatus !== 'blocked' &&
+          hasConsoleAccess(serverRole)),
+      getFirebaseIdToken,
+      ageVerified18,
+      verifyAge18,
+      revokeAgeVerification18,
     }),
     [
       user,
+      firebaseUser,
+      isSuperAdmin,
+      serverRole,
+      getFirebaseIdToken,
+      ageVerified18,
+      verifyAge18,
+      revokeAgeVerification18,
       authReady,
       authError,
+      detectedDeviceGoogleEmail,
+      isAndroidApk,
       activeProfile,
       activeLibrary,
       activeProgress,
@@ -1697,6 +2090,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       submitPaymentVerification,
       registerMediaItems,
       signInWithGoogle,
+      signInWithPhoneGoogleAccount,
       signInWithEmail,
       signUpWithEmail,
       clearAuthError,

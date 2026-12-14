@@ -19,6 +19,7 @@ import {
   Users,
 } from 'lucide-react';
 import { AuthGateModal } from './components/AuthGateModal';
+import sorakaBrandLogo from './assets/soraka-brand-logo.png';
 import { CastModal } from './components/CastModal';
 import { CastReceiverView } from './components/CastReceiverView';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -45,8 +46,10 @@ import { I18nProvider, useI18n } from './context/I18nContext';
 import { PlatformProvider, usePlatform } from './context/PlatformContext';
 import { ALL_GENRES, WORLDWIDE_CATALOG } from './data/catalog';
 import { ALL_VISUAL_GENRES } from './data/profileCustomization';
-import { isChapterAllowed, isEpisodeAllowed, isSuperAdminEmail } from './data/subscriptions';
+import { isChapterAllowed, isEpisodeAllowed } from './data/subscriptions';
 import type { MediaItem, SearchMode } from './types/media';
+import { AgeVerificationModal } from './components/AgeVerificationModal';
+import { filterHomepageSfwItems, isAdultMediaItem } from './utils/ageVerification';
 import { buildReleaseNotifications, type ReleaseNotification } from './utils/notifications';
 import { isReadableMediaType } from './utils/progress';
 import { formatAuthGateReason } from './utils/authGuard';
@@ -59,6 +62,9 @@ function SorakaPlatformApp() {
   const { t, locale } = useI18n();
   const {
     user,
+    isSuperAdmin,
+    canAccessAdminConsole,
+    ageVerified18,
     authReady,
     accountStatus,
     signOutUser,
@@ -93,9 +99,10 @@ function SorakaPlatformApp() {
     offlineChapters,
   } = usePlatform();
   const isOnline = useOnlineStatus();
-  const isSuperAdmin = Boolean(user?.email && isSuperAdminEmail(user.email));
+  const verifiedAdminEmail = isSuperAdmin ? user?.email : null;
   const [route, setRoute] = useState<AppRoute>('discover');
   const [selectedMedia, setSelectedMedia] = useState<MediaItem | null>(null);
+  const [pendingAdultMedia, setPendingAdultMedia] = useState<MediaItem | null>(null);
   const [searchMode, setSearchMode] = useState<SearchMode>('universal');
   const [quickQuery, setQuickQuery] = useState('');
   const [selectedGenreTab, setSelectedGenreTab] = useState<string>('All');
@@ -136,12 +143,12 @@ function SorakaPlatformApp() {
   const [infiniteAnimeHasMore, setInfiniteAnimeHasMore] = useState(true);
   const [infiniteAnimeLoading, setInfiniteAnimeLoading] = useState(false);
 
-  // Silent /admin URL guard: non-super-admins are silently redirected to / with zero 403 UI
+  // Silent /admin URL guard: unauthorized users are silently redirected to / with zero 403 UI
   useEffect(() => {
     if (!authReady) return;
     const isAdminUrl = window.location.pathname.toLowerCase().startsWith('/admin');
     if (isAdminUrl) {
-      if (isSuperAdmin) {
+      if (canAccessAdminConsole) {
         setRoute('admin');
       } else {
         setRoute('discover');
@@ -151,7 +158,7 @@ function SorakaPlatformApp() {
           // ignore history error
         }
       }
-    } else if (route === 'admin' && !isSuperAdmin) {
+    } else if (route === 'admin' && !canAccessAdminConsole) {
       setRoute('discover');
       try {
         window.history.replaceState({}, '', '/');
@@ -159,7 +166,7 @@ function SorakaPlatformApp() {
         // ignore history error
       }
     }
-  }, [authReady, isSuperAdmin, route]);
+  }, [authReady, canAccessAdminConsole, route]);
 
   useEffect(() => {
     const onScroll = () => setShowBackToTop(window.scrollY > 520);
@@ -629,6 +636,7 @@ function SorakaPlatformApp() {
     const matched: MediaItem[] = [];
     for (const m of pool) {
       if (isReadableMediaType(m.mediaType)) continue;
+      if (isAdultMediaItem(m)) continue;
       if (!isItemAllowedForProfile(m, activeFamilyProfile)) continue;
       if (!m.genres.some((g) => g.toLowerCase() === targetLower)) continue;
       const titleKey = m.title.trim().toLowerCase();
@@ -648,7 +656,9 @@ function SorakaPlatformApp() {
   ]);
 
   const filterByGenre = (list: MediaItem[]) => {
-    const profileSafe = list.filter((m) => isItemAllowedForProfile(m, activeFamilyProfile));
+    const profileSafe = filterHomepageSfwItems(list).filter((m) =>
+      isItemAllowedForProfile(m, activeFamilyProfile)
+    );
     if (selectedGenreTab === 'All') return profileSafe;
     return profileSafe.filter((m) =>
       m.genres.some((g) => g.toLowerCase() === selectedGenreTab.toLowerCase())
@@ -730,7 +740,7 @@ function SorakaPlatformApp() {
       });
       return;
     }
-    if (!isEpisodeAllowed(subscription.tier, ep, user.email)) {
+    if (!isEpisodeAllowed(subscription.tier, ep, verifiedAdminEmail)) {
       openPricingModal(
         locale === 'bn'
           ? `ফ্রি প্ল্যানে "${item.title}" দেখা যাবে না। সব অ্যানিমে পর্ব দেখতে Soraka VIP বা Otaku Legend প্ল্যান নিন।`
@@ -760,7 +770,7 @@ function SorakaPlatformApp() {
       });
       return;
     }
-    if (!isEpisodeAllowed(subscription.tier, ep, user.email)) {
+    if (!isEpisodeAllowed(subscription.tier, ep, verifiedAdminEmail)) {
       openPricingModal(
         locale === 'bn'
           ? `ফ্রি প্ল্যানে "${item.title}" লাইভ ওয়াচ পার্টি করা যাবে না। সব অ্যানিমে দেখতে Soraka VIP বা Otaku Legend প্ল্যান নিন।`
@@ -786,7 +796,7 @@ function SorakaPlatformApp() {
       });
       return;
     }
-    if (!isChapterAllowed(subscription.tier, ch, user.email)) {
+    if (!isChapterAllowed(subscription.tier, ch, verifiedAdminEmail)) {
       openPricingModal(
         locale === 'bn'
           ? `ফ্রি প্ল্যানে "${item.title}" পড়া যাবে না। সব মাঙ্গা ও মানহোয়া চ্যাপ্টার পড়তে Soraka VIP বা Otaku Legend প্ল্যান নিন।`
@@ -799,6 +809,15 @@ function SorakaPlatformApp() {
   };
 
   const handleSelectMedia = (item: MediaItem) => {
+    if (isAdultMediaItem(item)) {
+      if (activeFamilyProfile?.kidsSafe) {
+        return;
+      }
+      if (!ageVerified18) {
+        setPendingAdultMedia(item);
+        return;
+      }
+    }
     const hasOfflineItem =
       !isOnline && offlineChapters.some((c) => c.mediaId === item.id);
     if (!user && !hasOfflineItem) {
@@ -818,7 +837,7 @@ function SorakaPlatformApp() {
   };
 
   const handleNavigate = (nextRoute: AppRoute) => {
-    if (nextRoute === 'admin' && !isSuperAdmin) {
+    if (nextRoute === 'admin' && !canAccessAdminConsole) {
       setSelectedMedia(null);
       setRoute('discover');
       try {
@@ -1838,8 +1857,16 @@ function SorakaPlatformApp() {
             />
             <div className="space-y-2">
               <img
-                src="/assets/aistudio/file_000000004b28820894aceba859d6990d_2284d123.png"
+                src={sorakaBrandLogo}
                 alt="soraka.tv"
+                loading="eager"
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  if (!img.dataset.fallbackTried) {
+                    img.dataset.fallbackTried = '1';
+                    img.src = '/pwa-192x192.png';
+                  }
+                }}
                 className="h-10 sm:h-12 w-auto object-contain"
               />
               <p>© 2026 soraka.tv · Worldwide Anime, Donghua, Manga & Manhwa Streaming Platform.</p>
@@ -1957,7 +1984,19 @@ function SorakaPlatformApp() {
       {/* Discord-Style UI & Profile Customization Studio */}
       <CustomizationStudioModal />
 
-
+      {/* One-Time 18+ Age Verification Gate when opening a mature search result */}
+      <AgeVerificationModal
+        isOpen={Boolean(pendingAdultMedia)}
+        onClose={() => setPendingAdultMedia(null)}
+        onVerified={() => {
+          const target = pendingAdultMedia;
+          setPendingAdultMedia(null);
+          if (target) {
+            setSelectedMedia(target);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        }}
+      />
 
       {/* Mandatory Inescapable Auth Gate */}
       <AuthGateModal

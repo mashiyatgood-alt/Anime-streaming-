@@ -19,8 +19,8 @@ android {
         applicationId = "tv.soraka.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 13
+        versionName = "2.1.1"
 
         buildConfigField("String", "SORAKA_LIVE_URL", "\"$liveSyncUrl\"")
         buildConfigField("String", "SORAKA_FALLBACK_URL", "\"$fallbackSyncUrl\"")

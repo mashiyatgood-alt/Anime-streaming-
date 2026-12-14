@@ -42,6 +42,13 @@ export function MediaCard({ item, progress, reason, index = 0, onSelect }: Media
           className="pointer-events-none absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity duration-300 bg-gradient-to-tr from-transparent via-[#a855f7]/10 to-[#d946ef]/15"
         />
 
+        {/* 18+ Adult Badge (only shown in verified search results) */}
+        {item.isAdult && (
+          <div className="absolute top-3 left-3 px-2 py-0.5 rounded-md bg-rose-600/90 backdrop-blur-md border border-rose-300/40 text-[10px] font-black tracking-wider text-white shadow">
+            18+
+          </div>
+        )}
+
         {/* Floating Rating Badge */}
         <div className="absolute top-3 right-3 px-2.5 py-1 rounded-lg bg-black/70 backdrop-blur-md border border-[#a855f7]/35 flex items-center gap-1 text-xs font-mono-nums font-bold text-white shadow">
           <span className="text-[#d946ef]">★</span>

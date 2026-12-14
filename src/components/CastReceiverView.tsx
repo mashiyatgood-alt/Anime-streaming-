@@ -17,6 +17,7 @@ import {
   type CastSessionState,
 } from '../utils/castSession';
 import { buildYoutubeEmbedUrl } from '../utils/episodeHelpers';
+import sorakaBrandLogo from '../assets/soraka-brand-logo.png';
 import { isReadableMediaType } from '../utils/progress';
 import { MediaPoster } from './MediaPoster';
 import { QrCodeSvg } from './QrCodeSvg';
@@ -138,8 +139,16 @@ export function CastReceiverView({
         <header className="relative z-10 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <img
-              src="/assets/aistudio/file_000000004b28820894aceba859d6990d_2284d123.png"
+              src={sorakaBrandLogo}
               alt="soraka.tv"
+              loading="eager"
+              onError={(e) => {
+                const img = e.currentTarget;
+                if (!img.dataset.fallbackTried) {
+                  img.dataset.fallbackTried = '1';
+                  img.src = '/pwa-192x192.png';
+                }
+              }}
               className="h-10 sm:h-12 w-auto object-contain"
             />
             <span className="px-3 py-1 rounded-lg bg-[#19112b] border border-[#a855f7]/40 text-xs font-bold text-[#e9d5ff] flex items-center gap-1.5">
