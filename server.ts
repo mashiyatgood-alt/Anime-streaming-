@@ -1,17 +1,60 @@
 import express from 'express';
 import fs from 'fs';
-import http from 'http';
 import https from 'https';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { WORLDWIDE_CATALOG } from './src/data/catalog.ts';
+import {
+  SEED_COMPLETED_ANIME,
+  SEED_MANGA_ITEMS,
+  SEED_ONGOING_ANIME,
+  WORLDWIDE_CATALOG,
+} from './src/data/catalog.ts';
 import type { Episode, MediaItem, MediaOrigin, MediaType, SankaProvider } from './src/types/media.ts';
 import { filterAndRankMedia } from './src/utils/search.ts';
+import { createTimedSearchCache, withSearchTimeBudget } from './src/utils/searchExperience.ts';
+import dns from 'node:dns/promises';
+import { Readable } from 'node:stream';
+import {
+  filterAndSortMatureItems,
+  isGenuineMatureHubItem,
+  isSafeMatureCatalogItem,
+  type MatureHubTab,
+  type MatureNewsCategory,
+  type MatureNewsItem,
+  type MatureSortOrder,
+} from './src/utils/matureHub.ts';
+import {
+  applyAdminOverridesToItems,
+  applyLiveCatalogToFeed,
+  buildMediaItemFromOverride,
+  findOverrideByTitle,
+  sanitizeAdminCatalogOverride,
+  toPublicCatalogOverride,
+  toPublicOverridesMap,
+  type AdminCatalogOverride,
+  type CatalogRealtimeEvent,
+} from './src/utils/adminCatalog.ts';
+import {
+  MAX_IMAGE_UPLOAD_BYTES,
+  detectImageMagicMime,
+  isPrivateOrReservedHost,
+  isSafeImageSearchUrl,
+  normalizeTraceMoeResults,
+} from './src/utils/imageSearch.ts';
+import {
+  buildYoutubeMusicSearchUrl,
+  isSafeAudioPreviewUrl,
+  parseJikanThemeText,
+  scoreItunesTrackMatch,
+  type ItunesSongCandidate,
+  type MusicTrackItem,
+} from './src/utils/musicTracks.ts';
 import { buildZipArchive, collectDirectoryZipEntries } from './src/utils/zipArchive.ts';
 import {
   fetchAndParseOnlineSubtitle,
   searchOnlineSubtitles,
+  synthesizeTtsAudioClip,
   translateSubtitleCues,
 } from './src/utils/onlineSubtitleServer.ts';
 import { EMPTY_SKIP_TIMES, parseAniSkipResponse, type EpisodeSkipTimes } from './src/utils/aniSkip.ts';
@@ -28,11 +71,40 @@ import {
   filterSearchNoiseAndDoujinshi,
   isBloggerVideoEmbedUrl,
   isBrokenEmbedPlayerHtml,
+  isDoujinshiOrFanworkItem,
+  isUncensoredOrAdultReleaseTitle,
   parseMangaKatanaChapterImagesHtml,
   parseMangaKatanaChapterListHtml,
   parseMangaKatanaSearchHtml,
   scoreCandidateAgainstVariants,
 } from './src/utils/titleResolver.ts';
+import {
+  detectDubMirrorsFromQualities,
+  type AudioTrackOption,
+} from './src/utils/audioTrackEngine.ts';
+import {
+  extractComickImageUrls,
+  isExplicitComickEntry,
+  mapComickChapterList,
+  mapComickSearchEntry,
+  parseAnimeHeavenDetailHtml,
+  parseAnimeHeavenGateHtml,
+  parseAnimeHeavenSearchHtml,
+  parseSamehadakuDirectDetailHtml,
+  parseSamehadakuDirectEpisodeHtml,
+  parseSamehadakuDirectSearchHtml,
+  pickArchiveOrgEpisodeFile,
+  scoreArchiveOrgDoc,
+  scoreDailymotionEpisode,
+} from './src/utils/globalProviders.ts';
+import {
+  buildAnimePreviewStills,
+  buildMangaPreviewPanels,
+  extractMalIdFromItem,
+  isPreviewAllowedForMedia,
+  type MediaPreviewStill,
+  type RawAnimeStillCandidate,
+} from './src/utils/scenePreviews.ts';
 import {
   buildProgressiveTitleQueries,
   classifyStreamUrl,
@@ -44,7 +116,6 @@ import {
   filterSamehadakuSearchEntries,
   getProviderFromId,
   isBlockedSourceImageUrl,
-  isFrameBlockedStreamUrl,
   isSafeEmbedUrl,
   mapAnimeStreamDetail,
   mapDonghuaCard,
@@ -66,6 +137,7 @@ import {
   type SankaHomeAnimeEntry,
   type SankaQualityGroup,
 } from './src/utils/sankaMapper.ts';
+import { scoreStreamHostReliability } from './src/utils/streamFailover.ts';
 import {
   buildProxyImageUrl,
   cleanKomikuThumbnail,
@@ -86,12 +158,16 @@ import {
   type CastSessionState,
   type TvReceiverDevice,
 } from './src/utils/castSession.ts';
+import { registerCastService } from './server/castService.ts';
 import {
   buildFullEpisodeSequence,
   type JikanEpisodeMeta,
 } from './src/utils/episodeHelpers.ts';
 import {
   buildAutomatedAnimeIntelligence,
+  CURATED_ANIME_INTELLIGENCE,
+  normalizeSeriesMatchKey,
+  parseAnnRssNewsXml,
   type AnimeNewsArticle,
 } from './src/utils/animeIntelligence.ts';
 import { normalizeMediaId } from './src/utils/validation.ts';
@@ -520,12 +596,15 @@ function mapShikimoriEntry(raw: any, kind: 'animes' | 'mangas'): MediaItem {
 
   const title = String(raw?.name || 'Untitled').trim();
   const id = normalizeMediaId(`mal-${isReadable ? 'm' : 'a'}-${raw?.id}-${title.slice(0, 20)}`);
-  const origImg = String(raw?.image?.original || raw?.image?.preview || '').trim();
+  const rawOrigImg = String(raw?.image?.original || raw?.image?.preview || '').trim();
+  const origImg = /missing_original|missing_preview|assets\/globals\/missing/i.test(rawOrigImg)
+    ? ''
+    : rawOrigImg;
   const fullImg = origImg
     ? origImg.startsWith('http')
       ? origImg
       : `https://shikimori.one${origImg}`
-    : `/api/artwork/${id}.svg`;
+    : `/api/artwork/${id}.svg?title=${encodeURIComponent(title)}&mediaType=${encodeURIComponent(mediaType)}`;
   const ratingStr = String(raw?.rating || '').toLowerCase();
   const isAdult = ratingStr === 'rx';
   const isSuggestive = ratingStr === 'r_plus';
@@ -633,6 +712,282 @@ async function fetchShikimoriPopular(
     const mapped = filterHomepageSfwItems(list.map((raw) => mapShikimoriEntry(raw, kind)));
     if (mapped.length > 0) {
       if (shikimoriCache.size > 400) shikimoriCache.clear();
+      shikimoriCache.set(cacheKey, { expiresAt: Date.now() + 20 * 60 * 1000, items: mapped });
+    }
+    return mapped;
+  } catch {
+    return [];
+  }
+}
+
+const jikanTopCache = new Map<string, { expiresAt: number; items: MediaItem[] }>();
+
+async function fetchJikanTop(
+  kind: 'anime' | 'manga',
+  page = 1,
+  filter?: 'airing' | 'bypopularity' | 'publishing'
+): Promise<MediaItem[]> {
+  const safePage = Math.max(1, Math.min(50, Math.floor(page || 1)));
+  const cacheKey = `jikan:${kind}:p${safePage}:${filter || 'all'}`;
+  const cached = jikanTopCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) return cached.items;
+  try {
+    const filterParam = filter ? `&filter=${encodeURIComponent(filter)}` : '';
+    const res = await fetch(
+      `https://api.jikan.moe/v4/top/${kind}?page=${safePage}&limit=20&sfw=true${filterParam}`,
+      {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'soraka-tv/2.3 (Worldwide Anime & Manga Index)',
+        },
+        signal: AbortSignal.timeout(4500),
+      }
+    );
+    if (!res.ok) return [];
+    const json: any = await res.json();
+    const list: any[] = Array.isArray(json?.data) ? json.data : [];
+    const isReadable = kind === 'manga';
+    const mapped: MediaItem[] = filterHomepageSfwItems(
+      list.map((raw): MediaItem => {
+        const title = String(raw?.title_english || raw?.title || 'Untitled').trim();
+        const rawType = String(raw?.type || '').toLowerCase();
+        const mediaType: MediaType = isReadable
+          ? rawType.includes('manhwa')
+            ? 'Manhwa'
+            : rawType.includes('manhua')
+              ? 'Manhua'
+              : 'Manga'
+          : rawType === 'movie'
+            ? 'Movie'
+            : 'Anime';
+        const origin: MediaOrigin =
+          mediaType === 'Manhwa' ? 'Korean' : mediaType === 'Manhua' ? 'Chinese' : 'Japanese';
+        const cover =
+          raw?.images?.webp?.large_image_url ||
+          raw?.images?.jpg?.large_image_url ||
+          raw?.images?.jpg?.image_url ||
+          '';
+        const id = normalizeMediaId(`jikan-${isReadable ? 'm' : 'a'}-${raw?.mal_id || title}`);
+        return {
+          id,
+          malId: Number(raw?.mal_id) || undefined,
+          title,
+          nativeTitle: raw?.title_japanese ? String(raw.title_japanese) : undefined,
+          aliases: Array.isArray(raw?.titles)
+            ? raw.titles.map((t: any) => String(t?.title || '')).filter(Boolean).slice(0, 5)
+            : [],
+          mediaType,
+          origin,
+          year: Number(raw?.year || raw?.aired?.prop?.from?.year || 2024) || 2024,
+          status: raw?.airing || raw?.publishing ? 'Ongoing' : 'Completed',
+          studioOrAuthor:
+            (Array.isArray(raw?.studios) && raw.studios[0]?.name) ||
+            (Array.isArray(raw?.authors) && raw.authors[0]?.name) ||
+            'MAL Worldwide',
+          rating: Number(raw?.score || 8.4) || 8.4,
+          ratingCount: Number(raw?.scored_by || 1200) || 1200,
+          popularity: Number(raw?.members || 5000) || 5000,
+          genres: Array.isArray(raw?.genres)
+            ? raw.genres.map((g: any) => String(g?.name || '')).filter(Boolean).slice(0, 5)
+            : [isReadable ? mediaType : 'Action', 'Adventure'],
+          synopsis: String(raw?.synopsis || `${title} — worldwide catalog entry.`).slice(0, 500),
+          coverUrl: cover,
+          bannerUrl: cover,
+          audioLanguages: isReadable ? [] : ['Japanese', 'English', 'Bangla'],
+          subtitleLanguages: ['English', 'Bangla'],
+          resolutions: isReadable ? [] : ['Auto', '1080p', '720p'],
+          episodeCount: isReadable ? 0 : Number(raw?.episodes || 12) || 12,
+          chapterCount: isReadable ? Number(raw?.chapters || 48) || 48 : 0,
+          sourceLabel: 'Jikan / MAL Worldwide',
+          isAdult: false,
+          contentRating: 'safe',
+        };
+      })
+    );
+    if (mapped.length > 0) {
+      if (jikanTopCache.size > 200) jikanTopCache.clear();
+      jikanTopCache.set(cacheKey, { expiresAt: Date.now() + 20 * 60 * 1000, items: mapped });
+    }
+    return mapped;
+  } catch {
+    return [];
+  }
+}
+
+const SHIKIMORI_ANIME_GENRE_IDS: Record<string, number> = {
+  seinen: 42,
+  josei: 43,
+  ecchi: 9,
+  harem: 35,
+  psychological: 40,
+  thriller: 41,
+  horror: 14,
+  romance: 22,
+  drama: 8,
+  supernatural: 37,
+  action: 1,
+  comedy: 4,
+  'slice of life': 36,
+};
+
+const SHIKIMORI_MANGA_GENRE_IDS: Record<string, number> = {
+  seinen: 52,
+  josei: 87,
+  ecchi: 51,
+  harem: 71,
+  psychological: 67,
+  thriller: 81,
+  horror: 80,
+  romance: 62,
+  drama: 50,
+  supernatural: 48,
+  action: 56,
+  comedy: 49,
+  'slice of life': 54,
+};
+
+async function fetchShikimoriByGenre(
+  kind: 'animes' | 'mangas',
+  genreName: string,
+  limit = 20,
+  order: 'popularity' | 'ranked' | 'aired_on' = 'popularity',
+  page = 1,
+  ratingFilter: 'r_plus' | 'r_plus,r' | 'r_plus,r,pg_13' = 'r_plus,r,pg_13',
+  statusFilter?: 'ongoing' | 'anons'
+): Promise<MediaItem[]> {
+  const key = genreName.trim().toLowerCase();
+  const genreId = kind === 'animes' ? SHIKIMORI_ANIME_GENRE_IDS[key] : SHIKIMORI_MANGA_GENRE_IDS[key];
+  if (!genreId) return [];
+  const safePage = Math.max(1, Math.min(250, Math.floor(page || 1)));
+  const statusPart = statusFilter ? `:st=${statusFilter}` : '';
+  const cacheKey = `genre:${kind}:${genreId}:${ratingFilter}:${order}:${limit}:p${safePage}${statusPart}`;
+  const cached = shikimoriCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) return cached.items;
+
+  try {
+    const ratingParam = kind === 'animes' ? `&rating=${ratingFilter}` : '';
+    const statusParam = statusFilter ? `&status=${statusFilter}` : '';
+    const url = `https://shikimori.one/api/${kind}?genre=${genreId}&order=${order}&limit=${limit}&page=${safePage}&censored=true${ratingParam}${statusParam}`;
+    const headers = {
+      Accept: 'application/json',
+      'User-Agent': 'soraka-tv/2.1 (Worldwide Anime & Manga Index)',
+    };
+    let response = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(4500),
+    });
+    if (response.status === 429) {
+      await new Promise((r) => setTimeout(r, 420));
+      response = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(4500),
+      });
+    }
+    if (!response.ok) return [];
+    const list: any = await response.json();
+    if (!Array.isArray(list)) return [];
+    const prettyGenre = genreName.charAt(0).toUpperCase() + genreName.slice(1).toLowerCase();
+    const isStrictRPlusAnime = kind === 'animes' && ratingFilter === 'r_plus';
+    const mapped = list
+      .map((raw, idx) => {
+        const item = mapShikimoriEntry(raw, kind);
+        const genres = Array.isArray(item.genres) ? [...item.genres] : [];
+        if (!genres.some((g) => g.toLowerCase() === key)) {
+          genres.unshift(prettyGenre);
+        }
+        if (isStrictRPlusAnime && !genres.some((g) => g.toLowerCase() === 'ecchi' || g.toLowerCase() === 'harem')) {
+          genres.push('Ecchi');
+        }
+        const rankPopularity =
+          order === 'popularity' && isStrictRPlusAnime
+            ? 13200 - (safePage - 1) * 400 - idx * 30
+            : item.popularity;
+        return {
+          ...item,
+          genres,
+          popularity: rankPopularity,
+          contentRating:
+            item.isAdult === true
+              ? 'adult'
+              : isStrictRPlusAnime
+                ? 'suggestive'
+                : item.contentRating,
+        } as MediaItem;
+      })
+      .filter((item) => isSafeMatureCatalogItem(item));
+    if (mapped.length > 0) {
+      if (shikimoriCache.size > 600) shikimoriCache.clear();
+      shikimoriCache.set(cacheKey, { expiresAt: Date.now() + 20 * 60 * 1000, items: mapped });
+    }
+    return mapped;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchShikimoriByRating(
+  kind: 'animes' | 'mangas',
+  ratingFilter: 'r_plus' | 'r_plus,r' = 'r_plus',
+  limit = 30,
+  order: 'popularity' | 'ranked' | 'aired_on' = 'popularity',
+  page = 1,
+  statusFilter?: 'ongoing' | 'anons'
+): Promise<MediaItem[]> {
+  const safePage = Math.max(1, Math.min(250, Math.floor(page || 1)));
+  const statusPart = statusFilter ? `:st=${statusFilter}` : '';
+  const cacheKey = `rating:${kind}:${ratingFilter}:${order}:${limit}:p${safePage}${statusPart}`;
+  const cached = shikimoriCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) return cached.items;
+
+  try {
+    const ratingParam = kind === 'animes' ? `&rating=${ratingFilter}` : '';
+    const statusParam = statusFilter ? `&status=${statusFilter}` : '';
+    const url = `https://shikimori.one/api/${kind}?order=${order}&limit=${limit}&page=${safePage}&censored=true${ratingParam}${statusParam}`;
+    const headers = {
+      Accept: 'application/json',
+      'User-Agent': 'soraka-tv/2.1 (Worldwide Anime & Manga Index)',
+    };
+    let response = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(4500),
+    });
+    if (response.status === 429) {
+      await new Promise((r) => setTimeout(r, 420));
+      response = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(4500),
+      });
+    }
+    if (!response.ok) return [];
+    const list: any = await response.json();
+    if (!Array.isArray(list)) return [];
+    const isStrictRPlusAnime = kind === 'animes' && ratingFilter === 'r_plus';
+    const mapped = list
+      .map((raw, idx) => {
+        const item = mapShikimoriEntry(raw, kind);
+        const genres = Array.isArray(item.genres) ? [...item.genres] : [];
+        if (isStrictRPlusAnime && !genres.some((g) => g.toLowerCase() === 'ecchi')) {
+          genres.push('Ecchi');
+        }
+        const rankPopularity =
+          order === 'popularity' && isStrictRPlusAnime
+            ? 11400 - (safePage - 1) * 400 - idx * 30
+            : item.popularity;
+        return {
+          ...item,
+          genres,
+          popularity: rankPopularity,
+          contentRating:
+            item.isAdult === true
+              ? 'adult'
+              : isStrictRPlusAnime
+                ? 'suggestive'
+                : item.contentRating,
+        } as MediaItem;
+      })
+      .filter((item) => isSafeMatureCatalogItem(item));
+    if (mapped.length > 0) {
+      if (shikimoriCache.size > 600) shikimoriCache.clear();
       shikimoriCache.set(cacheKey, { expiresAt: Date.now() + 20 * 60 * 1000, items: mapped });
     }
     return mapped;
@@ -878,18 +1233,309 @@ function renderMangaPanelSvg(mediaId: string, chapter: number, page: number): st
 
 async function startServer() {
   const app = express();
-  app.use(express.json());
-
-  app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', app: 'soraka.tv' });
+  const defaultJsonParser = express.json();
+  app.use((req, res, next) => {
+    if (req.path === '/api/image-search') return next();
+    return defaultJsonParser(req, res, next);
   });
 
-  app.get('/api/artwork/:id.svg', (req, res) => {
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, status: 'ok', app: 'soraka.tv' });
+  });
+
+  const aniImageFallbackCache = new Map<
+    string,
+    { expiresAt: number; value: { buffer: Buffer<ArrayBuffer>; contentType: string } | null }
+  >();
+  const proxiedImageByteCache = new Map<
+    string,
+    { expiresAt: number; buffer: Buffer<ArrayBuffer>; contentType: string }
+  >();
+
+  const tryFetchImage = async (
+    fetchUrl: string,
+    withReferer?: string,
+    useApiUa = false,
+    timeoutMs = 11000
+  ): Promise<{ buffer: Buffer<ArrayBuffer>; contentType: string } | null> => {
+    try {
+      const mangaDexUrl = /mangadex\./i.test(fetchUrl);
+      const headers: Record<string, string> = {
+        'User-Agent':
+          mangaDexUrl || useApiUa
+            ? 'soraka-tv/2.1 (https://soraka.tv)'
+            : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      };
+      if (withReferer) {
+        headers.Referer = withReferer;
+      }
+      const upstream = await fetch(fetchUrl, {
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!upstream.ok) return null;
+      const contentType = String(upstream.headers.get('content-type') || 'image/jpeg').toLowerCase();
+      if (!contentType.startsWith('image/') && !contentType.includes('octet-stream')) {
+        return null;
+      }
+      const buffer = Buffer.from(await upstream.arrayBuffer());
+      if (!isValidImageBuffer(buffer, contentType)) return null;
+      return { buffer, contentType };
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveVerifiedArtworkBuffer = async (
+    rawTitleHint: string,
+    rawMediaType = ''
+  ): Promise<{ buffer: Buffer<ArrayBuffer>; contentType: string } | null> => {
+    const cleanTitle =
+      cleanEpisodeTitleForArtworkLookup(rawTitleHint) || cleanSankaTitle(rawTitleHint);
+    if (!cleanTitle || cleanTitle === 'Untitled Anime' || cleanTitle.length < 2 || /^\d+$/.test(cleanTitle)) {
+      return null;
+    }
+    const lowerType = String(rawMediaType || '').trim().toLowerCase();
+    const preferMangaLookup = ['manga', 'manhwa', 'manhua', 'comic'].includes(lowerType);
+    const cacheKey = `${preferMangaLookup ? 'M' : 'A'}:${cleanTitle.toLowerCase()}`;
+    const cached = aniImageFallbackCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.value;
+    }
+
+    const queries = buildProgressiveTitleQueries(cleanTitle);
+    let resolved: { buffer: Buffer<ArrayBuffer>; contentType: string } | null = null;
+    const aniTypeArg = preferMangaLookup ? ', type: MANGA' : lowerType ? ', type: ANIME' : '';
+
+    // 1. Progressive strictly scored AniList lookup (supports 18+ titles without overwriting unrelated series)
+    if (!isAniListCoolingDown()) {
+      for (const q of queries) {
+        try {
+          const aniRes = await fetch('https://graphql.anilist.co', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({
+              query: `query ($search: String) { Page(page: 1, perPage: 6) { media(search: $search, sort: SEARCH_MATCH${aniTypeArg}) { title { romaji english native } synonyms coverImage { extraLarge large } bannerImage } } }`,
+              variables: { search: q },
+            }),
+            signal: AbortSignal.timeout(4000),
+          });
+          noteAniListStatus(aniRes.status);
+          if (!aniRes.ok) {
+            if (aniRes.status === 429) break;
+            continue;
+          }
+          const aniJson: any = await aniRes.json();
+          const list = (Array.isArray(aniJson?.data?.Page?.media) ? aniJson.data.Page.media : []).filter(
+            (c: any) => !isDoujinshiOrFanworkItem({ title: c?.title?.romaji || c?.title?.english || '' })
+          );
+          const picked = pickBestArtworkCandidate(
+            cleanTitle,
+            list,
+            (c: any) => [
+              c?.title?.romaji,
+              c?.title?.english,
+              c?.title?.native,
+              ...(Array.isArray(c?.synonyms) ? c.synonyms : []),
+            ],
+            62
+          );
+          const aniUrl =
+            picked?.item?.coverImage?.extraLarge ||
+            picked?.item?.coverImage?.large ||
+            picked?.item?.bannerImage ||
+            '';
+          if (aniUrl) {
+            const fetched = await tryFetchImage(aniUrl, 'https://anilist.co/');
+            if (fetched) {
+              resolved = fetched;
+              break;
+            }
+          }
+        } catch {
+          // try next query
+        }
+      }
+    }
+
+    // 2. Kitsu fallback lookup (prioritizes matching media type first)
+    if (!resolved) {
+      const kitsuKinds = preferMangaLookup ? (['manga', 'anime'] as const) : (['anime', 'manga'] as const);
+      for (const kind of kitsuKinds) {
+        if (resolved) break;
+        for (const q of queries.slice(0, 3)) {
+          try {
+            const kRes = await fetch(
+              `https://kitsu.io/api/edge/${kind}?filter[text]=${encodeURIComponent(q)}&page[limit]=6`,
+              {
+                headers: { Accept: 'application/vnd.api+json' },
+                signal: AbortSignal.timeout(4000),
+              }
+            );
+            if (!kRes.ok) continue;
+            const kJson: any = await kRes.json();
+            const list = (Array.isArray(kJson?.data) ? kJson.data : []).filter(
+              (c: any) => !isDoujinshiOrFanworkItem({ title: c?.attributes?.canonicalTitle || '' })
+            );
+            const picked = pickBestArtworkCandidate(
+              cleanTitle,
+              list,
+              (c: any) => [
+                c?.attributes?.canonicalTitle,
+                c?.attributes?.titles?.en,
+                c?.attributes?.titles?.en_jp,
+                c?.attributes?.titles?.ja_jp,
+                ...(Array.isArray(c?.attributes?.abbreviatedTitles) ? c.attributes.abbreviatedTitles : []),
+              ],
+              62
+            );
+            const kUrl =
+              picked?.item?.attributes?.posterImage?.large ||
+              picked?.item?.attributes?.posterImage?.original ||
+              picked?.item?.attributes?.coverImage?.large ||
+              '';
+            if (kUrl) {
+              const fetched = await tryFetchImage(kUrl, 'https://kitsu.app/');
+              if (fetched) {
+                resolved = fetched;
+                break;
+              }
+            }
+          } catch {
+            // try next query
+          }
+        }
+      }
+    }
+
+    // 3. Jikan v4 (MyAnimeList direct) fallback lookup
+    if (!resolved) {
+      const jikanKinds = preferMangaLookup ? (['manga', 'anime'] as const) : (['anime', 'manga'] as const);
+      for (const kind of jikanKinds) {
+        if (resolved) break;
+        for (const q of queries.slice(0, 2)) {
+          try {
+            const jRes = await fetch(
+              `https://api.jikan.moe/v4/${kind}?q=${encodeURIComponent(q)}&limit=6`,
+              {
+                headers: { Accept: 'application/json' },
+                signal: AbortSignal.timeout(4000),
+              }
+            );
+            if (!jRes.ok) continue;
+            const jJson: any = await jRes.json();
+            const list = (Array.isArray(jJson?.data) ? jJson.data : []).filter(
+              (c: any) => !isDoujinshiOrFanworkItem({ title: c?.title || c?.title_english || '' })
+            );
+            const picked = pickBestArtworkCandidate(
+              cleanTitle,
+              list,
+              (c: any) => [
+                c?.title,
+                c?.title_english,
+                c?.title_japanese,
+                ...(Array.isArray(c?.title_synonyms) ? c.title_synonyms : []),
+              ],
+              62
+            );
+            const jUrl =
+              picked?.item?.images?.webp?.large_image_url ||
+              picked?.item?.images?.jpg?.large_image_url ||
+              picked?.item?.images?.jpg?.image_url ||
+              '';
+            if (jUrl && !/qm_50|questionmark/i.test(jUrl)) {
+              const fetched = await tryFetchImage(jUrl, 'https://myanimelist.net/');
+              if (fetched) {
+                resolved = fetched;
+                break;
+              }
+            }
+          } catch {
+            // try next query
+          }
+        }
+      }
+    }
+
+    // 4. Shikimori / MyAnimeList artwork rescue (includes uncensored/18+ via censored=false)
+    if (!resolved) {
+      const shikiKinds = preferMangaLookup ? (['mangas', 'animes'] as const) : (['animes', 'mangas'] as const);
+      for (const kind of shikiKinds) {
+        if (resolved) break;
+        for (const q of queries.slice(0, 3)) {
+          try {
+            const sRes = await fetch(
+              `https://shikimori.one/api/${kind}?search=${encodeURIComponent(q)}&limit=6&censored=false`,
+              {
+                headers: {
+                  Accept: 'application/json',
+                  'User-Agent': 'soraka-tv/2.1',
+                },
+                signal: AbortSignal.timeout(4000),
+              }
+            );
+            if (!sRes.ok) continue;
+            const list: any = await sRes.json();
+            if (!Array.isArray(list) || list.length === 0) continue;
+            const filteredList = list.filter(
+              (c: any) => !isDoujinshiOrFanworkItem({ title: c?.name || '' })
+            );
+            const picked = pickBestArtworkCandidate(
+              cleanTitle,
+              filteredList,
+              (c: any) => [c?.name, c?.russian],
+              60
+            );
+            const rawImg = picked?.item?.image?.original || picked?.item?.image?.preview || '';
+            if (/missing_original|missing_preview|assets\/globals\/missing/i.test(rawImg)) continue;
+            const fullUrl = rawImg
+              ? rawImg.startsWith('http')
+                ? rawImg
+                : `https://shikimori.one${rawImg}`
+              : '';
+            if (fullUrl) {
+              const fetched = await tryFetchImage(fullUrl, 'https://shikimori.one/');
+              if (fetched) {
+                resolved = fetched;
+                break;
+              }
+            }
+          } catch {
+            // try next query
+          }
+        }
+      }
+    }
+
+    if (aniImageFallbackCache.size > 300) aniImageFallbackCache.clear();
+    aniImageFallbackCache.set(cacheKey, {
+      expiresAt: Date.now() + (resolved ? 6 * 60 * 60 * 1000 : 2 * 60 * 1000),
+      value: resolved,
+    });
+    return resolved;
+  };
+
+  app.get('/api/artwork/:id.svg', async (req, res) => {
     const id = normalizeMediaId(req.params.id);
-    const titleHint = typeof req.query.title === 'string' ? req.query.title : undefined;
+    const titleHint = typeof req.query.title === 'string' ? req.query.title.trim() : '';
+    const mediaTypeHint = typeof req.query.mediaType === 'string' ? req.query.mediaType.trim() : '';
+    const lookupTitle = titleHint || WORLDWIDE_CATALOG.find((m) => m.id === id)?.title || '';
+
+    if (lookupTitle && req.query.strictSvg !== '1') {
+      const realArtwork = await resolveVerifiedArtworkBuffer(lookupTitle, mediaTypeHint);
+      if (realArtwork) {
+        res.setHeader('Content-Type', realArtwork.contentType);
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.send(realArtwork.buffer);
+        return;
+      }
+    }
+
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.send(renderArtworkSvg(id, titleHint));
+    res.send(renderArtworkSvg(id, titleHint || undefined));
   });
 
   app.get('/api/panel/:mediaId/:chapter/:page.svg', (req, res) => {
@@ -901,15 +1547,25 @@ async function startServer() {
     res.send(renderMangaPanelSvg(mediaId, chapter, page));
   });
 
-  const aniImageFallbackCache = new Map<
-    string,
-    { expiresAt: number; value: { buffer: Buffer<ArrayBuffer>; contentType: string } | null }
-  >();
-
   const handleImageProxy = async (req: express.Request, res: express.Response) => {
     const targetUrl = String(req.query.url || '').trim();
     if (!isAllowedProxyTarget(targetUrl)) {
       res.status(400).send('Invalid image URL');
+      return;
+    }
+
+    const rawTitle = String(req.query.title || '').trim();
+    const rawMediaType = String(req.query.mediaType || '').trim().toLowerCase();
+    const byteCacheKey = rawTitle
+      ? `${targetUrl}::${rawTitle.toLowerCase()}::${rawMediaType}`
+      : targetUrl;
+
+    const cachedBytes = proxiedImageByteCache.get(byteCacheKey);
+    if (cachedBytes && Date.now() < cachedBytes.expiresAt) {
+      res.setHeader('Content-Type', cachedBytes.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.send(cachedBytes.buffer);
       return;
     }
 
@@ -934,230 +1590,48 @@ async function startServer() {
                       ? 'https://kitsu.app/'
                       : undefined;
 
-    const tryFetchImage = async (
-      fetchUrl: string,
-      withReferer?: string,
-      useApiUa = false
-    ) => {
-      const mangaDexUrl = /mangadex\./i.test(fetchUrl);
-      const headers: Record<string, string> = {
-        'User-Agent':
-          mangaDexUrl || useApiUa
-            ? 'soraka-tv/2.1 (https://soraka.tv)'
-            : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-      };
-      if (withReferer) {
-        headers.Referer = withReferer;
-      }
-      const upstream = await fetch(fetchUrl, {
-        headers,
-        signal: AbortSignal.timeout(7000),
-      });
-      if (!upstream.ok) return null;
-      const contentType = String(upstream.headers.get('content-type') || 'image/jpeg').toLowerCase();
-      if (!contentType.startsWith('image/') && !contentType.includes('octet-stream')) {
-        return null;
-      }
-      const buffer = Buffer.from(await upstream.arrayBuffer());
-      if (!isValidImageBuffer(buffer, contentType)) return null;
-      return { buffer, contentType };
-    };
-
-    const resolveVerifiedArtworkBuffer = async (
-      rawTitleHint: string
-    ): Promise<{ buffer: Buffer<ArrayBuffer>; contentType: string } | null> => {
-      const cleanTitle =
-        cleanEpisodeTitleForArtworkLookup(rawTitleHint) || cleanSankaTitle(rawTitleHint);
-      if (!cleanTitle || cleanTitle === 'Untitled Anime' || cleanTitle.length < 2 || /^\d+$/.test(cleanTitle)) {
-        return null;
-      }
-      const cacheKey = cleanTitle.toLowerCase();
-      const cached = aniImageFallbackCache.get(cacheKey);
-      if (cached && Date.now() < cached.expiresAt) {
-        return cached.value;
-      }
-
-      const queries = buildProgressiveTitleQueries(cleanTitle);
-      let resolved: { buffer: Buffer<ArrayBuffer>; contentType: string } | null = null;
-
-      // 1. Progressive scored AniList lookup (includes both Anime & Manga, and 18+ titles when directly requested)
-      if (!isAniListCoolingDown()) {
-        for (const q of queries) {
-          try {
-            const aniRes = await fetch('https://graphql.anilist.co', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-              body: JSON.stringify({
-                query: `query ($search: String) { Page(page: 1, perPage: 6) { media(search: $search, sort: SEARCH_MATCH) { title { romaji english native } synonyms coverImage { extraLarge large } bannerImage } } }`,
-                variables: { search: q },
-              }),
-              signal: AbortSignal.timeout(3500),
-            });
-            noteAniListStatus(aniRes.status);
-            if (!aniRes.ok) {
-              if (aniRes.status === 429) break;
-              continue;
-            }
-            const aniJson: any = await aniRes.json();
-            const list = Array.isArray(aniJson?.data?.Page?.media) ? aniJson.data.Page.media : [];
-            const picked = pickBestArtworkCandidate(
-              cleanTitle,
-              list,
-              (c: any) => [
-                c?.title?.romaji,
-                c?.title?.english,
-                c?.title?.native,
-                ...(Array.isArray(c?.synonyms) ? c.synonyms : []),
-              ],
-              46
-            );
-            const aniUrl =
-              picked?.item?.coverImage?.extraLarge ||
-              picked?.item?.coverImage?.large ||
-              picked?.item?.bannerImage ||
-              '';
-            if (aniUrl) {
-              const fetched = await tryFetchImage(aniUrl, 'https://anilist.co/');
-              if (fetched) {
-                resolved = fetched;
-                break;
-              }
-            }
-          } catch {
-            // try next query
-          }
-        }
-      }
-
-      // 2. Kitsu fallback lookup (both anime and manga endpoints)
-      if (!resolved) {
-        for (const kind of ['anime', 'manga'] as const) {
-          if (resolved) break;
-          for (const q of queries.slice(0, 2)) {
-            try {
-              const kRes = await fetch(
-                `https://kitsu.io/api/edge/${kind}?filter[text]=${encodeURIComponent(q)}&page[limit]=6`,
-                {
-                  headers: { Accept: 'application/vnd.api+json' },
-                  signal: AbortSignal.timeout(3500),
-                }
-              );
-              if (!kRes.ok) continue;
-              const kJson: any = await kRes.json();
-              const list = Array.isArray(kJson?.data) ? kJson.data : [];
-              const picked = pickBestArtworkCandidate(
-                cleanTitle,
-                list,
-                (c: any) => [
-                  c?.attributes?.canonicalTitle,
-                  c?.attributes?.titles?.en,
-                  c?.attributes?.titles?.en_jp,
-                  c?.attributes?.titles?.ja_jp,
-                  ...(Array.isArray(c?.attributes?.abbreviatedTitles) ? c.attributes.abbreviatedTitles : []),
-                ],
-                45
-              );
-              const kUrl =
-                picked?.item?.attributes?.posterImage?.large ||
-                picked?.item?.attributes?.posterImage?.original ||
-                picked?.item?.attributes?.coverImage?.large ||
-                '';
-              if (kUrl) {
-                const fetched = await tryFetchImage(kUrl, 'https://kitsu.app/');
-                if (fetched) {
-                  resolved = fetched;
-                  break;
-                }
-              }
-            } catch {
-              // try next query
-            }
-          }
-        }
-      }
-
-      // 3. Shikimori / MyAnimeList artwork rescue (both anime and manga)
-      if (!resolved) {
-        for (const kind of ['animes', 'mangas'] as const) {
-          if (resolved) break;
-          for (const q of queries.slice(0, 2)) {
-            try {
-              const sRes = await fetch(
-                `https://shikimori.one/api/${kind}?search=${encodeURIComponent(q)}&limit=6&censored=false`,
-                {
-                  headers: {
-                    Accept: 'application/json',
-                    'User-Agent': 'soraka-tv/1.9',
-                  },
-                  signal: AbortSignal.timeout(3500),
-                }
-              );
-              if (!sRes.ok) continue;
-              const list: any = await sRes.json();
-              if (!Array.isArray(list) || list.length === 0) continue;
-              const picked = pickBestArtworkCandidate(
-                cleanTitle,
-                list,
-                (c: any) => [c?.name, c?.russian],
-                42
-              );
-              const rawImg = picked?.item?.image?.original || picked?.item?.image?.preview || '';
-              const fullUrl = rawImg
-                ? rawImg.startsWith('http')
-                  ? rawImg
-                  : `https://shikimori.one${rawImg}`
-                : '';
-              if (fullUrl) {
-                const fetched = await tryFetchImage(fullUrl, 'https://shikimori.one/');
-                if (fetched) {
-                  resolved = fetched;
-                  break;
-                }
-              }
-            } catch {
-              // try next query
-            }
-          }
-        }
-      }
-
-      if (aniImageFallbackCache.size > 300) aniImageFallbackCache.clear();
-      aniImageFallbackCache.set(cacheKey, {
-        expiresAt: Date.now() + (resolved ? 6 * 60 * 60 * 1000 : 2 * 60 * 1000),
-        value: resolved,
-      });
-      return resolved;
-    };
-
-    const rawTitle = String(req.query.title || '').trim();
-    const looksLikeNoImage = /\/noimage\.(jpe?g|png|webp)|placeholder/i.test(targetUrl);
+    const looksLikeNoImage =
+      /\/noimage\.(jpe?g|png|webp)|missing_original|missing_preview|missing_x|assets\/globals\/missing|placeholder/i.test(
+        targetUrl
+      );
 
     try {
       let result: { buffer: Buffer<ArrayBuffer>; contentType: string } | null = looksLikeNoImage
         ? null
-        : await tryFetchImage(targetUrl, referer, isMangaDexHost);
+        : await tryFetchImage(targetUrl, referer, isMangaDexHost, 11000);
       // MangaDex thumbnail (.512.jpg / .256.jpg) -> original full cover fallback
       if (!result && !looksLikeNoImage && isMangaDexHost && /\.(?:512|256)\.jpg$/i.test(targetUrl)) {
         const origCoverUrl = targetUrl.replace(/\.(?:512|256)\.jpg$/i, '');
-        result = await tryFetchImage(origCoverUrl, 'https://mangadex.org/', true);
+        result = await tryFetchImage(origCoverUrl, 'https://mangadex.org/', true, 11000);
       }
       if (!result && !looksLikeNoImage && referer) {
-        result = await tryFetchImage(targetUrl, undefined, false);
+        result = await tryFetchImage(targetUrl, undefined, false, 11000);
       }
       if (!result && !looksLikeNoImage && !isMangaDexHost) {
-        result = await tryFetchImage(targetUrl, undefined, true);
+        result = await tryFetchImage(targetUrl, undefined, true, 11000);
       }
       if (!result && !looksLikeNoImage && /komiku\./i.test(targetUrl)) {
         result = await tryFetchImage(
-          `https://www.sankavollerei.web.id/comic/proxy?url=${encodeURIComponent(targetUrl)}`
+          `https://www.sankavollerei.web.id/comic/proxy?url=${encodeURIComponent(targetUrl)}`,
+          undefined,
+          false,
+          11000
         );
       }
-      if (!result && req.path === '/api/image-proxy' && rawTitle.length >= 2 && !/^\d+$/.test(rawTitle)) {
-        result = await resolveVerifiedArtworkBuffer(rawTitle);
+      const isStrictMangaPage = req.query.strict === '1';
+      if (!result && !isStrictMangaPage && rawTitle.length >= 2 && !/^\d+$/.test(rawTitle)) {
+        result = await resolveVerifiedArtworkBuffer(rawTitle, rawMediaType);
+      }
+      if (result && result.buffer.byteLength <= 1536 * 1024) {
+        if (proxiedImageByteCache.size >= 140) proxiedImageByteCache.clear();
+        proxiedImageByteCache.set(byteCacheKey, {
+          expiresAt: Date.now() + 10 * 60 * 1000,
+          buffer: result.buffer,
+          contentType: result.contentType,
+        });
       }
       if (!result) {
-        if (req.path === '/api/manga/image') {
+        if (isStrictMangaPage) {
           res.status(502).send('Manga page image unavailable');
           return;
         }
@@ -1178,31 +1652,9 @@ async function startServer() {
           /^\d+$/.test(fallbackTitle) || fallbackTitle.length < 2
             ? 'Soraka.Tv Series'
             : fallbackTitle;
-        const [line1, line2] = wrapLine(cleanTitle, 24);
-        const svg = `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="680" viewBox="0 0 480 680">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1e1135"/>
-      <stop offset="55%" stop-color="#100a1d"/>
-      <stop offset="100%" stop-color="#050508"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="72%" cy="24%" r="55%">
-      <stop offset="0%" stop-color="#d946ef" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#050508" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect width="480" height="680" fill="url(#bg)"/>
-  <rect width="480" height="680" fill="url(#glow)"/>
-  <rect x="28" y="28" width="424" height="624" rx="22" fill="none" stroke="#a855f7" stroke-opacity="0.32" stroke-width="2"/>
-  <circle cx="240" cy="250" r="76" fill="#a855f7" fill-opacity="0.14" stroke="#c084fc" stroke-opacity="0.45" stroke-width="2"/>
-  <polygon points="222,220 222,280 274,250" fill="#e9d5ff" fill-opacity="0.85"/>
-  <text x="48" y="535" fill="#c084fc" font-family="system-ui,sans-serif" font-size="16" font-weight="700" letter-spacing="2">SORAKA.TV</text>
-  <text x="48" y="574" fill="#f4f5f7" font-family="system-ui,sans-serif" font-size="24" font-weight="800">${escapeXml(line1)}</text>
-  ${line2 ? `<text x="48" y="606" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="20" font-weight="600">${escapeXml(line2.slice(0, 28))}</text>` : ''}
-</svg>`;
+        const svg = renderArtworkSvg(normalizeMediaId(cleanTitle), cleanTitle);
         res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
-        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.setHeader('Cache-Control', 'public, max-age=1800');
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
         res.status(200).send(svg);
         return;
@@ -1212,7 +1664,7 @@ async function startServer() {
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.send(result.buffer);
     } catch {
-      if (req.path === '/api/manga/image') {
+      if (req.query.strict === '1') {
         res.status(502).send('Manga page image fetch error');
         return;
       }
@@ -1225,6 +1677,8 @@ async function startServer() {
   app.get('/api/manga/image', handleImageProxy);
   app.get('/api/image-proxy', handleImageProxy);
 
+  const videoPlaylistCache = createTimedSearchCache<string>(120, 20 * 1000);
+
   app.get('/api/video-proxy', async (req, res) => {
     const targetUrl = String(req.query.url || '').trim();
     const refHint = String(req.query.ref || '').trim();
@@ -1233,18 +1687,30 @@ async function startServer() {
       return;
     }
 
+    const isLikelyPlaylist = /\.m3u8(\?|$)/i.test(targetUrl);
+    if (isLikelyPlaylist && !req.headers.range) {
+      const cachedPlaylist = videoPlaylistCache.get(targetUrl);
+      if (cachedPlaylist) {
+        res.status(200);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.setHeader('Cache-Control', 'public, max-age=15');
+        res.send(cachedPlaylist);
+        return;
+      }
+    }
+
     const upstreamController = new AbortController();
     let connectTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
       upstreamController.abort();
-    }, 15000);
-    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    }, 8500);
     let clientAborted = false;
 
     const handleClose = () => {
       if (!res.writableFinished) {
         clientAborted = true;
         upstreamController.abort();
-        reader?.cancel().catch(() => {});
       }
     };
     res.on('close', handleClose);
@@ -1254,18 +1720,43 @@ async function startServer() {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         Accept: '*/*',
+        Connection: 'keep-alive',
       };
       if (refHint && isAllowedProxyTarget(refHint) && !/googlevideo\.com/i.test(targetUrl)) {
         headers.Referer = refHint;
+      } else if (/animeheaven\.me/i.test(targetUrl)) {
+        headers.Referer = 'https://animeheaven.me/';
       }
       if (typeof req.headers.range === 'string') {
         headers.Range = req.headers.range;
       }
 
-      const upstream = await fetch(targetUrl, {
-        headers,
-        signal: upstreamController.signal,
-      });
+      const fetchWithRetry = async (): Promise<Response> => {
+        try {
+          const first = await fetch(targetUrl, {
+            headers,
+            signal: upstreamController.signal,
+          });
+          if ((first.status === 502 || first.status === 503 || first.status === 504) && !clientAborted) {
+            first.body?.cancel().catch(() => {});
+            await new Promise((r) => setTimeout(r, 180));
+            return fetch(targetUrl, {
+              headers,
+              signal: upstreamController.signal,
+            });
+          }
+          return first;
+        } catch (err) {
+          if (clientAborted) throw err;
+          await new Promise((r) => setTimeout(r, 180));
+          return fetch(targetUrl, {
+            headers,
+            signal: upstreamController.signal,
+          });
+        }
+      };
+
+      const upstream = await fetchWithRetry();
       if (connectTimer) {
         clearTimeout(connectTimer);
         connectTimer = null;
@@ -1278,7 +1769,13 @@ async function startServer() {
 
       const contentType = String(upstream.headers.get('content-type') || 'video/mp4');
       const isM3u8 =
-        /mpegurl|m3u8/i.test(contentType) || /\.m3u8(\?|$)/i.test(targetUrl);
+        /mpegurl|m3u8/i.test(contentType) || isLikelyPlaylist;
+
+      if (!isM3u8 && /(?:text\/html|application\/json)/i.test(contentType)) {
+        upstream.body?.cancel().catch(() => {});
+        res.status(502).send('Upstream did not return a valid video stream');
+        return;
+      }
 
       if (isM3u8) {
         const playlistText = await upstream.text();
@@ -1304,10 +1801,12 @@ async function startServer() {
             }
           })
           .join('\n');
+        videoPlaylistCache.set(targetUrl, rewritten);
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.setHeader('Cache-Control', 'public, max-age=15');
         res.send(rewritten);
         return;
       }
@@ -1315,37 +1814,57 @@ async function startServer() {
       res.status(upstream.status);
       res.setHeader('Content-Type', contentType);
       res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+      res.setHeader('X-Accel-Buffering', 'no');
+      const etag = upstream.headers.get('etag');
+      if (etag) res.setHeader('ETag', etag);
       const contentLength = upstream.headers.get('content-length');
       if (contentLength) res.setHeader('Content-Length', contentLength);
       const contentRange = upstream.headers.get('content-range');
       if (contentRange) res.setHeader('Content-Range', contentRange);
-      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=60');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 
       if (!upstream.body) {
         res.end();
         return;
       }
-      reader = upstream.body.getReader();
-      while (!clientAborted) {
-        const { done, value } = await reader.read();
-        if (done || clientAborted) break;
-        if (!res.writableEnded && value) {
-          const canContinue = res.write(Buffer.from(value));
-          if (!canContinue && !clientAborted && !res.writableEnded) {
-            await new Promise<void>((resolve) => {
-              const onDone = () => {
-                res.off('drain', onDone);
-                res.off('close', onDone);
-                resolve();
-              };
-              res.once('drain', onDone);
-              res.once('close', onDone);
-            });
-          }
+      res.flushHeaders?.();
+      const nodeStream = Readable.fromWeb(upstream.body as any);
+      let idleStallTimer: ReturnType<typeof setTimeout> | null = null;
+      const resetIdleStallTimer = () => {
+        if (idleStallTimer) clearTimeout(idleStallTimer);
+        idleStallTimer = setTimeout(() => {
+          clientAborted = true;
+          upstreamController.abort();
+          if (!nodeStream.destroyed) nodeStream.destroy(new Error('Upstream stream stalled'));
+        }, 9500);
+      };
+      const clearIdleStallTimer = () => {
+        if (idleStallTimer) {
+          clearTimeout(idleStallTimer);
+          idleStallTimer = null;
         }
-      }
-      if (!res.writableEnded && !clientAborted) res.end();
+      };
+      const cleanupStream = () => {
+        clearIdleStallTimer();
+        if (!nodeStream.destroyed) nodeStream.destroy();
+      };
+      resetIdleStallTimer();
+      nodeStream.on('data', resetIdleStallTimer);
+      res.once('close', cleanupStream);
+      await new Promise<void>((resolve) => {
+        nodeStream.once('end', () => {
+          clearIdleStallTimer();
+          resolve();
+        });
+        nodeStream.once('error', () => {
+          clearIdleStallTimer();
+          if (!res.writableEnded) res.end();
+          resolve();
+        });
+        nodeStream.pipe(res);
+      });
+      res.off('close', cleanupStream);
     } catch {
       if (!res.headersSent) {
         res.status(502).send('Failed to stream video');
@@ -1566,9 +2085,12 @@ async function startServer() {
 
   async function enrichItemsWithAniList(
     items: MediaItem[],
-    mediaKind: 'ANIME' | 'MANGA' = 'ANIME'
+    mediaKind: 'ANIME' | 'MANGA' = 'ANIME',
+    includeAdult = false
   ): Promise<MediaItem[]> {
     if (items.length === 0) return items;
+
+    const adultClause = includeAdult ? '' : ', isAdult: false';
 
     const enrichBatch = async (batch: MediaItem[]): Promise<MediaItem[]> => {
       if (batch.length === 0) return batch;
@@ -1578,7 +2100,7 @@ async function startServer() {
           .map(
             (_, idx) => `
             q${idx}: Page(page: 1, perPage: 4) {
-              media(search: $s${idx}, type: ${mediaKind}, sort: SEARCH_MATCH, isAdult: false) {
+              media(search: $s${idx}, type: ${mediaKind}, sort: SEARCH_MATCH${adultClause}) {
                 idMal
                 episodes
                 nextAiringEpisode { episode }
@@ -1626,7 +2148,7 @@ async function startServer() {
                 raw?.title?.native,
                 ...(Array.isArray(raw?.synonyms) ? raw.synonyms : []),
               ],
-              48
+              64
             );
             const raw = picked?.item;
             if (!raw) {
@@ -1680,7 +2202,7 @@ async function startServer() {
               .map(
                 (_origIdx, j) => `
                 m${j}: Page(page: 1, perPage: 4) {
-                  media(search: $r${j}, type: ${mediaKind}, sort: SEARCH_MATCH, isAdult: false) {
+                  media(search: $r${j}, type: ${mediaKind}, sort: SEARCH_MATCH${adultClause}) {
                     idMal averageScore countryOfOrigin seasonYear startDate { year }
                     title { romaji english native } synonyms genres description(asHtml: false)
                     coverImage { large extraLarge } bannerImage
@@ -1715,7 +2237,7 @@ async function startServer() {
                     raw?.title?.native,
                     ...(Array.isArray(raw?.synonyms) ? raw.synonyms : []),
                   ],
-                  50
+                  64
                 );
                 const raw = picked?.item;
                 if (!raw) return;
@@ -1782,7 +2304,7 @@ async function startServer() {
                         ? c.attributes.abbreviatedTitles
                         : []),
                     ],
-                    48
+                    64
                   );
                   const kPoster =
                     picked?.item?.attributes?.posterImage?.large ||
@@ -1898,7 +2420,7 @@ async function startServer() {
   } | null> {
     try {
       const response = await fetch(`${SANKA_API_BASE}/anime/home`, {
-        headers: { Accept: 'application/json', 'User-Agent': 'soraka-tv/1.0' },
+        headers: { Accept: 'application/json', 'User-Agent': BROWSER_UA },
         signal: AbortSignal.timeout(5500),
       });
       if (!response.ok) return null;
@@ -1967,6 +2489,45 @@ async function startServer() {
     }
   }
 
+  async function fetchSamehadakuDirectSearch(query: string): Promise<MediaItem[]> {
+    const clean = query.trim();
+    if (clean.length < 2) return [];
+    try {
+      const res = await fetch(`https://v1.samehadaku.si/?s=${encodeURIComponent(clean)}`, {
+        headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (!res.ok) return [];
+      const hits = parseSamehadakuDirectSearchHtml(await res.text());
+      return hits.slice(0, 8).map((h, idx) => ({
+        id: normalizeMediaId(`shd-${h.slug}`),
+        title: h.title,
+        mediaType: 'Anime' as const,
+        origin: 'Japanese' as const,
+        year: 2024,
+        status: 'Completed' as const,
+        studioOrAuthor: 'Samehadaku Direct HD',
+        rating: 8.3,
+        ratingCount: 520 - idx * 20,
+        popularity: 820 - idx * 10,
+        genres: ['Anime', 'HD'],
+        synopsis: `${h.title} — indexed via Samehadaku Direct HD.`,
+        coverUrl: h.posterUrl ? `/api/image-proxy?url=${encodeURIComponent(h.posterUrl)}&title=${encodeURIComponent(h.title)}` : '',
+        bannerUrl: h.posterUrl ? `/api/image-proxy?url=${encodeURIComponent(h.posterUrl)}&title=${encodeURIComponent(h.title)}` : '',
+        audioLanguages: ['Japanese', 'English'],
+        subtitleLanguages: ['English', 'Bangla'],
+        resolutions: ['Auto', '720p', '480p'],
+        episodeCount: 12,
+        chapterCount: 0,
+        sourceLabel: 'Samehadaku Direct HD',
+        sankaAnimeId: `direct:${h.slug}`,
+        sankaProvider: 'samehadaku' as SankaProvider,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
   async function fetchSamehadakuSearch(query: string): Promise<MediaItem[]> {
     const clean = query.trim();
     if (!clean) return [];
@@ -1978,71 +2539,82 @@ async function startServer() {
         `${SANKA_API_BASE}/anime/samehadaku/search?q=${encodeURIComponent(clean)}`,
         {
           headers: { Accept: 'application/json', 'User-Agent': 'soraka-tv/1.0' },
-          signal: AbortSignal.timeout(6500),
+          signal: AbortSignal.timeout(4500),
         }
       );
-      if (!response.ok) return [];
-      const json: any = await response.json();
-      const rawList: SamehadakuCardEntry[] = Array.isArray(json?.data?.animeList)
-        ? json.data.animeList
-        : [];
-      if (rawList.length === 0) return [];
+      if (response.ok) {
+        const ct = String(response.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('json')) {
+          const json: any = await response.json();
+          const rawList: SamehadakuCardEntry[] = Array.isArray(json?.data?.animeList)
+            ? json.data.animeList
+            : [];
+          if (rawList.length > 0) {
+            const { seriesEntries, derivedSeries, episodeGroups } = filterSamehadakuSearchEntries(rawList);
+            const items: MediaItem[] = [...seriesEntries, ...derivedSeries]
+              .slice(0, 10)
+              .map((entry, idx) => mapSamehadakuAnimeCard(entry, idx));
 
-      const { seriesEntries, derivedSeries, episodeGroups } = filterSamehadakuSearchEntries(rawList);
-      const items: MediaItem[] = [...seriesEntries, ...derivedSeries]
-        .slice(0, 10)
-        .map((entry, idx) => mapSamehadakuAnimeCard(entry, idx));
-
-      // Include grouped single-episode series if no direct or derived series card matched their base title
-      for (const grp of episodeGroups.slice(0, 4)) {
-        const already = items.some((i) => scoreTitleMatch(grp.title, i.title) >= 65);
-        if (already || grp.episodes.length === 0) continue;
-        const id = normalizeMediaId(`samehadaku-grp-${grp.title}`);
-        const cover = grp.poster || `/api/artwork/${id}.svg?title=${encodeURIComponent(grp.title)}`;
-        const derivedSeriesId = deriveSamehadakuSeriesSlug(grp.episodes[0].episodeId);
-        items.push({
-          id,
-          title: grp.title,
-          mediaType: 'Anime',
-          origin: 'Japanese',
-          year: 2025,
-          status: 'Completed',
-          studioOrAuthor: 'Samehadaku Live',
-          rating: 8.6,
-          ratingCount: 950,
-          popularity: 880,
-          genres: ['Action', 'Anime'],
-          synopsis: `${grp.title} — ${grp.episodes.length} episodes ready for direct streaming.`,
-          coverUrl: cover,
-          bannerUrl: cover,
-          audioLanguages: ['Japanese', 'English', 'Bangla'],
-          subtitleLanguages: ['English', 'Bangla'],
-          resolutions: ['Auto', '1080p', '720p', '480p', '360p'],
-          episodeCount: grp.episodes.length,
-          chapterCount: 0,
-          episodes: grp.episodes.map((ep) => ({
-            number: ep.number,
-            title: ep.title,
-            durationSeconds: 1440,
-            synopsis: `${grp.title} Episode ${ep.number}`,
-            stillUrl: cover,
-            introStartSeconds: 30,
-            introEndSeconds: 105,
-            sceneTheme: 'eclipse-moon',
-            sankaEpisodeId: ep.episodeId,
-            sankaProvider: 'samehadaku',
-          })),
-          sourceLabel: `Full Series · ${grp.episodes.length} Eps`,
-          sankaAnimeId: derivedSeriesId || grp.episodes[0].episodeId,
-          sankaProvider: 'samehadaku',
-        });
+            for (const grp of episodeGroups.slice(0, 4)) {
+              const already = items.some((i) => scoreTitleMatch(grp.title, i.title) >= 65);
+              if (already || grp.episodes.length === 0) continue;
+              const id = normalizeMediaId(`samehadaku-grp-${grp.title}`);
+              const cover = grp.poster || `/api/artwork/${id}.svg?title=${encodeURIComponent(grp.title)}`;
+              const derivedSeriesId = deriveSamehadakuSeriesSlug(grp.episodes[0].episodeId);
+              items.push({
+                id,
+                title: grp.title,
+                mediaType: 'Anime',
+                origin: 'Japanese',
+                year: 2025,
+                status: 'Completed',
+                studioOrAuthor: 'Samehadaku Live',
+                rating: 8.6,
+                ratingCount: 950,
+                popularity: 880,
+                genres: ['Action', 'Anime'],
+                synopsis: `${grp.title} — ${grp.episodes.length} episodes ready for direct streaming.`,
+                coverUrl: cover,
+                bannerUrl: cover,
+                audioLanguages: ['Japanese', 'English', 'Bangla'],
+                subtitleLanguages: ['English', 'Bangla'],
+                resolutions: ['Auto', '1080p', '720p', '480p', '360p'],
+                episodeCount: grp.episodes.length,
+                chapterCount: 0,
+                episodes: grp.episodes.map((ep) => ({
+                  number: ep.number,
+                  title: ep.title,
+                  durationSeconds: 1440,
+                  synopsis: `${grp.title} Episode ${ep.number}`,
+                  stillUrl: cover,
+                  introStartSeconds: 30,
+                  introEndSeconds: 105,
+                  sceneTheme: 'eclipse-moon',
+                  sankaEpisodeId: ep.episodeId,
+                  sankaProvider: 'samehadaku',
+                })),
+                sourceLabel: `Full Series · ${grp.episodes.length} Eps`,
+                sankaAnimeId: derivedSeriesId || grp.episodes[0].episodeId,
+                sankaProvider: 'samehadaku',
+              });
+            }
+            if (items.length > 0) {
+              if (sankaSearchCache.size > 300) sankaSearchCache.clear();
+              sankaSearchCache.set(key, { expiresAt: Date.now() + 10 * 60 * 1000, items });
+              return items;
+            }
+          }
+        }
       }
-      if (sankaSearchCache.size > 300) sankaSearchCache.clear();
-      sankaSearchCache.set(key, { expiresAt: Date.now() + 10 * 60 * 1000, items });
-      return items;
     } catch {
-      return [];
+      // Fallback to direct Samehadaku scraper below
     }
+    const directItems = await fetchSamehadakuDirectSearch(clean);
+    if (directItems.length > 0) {
+      if (sankaSearchCache.size > 300) sankaSearchCache.clear();
+      sankaSearchCache.set(key, { expiresAt: Date.now() + 10 * 60 * 1000, items: directItems });
+    }
+    return directItems;
   }
 
   async function fetchDonghuaSearch(query: string): Promise<MediaItem[]> {
@@ -2128,7 +2700,10 @@ async function startServer() {
     }
   }
 
-  const jikanThemesCache = new Map<string, { expiresAt: number; openings: string[]; endings: string[] }>();
+  const jikanThemesCache = new Map<
+    string,
+    { expiresAt: number; openings: string[]; endings: string[]; tracks: MusicTrackItem[] }
+  >();
 
   async function fetchJikanMetaForAnime(
     title: string,
@@ -2140,8 +2715,8 @@ async function startServer() {
     try {
       if (!malId && title.trim()) {
         const searchRes = await fetch(
-          `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(cleanSankaTitle(title))}&limit=1&sfw=true`,
-          { signal: AbortSignal.timeout(1800) }
+          `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(cleanSankaTitle(title))}&limit=1`,
+          { signal: AbortSignal.timeout(2200) }
         );
         if (searchRes.ok) {
           const sj: any = await searchRes.json();
@@ -2770,20 +3345,263 @@ async function startServer() {
     }
   }
 
+  async function fetchSamehadakuDirectDetail(slug: string): Promise<MediaItem | null> {
+    const cleanSlug = slug.replace(/^direct:/i, '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!cleanSlug) return null;
+    try {
+      const res = await fetch(`https://v1.samehadaku.si/anime/${encodeURIComponent(cleanSlug)}/`, {
+        headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (!res.ok) return null;
+      return parseSamehadakuDirectDetailHtml(await res.text(), cleanSlug);
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchAnimeHeavenDetail(animeKey: string): Promise<MediaItem | null> {
+    const cleanKey = String(animeKey || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!cleanKey) return null;
+    try {
+      const res = await fetch(`https://animeheaven.me/anime.php?${encodeURIComponent(cleanKey)}`, {
+        headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html', Referer: 'https://animeheaven.me/' },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (!res.ok) return null;
+      return parseAnimeHeavenDetailHtml(await res.text(), cleanKey);
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchAnimeHeavenSearch(query: string): Promise<MediaItem[]> {
+    const clean = query.trim();
+    if (clean.length < 2) return [];
+    const cacheKey = `ah:${clean.toLowerCase()}`;
+    const cached = sankaSearchCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) return cached.items;
+    try {
+      const res = await fetch(`https://animeheaven.me/search.php?s=${encodeURIComponent(clean)}`, {
+        headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html', Referer: 'https://animeheaven.me/' },
+        signal: AbortSignal.timeout(4800),
+      });
+      if (!res.ok) return [];
+      const hits = parseAnimeHeavenSearchHtml(await res.text()).slice(0, 6);
+      const items: MediaItem[] = hits.map((h, idx) => ({
+        id: normalizeMediaId(`ah-${h.animeKey}`),
+        title: h.title,
+        mediaType: 'Anime' as const,
+        origin: 'Japanese' as const,
+        year: 2024,
+        status: 'Completed' as const,
+        studioOrAuthor: 'Global Anime HD',
+        rating: 8.5,
+        ratingCount: 700 - idx * 20,
+        popularity: 860 - idx * 10,
+        genres: ['Anime', 'HD'],
+        synopsis: `${h.title} — worldwide Anime / Movie HD stream.`,
+        coverUrl: h.posterUrl ? `/api/image-proxy?url=${encodeURIComponent(h.posterUrl)}&title=${encodeURIComponent(h.title)}` : '',
+        bannerUrl: h.posterUrl ? `/api/image-proxy?url=${encodeURIComponent(h.posterUrl)}&title=${encodeURIComponent(h.title)}` : '',
+        audioLanguages: ['Japanese', 'English'],
+        subtitleLanguages: ['English', 'Bangla'],
+        resolutions: ['Auto', '1080p', '720p', '480p'],
+        episodeCount: 12,
+        chapterCount: 0,
+        sourceLabel: 'Global HD Mirrors',
+        sankaAnimeId: h.animeKey,
+        sankaProvider: 'animeheaven' as SankaProvider,
+      }));
+      if (items.length > 0) {
+        if (sankaSearchCache.size > 300) sankaSearchCache.clear();
+        sankaSearchCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60 * 1000, items });
+      }
+      return items;
+    } catch {
+      return [];
+    }
+  }
+
+  async function queryComickSearch(query: string, _includeAdult = false): Promise<MediaItem[]> {
+    const cleanQ = query.trim();
+    if (cleanQ.length < 2) return [];
+    try {
+      const res = await fetch(
+        `https://comick.live/api/search?q=${encodeURIComponent(cleanQ)}&limit=18`,
+        {
+          headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500),
+        }
+      );
+      if (!res.ok) return [];
+      const json: any = await res.json();
+      const rows: any[] = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
+      return rows
+        .filter((r) => !isExplicitComickEntry(r))
+        .map((r, idx) => mapComickSearchEntry(r, idx))
+        .filter((it): it is MediaItem => Boolean(it));
+    } catch {
+      return [];
+    }
+  }
+
+  async function resolveGlobalArchiveAndDailymotion(
+    variants: string[],
+    epNum: number,
+    isMovie = false
+  ): Promise<{
+    found: true;
+    provider: SankaProvider;
+    episodeId: string;
+    title: string;
+    animeId: string;
+    defaultStreamingUrl: string;
+    streamEmbeddable: boolean;
+    streamKind: 'video' | 'iframe';
+    activeServerLabel: string;
+    qualities: SankaQualityGroup[];
+  } | null> {
+    const queryList = Array.from(
+      new Set(
+        variants
+          .flatMap((v) => [String(v || '').replace(/\s+/g, ' ').trim(), cleanSankaTitle(v || '')])
+          .filter((q) => q.length >= 2)
+      )
+    ).slice(0, 4);
+    if (queryList.length === 0) return null;
+    const primaryQuery = queryList[0];
+
+    // 1. Internet Archive direct MP4 episode / movie resolver
+    for (const qText of queryList) {
+      try {
+        const aq = encodeURIComponent(
+          `title:("${qText.replace(/"/g, '')}") AND mediatype:(movies)`
+        );
+        const aRes = await fetch(
+          `https://archive.org/advancedsearch.php?q=${aq}&fl[]=identifier,title,downloads,mediatype&sort[]=downloads+desc&rows=8&output=json`,
+          {
+            headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+            signal: AbortSignal.timeout(7000),
+          }
+        );
+        if (aRes.ok) {
+          const aJson: any = await aRes.json();
+          const docs: any[] = Array.isArray(aJson?.response?.docs) ? aJson.response.docs : [];
+          const scoredDocs = docs
+            .map((d) => ({ doc: d, score: scoreArchiveOrgDoc(d, variants) }))
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score);
+          for (const { doc } of scoredDocs.slice(0, 3)) {
+            const id = String(doc.identifier || '').trim();
+            if (!id) continue;
+            const mRes = await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}/files`, {
+              headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+              signal: AbortSignal.timeout(10000),
+            });
+            if (!mRes.ok) continue;
+            const mJson: any = await mRes.json();
+            const files: any[] = Array.isArray(mJson?.result) ? mJson.result : [];
+            const picked = pickArchiveOrgEpisodeFile(files, epNum, isMovie);
+            if (picked) {
+              const rawMp4 = `https://archive.org/download/${encodeURIComponent(id)}/${picked
+                .split('/')
+                .map(encodeURIComponent)
+                .join('/')}`;
+              // Prefer MP4/WebM verified from Archive.org metadata directly; probe via ranged GET cleanly
+              const check = /\.(mp4|webm)$/i.test(picked)
+                ? { ok: true as const, url: buildProxiedVideoUrl(rawMp4) }
+                : await isUrlPlayable(rawMp4);
+              if (check.ok) {
+                return {
+                  found: true,
+                  provider: 'animestream',
+                  episodeId: `archive:${id}:${epNum}`,
+                  title: `${qText} — Episode ${epNum}`,
+                  animeId: id,
+                  defaultStreamingUrl: check.url,
+                  streamEmbeddable: true,
+                  streamKind: 'video',
+                  activeServerLabel: 'Archive HD Direct',
+                  qualities: [
+                    {
+                      title: 'HD Direct MP4',
+                      serverList: [{ title: 'Archive HD Direct', serverId: `url:${rawMp4}` }],
+                    },
+                  ],
+                };
+              }
+            }
+          }
+        }
+      } catch {
+        // Try next query variant or Dailymotion
+      }
+    }
+
+    // 2. Dailymotion full-episode resolver (handles classic TV like Doraemon (2005) & Anime Movies)
+    for (const qText of queryList) {
+      try {
+        const dmQ = isMovie ? `${qText} full movie` : `${qText} episode ${epNum}`;
+        const dmRes = await fetch(
+          `https://api.dailymotion.com/videos?search=${encodeURIComponent(dmQ)}&fields=id,title,duration&limit=10`,
+          {
+            headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+            signal: AbortSignal.timeout(6000),
+          }
+        );
+        if (dmRes.ok) {
+          const dmJson: any = await dmRes.json();
+          const list: any[] = Array.isArray(dmJson?.list) ? dmJson.list : [];
+          const bestDm = list
+            .map((v) => ({ v, score: scoreDailymotionEpisode(v, variants, epNum, isMovie) }))
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score)[0];
+          if (bestDm?.v?.id) {
+            const embedUrl = `https://geo.dailymotion.com/player.html?video=${encodeURIComponent(bestDm.v.id)}`;
+            return {
+              found: true,
+              provider: 'animestream',
+              episodeId: `dm:${bestDm.v.id}`,
+              title: String(bestDm.v.title || `${primaryQuery} — Episode ${epNum}`),
+              animeId: String(bestDm.v.id),
+              defaultStreamingUrl: embedUrl,
+              streamEmbeddable: true,
+              streamKind: 'iframe',
+              activeServerLabel: 'Dailymotion Global HD',
+              qualities: [
+                {
+                  title: 'Global HD Embed',
+                  serverList: [{ title: 'Dailymotion Global HD', serverId: `url:${embedUrl}` }],
+                },
+              ],
+            };
+          }
+        }
+      } catch {
+        // Try next query variant
+      }
+    }
+    return null;
+  }
+
   async function fetchSankaDetailByProvider(
     provider: SankaProvider,
     animeId: string
   ): Promise<MediaItem | null> {
     const cleanId = String(animeId || '')
       .trim()
-      .replace(/[^a-zA-Z0-9_-]/g, '');
+      .replace(/[^a-zA-Z0-9_:-]/g, '');
     if (!cleanId) return null;
     const detailCacheKey = `${provider}:${cleanId}`;
     const cachedDetail = sankaDetailCache.get(detailCacheKey);
     if (cachedDetail && Date.now() < cachedDetail.expiresAt) return cachedDetail.item;
     try {
       let mapped: MediaItem | null = null;
-      if (provider === 'oploverz') {
+      if (provider === 'animeheaven') {
+        mapped = await fetchAnimeHeavenDetail(cleanId);
+      } else if (provider === 'samehadaku' && cleanId.startsWith('direct:')) {
+        mapped = await fetchSamehadakuDirectDetail(cleanId);
+      } else if (provider === 'oploverz') {
         mapped = await fetchOploverzDetail(cleanId);
       } else if (provider === 'animestream') {
         mapped = await fetchAnimeStreamBySlug(cleanId);
@@ -2796,21 +3614,27 @@ async function startServer() {
         }
         const response = await fetch(endpoint, {
           headers: { Accept: 'application/json', 'User-Agent': 'soraka-tv/1.0' },
-          signal: AbortSignal.timeout(6500),
+          signal: AbortSignal.timeout(5000),
         });
-        if (!response.ok) return null;
-        const json: any = await response.json();
+        if (!response.ok) {
+          if (provider === 'samehadaku') {
+            mapped = await fetchSamehadakuDirectDetail(cleanId);
+          }
+          if (!mapped) return null;
+        } else {
+          const json: any = await response.json();
 
-        if (provider === 'donghua' && json?.title) {
-          mapped = mapDonghuaDetail(cleanId, json);
-        } else if (provider === 'samehadaku' && json?.data) {
-          mapped = mapSamehadakuAnimeDetail(cleanId, json.data);
-        } else if (json?.data) {
-          mapped = mapSankaAnimeDetail(cleanId, json.data);
+          if (provider === 'donghua' && json?.title) {
+            mapped = mapDonghuaDetail(cleanId, json);
+          } else if (provider === 'samehadaku' && json?.data) {
+            mapped = mapSamehadakuAnimeDetail(cleanId, json.data);
+          } else if (json?.data) {
+            mapped = mapSankaAnimeDetail(cleanId, json.data);
+          }
         }
       }
       if (!mapped) return null;
-      const [enriched] = await enrichItemsWithAniList([mapped]);
+      const [enriched] = await enrichItemsWithAniList([mapped], 'ANIME', Boolean(mapped.isAdult));
       const baseItem = enriched || mapped;
 
       // If provider (e.g. Samehadaku) only returned recent tail episodes (missing Episode 1), fill Ep 1..N from AnimeStream!
@@ -2911,6 +3735,9 @@ async function startServer() {
         }
       }
     `;
+    if (isAniListCoolingDown()) {
+      return { trending: [], manga: [], ongoingFallback: [], completedFallback: [] };
+    }
     try {
       const response = await fetch('https://graphql.anilist.co', {
         method: 'POST',
@@ -2918,6 +3745,7 @@ async function startServer() {
         body: JSON.stringify({ query: gql }),
         signal: AbortSignal.timeout(8000),
       });
+      noteAniListStatus(response.status);
       if (!response.ok) {
         return { trending: [], manga: [], ongoingFallback: [], completedFallback: [] };
       }
@@ -2945,17 +3773,74 @@ async function startServer() {
     }
   }
 
-  let homeFeedCache: {
-    expiresAt: number;
-    payload: {
-      trending: MediaItem[];
-      ongoing: MediaItem[];
-      completed: MediaItem[];
-      manga: MediaItem[];
-      updatedAt: string;
-      sources: string[];
-    };
-  } | null = null;
+  const FEED_DISK_CACHE_FILE = path.resolve(__dirname, '.soraka-feed-cache.json');
+
+  type HomeFeedPayload = {
+    trending: MediaItem[];
+    ongoing: MediaItem[];
+    completed: MediaItem[];
+    manga: MediaItem[];
+    updatedAt: string;
+    sources: string[];
+  };
+  type MangaFeedPayload = {
+    trending: MediaItem[];
+    latestReleases: MediaItem[];
+    manhwa: MediaItem[];
+    manga: MediaItem[];
+    manhua: MediaItem[];
+    comics: MediaItem[];
+    updatedAt: string;
+    sources: string[];
+  };
+  type ScheduleEntryItem = {
+    id: string;
+    mediaItem: MediaItem;
+    episodeNumber: number;
+    airingAtMs: number;
+    dayKey: 'Sun' | 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat';
+  };
+
+  let homeFeedCache: { expiresAt: number; payload: HomeFeedPayload } | null = null;
+  let mangaFeedCache: { expiresAt: number; payload: MangaFeedPayload } | null = null;
+  let scheduleCache: { expiresAt: number; entries: ScheduleEntryItem[] } | null = null;
+  let homeFeedInFlight: Promise<HomeFeedPayload> | null = null;
+  let mangaFeedInFlight: Promise<MangaFeedPayload> | null = null;
+
+  function loadDiskFeedCache() {
+    try {
+      if (!fs.existsSync(FEED_DISK_CACHE_FILE)) return;
+      const raw = JSON.parse(fs.readFileSync(FEED_DISK_CACHE_FILE, 'utf8'));
+      const staleAllowance = Date.now() + 2 * 60 * 1000;
+      if (raw?.home?.ongoing?.length > 0 && raw?.home?.trending?.length > 0) {
+        homeFeedCache = { expiresAt: staleAllowance, payload: raw.home };
+      }
+      if (raw?.manga?.latestReleases?.length > 0 && raw?.manga?.trending?.length > 0) {
+        mangaFeedCache = { expiresAt: staleAllowance, payload: raw.manga };
+      }
+      if (Array.isArray(raw?.schedule) && raw.schedule.length > 0) {
+        scheduleCache = { expiresAt: staleAllowance, entries: raw.schedule };
+      }
+    } catch {
+      // ignore corrupted disk cache
+    }
+  }
+
+  function persistDiskFeedCache() {
+    try {
+      const data = {
+        savedAt: Date.now(),
+        home: homeFeedCache?.payload || null,
+        manga: mangaFeedCache?.payload || null,
+        schedule: scheduleCache?.entries || null,
+      };
+      fs.promises.writeFile(FEED_DISK_CACHE_FILE, JSON.stringify(data), 'utf8').catch(() => {});
+    } catch {
+      // ignore disk write error
+    }
+  }
+
+  loadDiskFeedCache();
 
   app.get('/api/home-feed', async (req, res) => {
     const forceRefresh = req.query.refresh === '1';
@@ -2964,87 +3849,163 @@ async function startServer() {
       return;
     }
 
-    // Fetch AniList trending/manga + Sanka + Shikimori SFW fallback so popular hits ALWAYS load even during AniList 429
-    const [aniResult, sankaResult] = await Promise.all([
-      fetchAniListHomeSections(),
-      fetchSankaHomeRaw(),
-    ]);
+    if (!homeFeedInFlight) {
+      homeFeedInFlight = (async (): Promise<HomeFeedPayload> => {
+        // Fetch AniList trending/manga + Sanka + Shikimori/Jikan SFW fallback so popular hits ALWAYS load even during AniList 429
+        const [aniResult, sankaResult] = await Promise.all([
+          fetchAniListHomeSections(),
+          fetchSankaHomeRaw(),
+        ]);
 
-    let shikiPopularAnime: MediaItem[] = [];
-    let shikiPopularManga: MediaItem[] = [];
-    if (aniResult.trending.length < 4 || aniResult.manga.length < 4) {
-      const [sa, sm] = await Promise.all([
-        aniResult.trending.length < 4 ? fetchShikimoriPopular('animes', 1, 16) : Promise.resolve([]),
-        aniResult.manga.length < 4 ? fetchShikimoriPopular('mangas', 1, 16) : Promise.resolve([]),
-      ]);
-      shikiPopularAnime = sa;
-      shikiPopularManga = sm;
+        let shikiPopularAnime: MediaItem[] = [];
+        let shikiPopularManga: MediaItem[] = [];
+        if (
+          aniResult.trending.length < 4 ||
+          aniResult.manga.length < 4 ||
+          aniResult.ongoingFallback.length < 4
+        ) {
+          const [sa, sm] = await Promise.all([
+            aniResult.trending.length < 4 ? fetchShikimoriPopular('animes', 1, 16) : Promise.resolve([]),
+            aniResult.manga.length < 4 ? fetchShikimoriPopular('mangas', 1, 16) : Promise.resolve([]),
+          ]);
+          shikiPopularAnime = sa;
+          shikiPopularManga = sm;
+        }
+
+        let jikanAnime: MediaItem[] = [];
+        let jikanManga: MediaItem[] = [];
+        if (
+          aniResult.trending.length === 0 &&
+          shikiPopularAnime.length === 0 &&
+          !(sankaResult && sankaResult.ongoing.length > 0)
+        ) {
+          jikanAnime = await fetchJikanTop('anime', 1);
+        }
+        if (aniResult.manga.length === 0 && shikiPopularManga.length === 0) {
+          jikanManga = await fetchJikanTop('manga', 1);
+        }
+
+        const prevHome = homeFeedCache?.payload;
+
+        const rawOngoing =
+          sankaResult && sankaResult.ongoing.length > 0
+            ? sankaResult.ongoing
+            : aniResult.ongoingFallback.length > 0
+              ? aniResult.ongoingFallback
+              : shikiPopularAnime.length > 0
+                ? shikiPopularAnime.slice(0, 12)
+                : jikanAnime.length > 0
+                  ? jikanAnime.slice(0, 12)
+                  : prevHome?.ongoing?.length
+                    ? prevHome.ongoing
+                    : SEED_ONGOING_ANIME;
+
+        const rawCompleted =
+          sankaResult && sankaResult.completed.length > 0
+            ? sankaResult.completed
+            : aniResult.completedFallback.length > 0
+              ? aniResult.completedFallback
+              : shikiPopularAnime.length > 4
+                ? shikiPopularAnime.slice(4, 16)
+                : jikanAnime.length > 4
+                  ? jikanAnime.slice(4, 16)
+                  : prevHome?.completed?.length
+                    ? prevHome.completed
+                    : SEED_COMPLETED_ANIME;
+
+        const ongoing = filterHomepageSfwItems(rawOngoing);
+        const completed = filterHomepageSfwItems(rawCompleted);
+
+        const rawTrending =
+          aniResult.trending.length > 0
+            ? aniResult.trending
+            : shikiPopularAnime.length > 0
+              ? shikiPopularAnime.slice(0, 8).map((item, idx) => ({
+                  ...item,
+                  sourceLabel: `Worldwide Hit #${idx + 1}`,
+                }))
+              : jikanAnime.length > 0
+                ? jikanAnime.slice(0, 6).map((item, idx) => ({
+                    ...item,
+                    sourceLabel: `Worldwide Hit #${idx + 1}`,
+                  }))
+                : prevHome?.trending?.length
+                  ? prevHome.trending
+                  : ongoing.slice(0, 5).map((item, idx) => ({
+                      ...item,
+                      sourceLabel: `Now Trending #${idx + 1}`,
+                    }));
+
+        const trending = filterHomepageSfwItems(rawTrending);
+
+        let rawManga =
+          aniResult.manga.length > 0
+            ? aniResult.manga
+            : shikiPopularManga.length > 0
+              ? shikiPopularManga
+              : jikanManga.length > 0
+                ? jikanManga
+                : await queryMangaDex('solo', false).catch(() => []);
+        if (rawManga.length === 0) {
+          rawManga = prevHome?.manga?.length ? prevHome.manga : SEED_MANGA_ITEMS.slice(0, 12);
+        }
+        const manga = filterHomepageSfwItems(rawManga);
+
+        const sources: string[] = [];
+        if (sankaResult) sources.push('Sanka Vollerei / Otakudesu Live');
+        if (aniResult.trending.length > 0 || aniResult.manga.length > 0) {
+          sources.push('AniList Worldwide');
+        }
+        if (shikiPopularAnime.length > 0 || shikiPopularManga.length > 0) {
+          sources.push('MAL / Shikimori Worldwide');
+        }
+        if (jikanAnime.length > 0 || jikanManga.length > 0) {
+          sources.push('Jikan / MAL Worldwide');
+        }
+        if (sources.length === 0) {
+          sources.push('Soraka Resilient Catalog');
+        }
+
+        const payload: HomeFeedPayload = {
+          trending: applyLiveCatalogToFeed(trending, adminStore.catalogOverrides, 'sfw', { kindFilter: 'anime' }),
+          ongoing: applyLiveCatalogToFeed(ongoing, adminStore.catalogOverrides, 'sfw', { kindFilter: 'anime' }),
+          completed: applyLiveCatalogToFeed(completed, adminStore.catalogOverrides, 'sfw', { kindFilter: 'anime', injectNew: false }),
+          manga: applyLiveCatalogToFeed(manga, adminStore.catalogOverrides, 'sfw', { kindFilter: 'manga' }),
+          updatedAt: new Date().toISOString(),
+          sources,
+        };
+
+        const hasLiveUpstream =
+          aniResult.trending.length > 0 ||
+          shikiPopularAnime.length > 0 ||
+          Boolean(sankaResult?.ongoing?.length) ||
+          jikanAnime.length > 0;
+        homeFeedCache = {
+          expiresAt: Date.now() + (hasLiveUpstream ? 15 * 60 * 1000 : 45 * 1000),
+          payload,
+        };
+        if (hasLiveUpstream) persistDiskFeedCache();
+        return payload;
+      })().finally(() => {
+        homeFeedInFlight = null;
+      });
     }
 
-    const ongoing = filterHomepageSfwItems(
-      sankaResult && sankaResult.ongoing.length > 0
-        ? sankaResult.ongoing
-        : aniResult.ongoingFallback.length > 0
-          ? aniResult.ongoingFallback
-          : shikiPopularAnime.slice(0, 12)
-    );
-    const completed = filterHomepageSfwItems(
-      sankaResult && sankaResult.completed.length > 0
-        ? sankaResult.completed
-        : aniResult.completedFallback.length > 0
-          ? aniResult.completedFallback
-          : shikiPopularAnime.slice(4, 16)
-    );
-
-    const trending = filterHomepageSfwItems(
-      aniResult.trending.length > 0
-        ? aniResult.trending
-        : shikiPopularAnime.length > 0
-          ? shikiPopularAnime.slice(0, 8).map((item, idx) => ({
-              ...item,
-              sourceLabel: `Worldwide Hit #${idx + 1}`,
-            }))
-          : ongoing.slice(0, 5).map((item, idx) => ({
-              ...item,
-              sourceLabel: `Now Trending #${idx + 1}`,
-            }))
-    );
-
-    const manga = filterHomepageSfwItems(
-      aniResult.manga.length > 0
-        ? aniResult.manga
-        : shikiPopularManga.length > 0
-          ? shikiPopularManga
-          : await queryMangaDex('solo', false).catch(() => [])
-    );
-
-    const sources: string[] = [];
-    if (sankaResult) sources.push('Sanka Vollerei / Otakudesu Live');
-    if (aniResult.trending.length > 0 || aniResult.manga.length > 0) {
-      sources.push('AniList Worldwide');
+    try {
+      const payload = await homeFeedInFlight;
+      res.json(payload);
+    } catch {
+      res.json(
+        homeFeedCache?.payload || {
+          trending: SEED_ONGOING_ANIME.slice(0, 5),
+          ongoing: SEED_ONGOING_ANIME,
+          completed: SEED_COMPLETED_ANIME,
+          manga: SEED_MANGA_ITEMS.slice(0, 12),
+          updatedAt: new Date().toISOString(),
+          sources: ['Soraka Built-in Catalog'],
+        }
+      );
     }
-    if (shikiPopularAnime.length > 0 || shikiPopularManga.length > 0) {
-      sources.push('MAL / Shikimori Worldwide');
-    }
-    if (sources.length === 0 && manga.length > 0) {
-      sources.push('MangaDex Worldwide');
-    }
-
-    const payload = {
-      trending,
-      ongoing,
-      completed,
-      manga,
-      updatedAt: new Date().toISOString(),
-      sources,
-    };
-
-    const isComplete = trending.length > 0 && manga.length > 0;
-    homeFeedCache = {
-      expiresAt: Date.now() + (isComplete ? 15 * 60 * 1000 : 15 * 1000),
-      payload,
-    };
-    res.json(payload);
   });
 
   async function fetchMangaDexGlobalComics(): Promise<MediaItem[]> {
@@ -3052,7 +4013,12 @@ async function startServer() {
       const url =
         'https://api.mangadex.org/manga?originalLanguage[]=en&order[followedCount]=desc&limit=12&includes[]=cover_art&includes[]=author&contentRating[]=safe&contentRating[]=suggestive';
       const response = await fetch(url, {
-        headers: { Accept: 'application/json', 'User-Agent': 'soraka-tv/1.0' },
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': BROWSER_UA,
+          Origin: 'https://mangadex.org',
+          Referer: 'https://mangadex.org/',
+        },
         signal: AbortSignal.timeout(4000),
       });
       if (!response.ok) return [];
@@ -3116,6 +4082,9 @@ async function startServer() {
     manhua: MediaItem[];
     comics: MediaItem[];
   }> {
+    if (isAniListCoolingDown()) {
+      return { trendingHero: [], manhwa: [], manga: [], manhua: [], comics: [] };
+    }
     const gql = `
       query {
         trendingHero: Page(page: 1, perPage: 6) {
@@ -3177,6 +4146,7 @@ async function startServer() {
         body: JSON.stringify({ query: gql }),
         signal: AbortSignal.timeout(7000),
       });
+      noteAniListStatus(response.status);
       if (!response.ok) return { trendingHero: [], manhwa: [], manga: [], manhua: [], comics: [] };
       const json: any = await response.json();
       const d = json?.data || {};
@@ -3243,10 +4213,10 @@ async function startServer() {
         }
       }
 
-      if (latestReleases.length > 0) {
+      if (latestReleases.length > 0 && !isAniListCoolingDown()) {
         latestReleases = await enrichItemsWithAniList(latestReleases.slice(0, 16), 'MANGA');
       }
-      if (trending.length > 0) {
+      if (trending.length > 0 && !isAniListCoolingDown()) {
         trending = await enrichItemsWithAniList(trending.slice(0, 10), 'MANGA');
       }
 
@@ -3256,20 +4226,6 @@ async function startServer() {
     }
   }
 
-  let mangaFeedCache: {
-    expiresAt: number;
-    payload: {
-      trending: MediaItem[];
-      latestReleases: MediaItem[];
-      manhwa: MediaItem[];
-      manga: MediaItem[];
-      manhua: MediaItem[];
-      comics: MediaItem[];
-      updatedAt: string;
-      sources: string[];
-    };
-  } | null = null;
-
   app.get('/api/manga-feed', async (req, res) => {
     const forceRefresh = req.query.refresh === '1';
     if (!forceRefresh && mangaFeedCache && Date.now() < mangaFeedCache.expiresAt) {
@@ -3277,84 +4233,155 @@ async function startServer() {
       return;
     }
 
-    const [aniSections, komikuSections, mdComics] = await Promise.all([
-      fetchAniListMangaSections(),
-      fetchKomikuHomeSections(),
-      fetchMangaDexGlobalComics(),
-    ]);
+    if (!mangaFeedInFlight) {
+      mangaFeedInFlight = (async (): Promise<MangaFeedPayload> => {
+        const [aniSections, komikuSections, mdComics] = await Promise.all([
+          fetchAniListMangaSections(),
+          fetchKomikuHomeSections(),
+          fetchMangaDexGlobalComics(),
+        ]);
 
-    const trending =
-      aniSections.trendingHero.length > 0
-        ? aniSections.trendingHero
-        : komikuSections.trending.slice(0, 6);
+        let shikiMangaPool: MediaItem[] = [];
+        let jikanMangaPool: MediaItem[] = [];
+        if (aniSections.trendingHero.length === 0 || aniSections.manga.length === 0) {
+          shikiMangaPool = await fetchShikimoriPopular('mangas', 1, 24);
+          if (shikiMangaPool.length === 0) {
+            jikanMangaPool = await fetchJikanTop('manga', 1);
+          }
+        }
 
-    const latestReleases =
-      komikuSections.latestReleases.length > 0
-        ? komikuSections.latestReleases
-        : aniSections.trendingHero;
+        const prevManga = mangaFeedCache?.payload;
+        const seedManhwa = SEED_MANGA_ITEMS.filter((m) => m.mediaType === 'Manhwa');
+        const seedManga = SEED_MANGA_ITEMS.filter((m) => m.mediaType === 'Manga');
+        const seedManhua = SEED_MANGA_ITEMS.filter((m) => m.mediaType === 'Manhua');
+        const seedComics = SEED_MANGA_ITEMS.filter((m) => m.mediaType === 'Comic');
+        const externalPool = [...shikiMangaPool, ...jikanMangaPool];
 
-    const manhwa =
-      aniSections.manhwa.length > 0
-        ? aniSections.manhwa
-        : latestReleases.filter((m) => m.mediaType === 'Manhwa');
+        const trending =
+          aniSections.trendingHero.length > 0
+            ? aniSections.trendingHero
+            : komikuSections.trending.length > 0
+              ? komikuSections.trending.slice(0, 6)
+              : externalPool.length > 0
+                ? externalPool.slice(0, 6)
+                : prevManga?.trending?.length
+                  ? prevManga.trending
+                  : SEED_MANGA_ITEMS.slice(0, 6);
 
-    const manga =
-      aniSections.manga.length > 0
-        ? aniSections.manga
-        : komikuSections.trending.filter((m) => m.mediaType === 'Manga');
+        const latestReleases =
+          komikuSections.latestReleases.length > 0
+            ? komikuSections.latestReleases
+            : aniSections.trendingHero.length > 0
+              ? aniSections.trendingHero
+              : externalPool.length > 0
+                ? externalPool.slice(0, 14)
+                : prevManga?.latestReleases?.length
+                  ? prevManga.latestReleases
+                  : SEED_MANGA_ITEMS.slice(0, 12);
 
-    const manhua =
-      aniSections.manhua.length > 0
-        ? aniSections.manhua
-        : latestReleases.filter((m) => m.mediaType === 'Manhua');
+        const manhwa =
+          aniSections.manhwa.length > 0
+            ? aniSections.manhwa
+            : latestReleases.filter((m) => m.mediaType === 'Manhwa').length > 0
+              ? latestReleases.filter((m) => m.mediaType === 'Manhwa')
+              : externalPool.filter((m) => m.mediaType === 'Manhwa').length > 0
+                ? externalPool.filter((m) => m.mediaType === 'Manhwa')
+                : prevManga?.manhwa?.length
+                  ? prevManga.manhwa
+                  : seedManhwa;
 
-    const comicMap = new Map<string, MediaItem>();
-    for (const c of [...mdComics, ...aniSections.comics]) {
-      const k = c.title.toLowerCase();
-      if (!comicMap.has(k)) comicMap.set(k, c);
+        const manga =
+          aniSections.manga.length > 0
+            ? aniSections.manga
+            : komikuSections.trending.filter((m) => m.mediaType === 'Manga').length > 0
+              ? komikuSections.trending.filter((m) => m.mediaType === 'Manga')
+              : externalPool.filter((m) => m.mediaType === 'Manga').length > 0
+                ? externalPool.filter((m) => m.mediaType === 'Manga')
+                : prevManga?.manga?.length
+                  ? prevManga.manga
+                  : seedManga;
+
+        const manhua =
+          aniSections.manhua.length > 0
+            ? aniSections.manhua
+            : latestReleases.filter((m) => m.mediaType === 'Manhua').length > 0
+              ? latestReleases.filter((m) => m.mediaType === 'Manhua')
+              : externalPool.filter((m) => m.mediaType === 'Manhua').length > 0
+                ? externalPool.filter((m) => m.mediaType === 'Manhua')
+                : prevManga?.manhua?.length
+                  ? prevManga.manhua
+                  : seedManhua;
+
+        const comicMap = new Map<string, MediaItem>();
+        for (const c of [...mdComics, ...aniSections.comics]) {
+          const k = c.title.toLowerCase();
+          if (!comicMap.has(k)) comicMap.set(k, c);
+        }
+        const comics =
+          comicMap.size > 0
+            ? Array.from(comicMap.values()).slice(0, 16)
+            : prevManga?.comics?.length
+              ? prevManga.comics
+              : seedComics;
+
+        const sources: string[] = [];
+        if (komikuSections.latestReleases.length > 0 || komikuSections.trending.length > 0) {
+          sources.push('Komiku Live Chapters');
+        }
+        if (aniSections.trendingHero.length > 0) {
+          sources.push('AniList Manga Index');
+        }
+        if (shikiMangaPool.length > 0) sources.push('MAL / Shikimori Worldwide');
+        if (jikanMangaPool.length > 0) sources.push('Jikan / MAL Worldwide');
+        if (comics.length > 0 && (mdComics.length > 0 || aniSections.comics.length > 0)) {
+          sources.push('Global Comics Index');
+        }
+        if (sources.length === 0) sources.push('Soraka Resilient Catalog');
+
+        const payload: MangaFeedPayload = {
+          trending,
+          latestReleases,
+          manhwa,
+          manga,
+          manhua,
+          comics,
+          updatedAt: new Date().toISOString(),
+          sources,
+        };
+
+        const hasLiveUpstream =
+          aniSections.trendingHero.length > 0 ||
+          komikuSections.latestReleases.length > 0 ||
+          externalPool.length > 0;
+        mangaFeedCache = {
+          expiresAt: Date.now() + (hasLiveUpstream ? 15 * 60 * 1000 : 45 * 1000),
+          payload,
+        };
+        if (hasLiveUpstream) persistDiskFeedCache();
+        return payload;
+      })().finally(() => {
+        mangaFeedInFlight = null;
+      });
     }
-    const comics = Array.from(comicMap.values()).slice(0, 16);
 
-    const sources: string[] = [];
-    if (komikuSections.latestReleases.length > 0 || komikuSections.trending.length > 0) {
-      sources.push('Komiku Live Chapters');
+    try {
+      const payload = await mangaFeedInFlight;
+      res.json(payload);
+    } catch {
+      res.json(
+        mangaFeedCache?.payload || {
+          trending: SEED_MANGA_ITEMS.slice(0, 6),
+          latestReleases: SEED_MANGA_ITEMS.slice(0, 12),
+          manhwa: SEED_MANGA_ITEMS.filter((m) => m.mediaType === 'Manhwa'),
+          manga: SEED_MANGA_ITEMS.filter((m) => m.mediaType === 'Manga'),
+          manhua: SEED_MANGA_ITEMS.filter((m) => m.mediaType === 'Manhua'),
+          comics: SEED_MANGA_ITEMS.filter((m) => m.mediaType === 'Comic'),
+          updatedAt: new Date().toISOString(),
+          sources: ['Soraka Built-in Catalog'],
+        }
+      );
     }
-    if (aniSections.trendingHero.length > 0) {
-      sources.push('AniList Manga Index');
-    }
-    if (comics.length > 0) {
-      sources.push('Global Comics Index');
-    }
-
-    const payload = {
-      trending,
-      latestReleases,
-      manhwa,
-      manga,
-      manhua,
-      comics,
-      updatedAt: new Date().toISOString(),
-      sources,
-    };
-
-    const isComplete = trending.length > 0 && latestReleases.length > 0;
-    mangaFeedCache = {
-      expiresAt: Date.now() + (isComplete ? 15 * 60 * 1000 : 15 * 1000),
-      payload,
-    };
-    res.json(payload);
   });
-
-  let scheduleCache: {
-    expiresAt: number;
-    entries: Array<{
-      id: string;
-      mediaItem: MediaItem;
-      episodeNumber: number;
-      airingAtMs: number;
-      dayKey: 'Sun' | 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat';
-    }>;
-  } | null = null;
 
   app.get('/api/schedule', async (req, res) => {
     const forceRefresh = req.query.refresh === '1';
@@ -3400,50 +4427,72 @@ async function startServer() {
     `;
 
     try {
-      const response = await fetch('https://graphql.anilist.co', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ query: gql, variables: { start: startSec, end: endSec } }),
-        signal: AbortSignal.timeout(6500),
-      });
-      if (!response.ok) {
-        res.json({ entries: scheduleCache?.entries || [] });
-        return;
-      }
-      const json: any = await response.json();
-      const rawList = Array.isArray(json?.data?.Page?.airingSchedules)
-        ? json.data.Page.airingSchedules
-        : [];
-
-      const seenMedia = new Set<string>();
-      const entries = rawList
-        .filter((s: any) => s?.media && !s.media.isAdult)
-        .map((s: any) => {
-          const mediaItem = mapAniListMedia(s.media);
-          const airingAtMs = Number(s.airingAt || 0) * 1000;
-          return {
-            id: `sched-${s.id}`,
-            mediaItem,
-            episodeNumber: Number(s.episode || 1),
-            airingAtMs,
-            dayKey: dayNames[new Date(airingAtMs).getDay()] || 'Mon',
-          };
-        })
-        .filter((entry: any) => {
-          const key = `${entry.mediaItem.id}-${entry.episodeNumber}`;
-          if (seenMedia.has(key)) return false;
-          seenMedia.add(key);
-          return true;
+      if (!isAniListCoolingDown()) {
+        const response = await fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ query: gql, variables: { start: startSec, end: endSec } }),
+          signal: AbortSignal.timeout(6500),
         });
+        noteAniListStatus(response.status);
+        if (response.ok) {
+          const json: any = await response.json();
+          const rawList = Array.isArray(json?.data?.Page?.airingSchedules)
+            ? json.data.Page.airingSchedules
+            : [];
 
-      scheduleCache = {
-        expiresAt: Date.now() + 15 * 60 * 1000,
-        entries,
-      };
-      res.json({ entries });
+          const seenMedia = new Set<string>();
+          const entries: ScheduleEntryItem[] = rawList
+            .filter((s: any) => s?.media && !s.media.isAdult)
+            .map((s: any) => {
+              const mediaItem = mapAniListMedia(s.media);
+              const airingAtMs = Number(s.airingAt || 0) * 1000;
+              return {
+                id: `sched-${s.id}`,
+                mediaItem,
+                episodeNumber: Number(s.episode || 1),
+                airingAtMs,
+                dayKey: dayNames[new Date(airingAtMs).getDay()] || 'Mon',
+              };
+            })
+            .filter((entry: ScheduleEntryItem) => {
+              const key = `${entry.mediaItem.id}-${entry.episodeNumber}`;
+              if (seenMedia.has(key)) return false;
+              seenMedia.add(key);
+              return true;
+            });
+
+          if (entries.length > 0) {
+            scheduleCache = {
+              expiresAt: Date.now() + 15 * 60 * 1000,
+              entries,
+            };
+            persistDiskFeedCache();
+            res.json({ entries });
+            return;
+          }
+        }
+      }
     } catch {
-      res.json({ entries: scheduleCache?.entries || [] });
+      // Fall back to existing cache or seeded ongoing simulcasts
     }
+
+    if (scheduleCache?.entries && scheduleCache.entries.length > 0) {
+      res.json({ entries: scheduleCache.entries });
+      return;
+    }
+
+    const fallbackEntries: ScheduleEntryItem[] = SEED_ONGOING_ANIME.map((item, idx) => {
+      const airingAtMs = Date.now() + (idx + 1) * 12 * 3600 * 1000;
+      return {
+        id: `sched-seed-${item.id}`,
+        mediaItem: item,
+        episodeNumber: Math.max(1, item.episodeCount || 12),
+        airingAtMs,
+        dayKey: dayNames[new Date(airingAtMs).getDay()] || 'Mon',
+      };
+    });
+    res.json({ entries: fallbackEntries });
   });
 
   let newsPulseCache: {
@@ -3452,8 +4501,95 @@ async function startServer() {
       updatedAtMs: number;
       articles: AnimeNewsArticle[];
       upcomingHighlights: MediaItem[];
+      liveSources?: string[];
+      isRealtime?: boolean;
     };
   } | null = null;
+
+  const exactSeriesArtworkCache = new Map<string, { url: string; expiresAt: number }>();
+
+  async function batchResolveExactSeriesArtwork(titles: string[]): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    const now = Date.now();
+    const toLookup: string[] = [];
+    const seenNorm = new Set<string>();
+
+    for (const raw of titles) {
+      const clean = String(raw || '').trim();
+      if (clean.length < 2) continue;
+      const lower = clean.toLowerCase();
+      const norm = normalizeSeriesMatchKey(clean);
+      const cached = exactSeriesArtworkCache.get(norm || lower);
+      if (cached && cached.expiresAt > now) {
+        if (cached.url) {
+          out[lower] = cached.url;
+          if (norm) out[norm] = cached.url;
+        }
+        continue;
+      }
+      if (norm && !seenNorm.has(norm) && toLookup.length < 18) {
+        seenNorm.add(norm);
+        toLookup.push(clean);
+      }
+    }
+
+    if (toLookup.length > 0) {
+      try {
+        const aliasFields = toLookup
+          .map(
+            (t, idx) =>
+              `q${idx}: Media(search: ${JSON.stringify(t.slice(0, 80))}, isAdult: false, sort: [SEARCH_MATCH, POPULARITY_DESC]) { title { romaji english } bannerImage coverImage { extraLarge large } }`
+          )
+          .join('\n');
+        const gql = `query {\n${aliasFields}\n}`;
+        const aniRes = await fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ query: gql }),
+          signal: AbortSignal.timeout(5500),
+        });
+        if (aniRes.ok) {
+          const json: any = await aniRes.json();
+          const data = json?.data || {};
+          toLookup.forEach((rawTitle, idx) => {
+            const media = data[`q${idx}`];
+            const lower = rawTitle.toLowerCase();
+            const norm = normalizeSeriesMatchKey(rawTitle);
+            if (media) {
+              const foundTitles = [media?.title?.english, media?.title?.romaji]
+                .filter(Boolean)
+                .map((s: string) => normalizeSeriesMatchKey(s));
+              const queryTokens = norm.split(' ').filter((w) => w.length >= 3);
+              const isAccurateMatch =
+                queryTokens.length === 0 ||
+                foundTitles.some((ft: string) => {
+                  if (!ft) return false;
+                  if (ft === norm || ft.includes(norm) || norm.includes(ft)) return true;
+                  const hits = queryTokens.filter((tok) => ft.includes(tok)).length;
+                  return hits >= Math.ceil(queryTokens.length * 0.6);
+                });
+
+              const url = isAccurateMatch
+                ? media.bannerImage || media.coverImage?.extraLarge || media.coverImage?.large || ''
+                : '';
+              exactSeriesArtworkCache.set(norm || lower, {
+                url,
+                expiresAt: now + 24 * 60 * 60 * 1000,
+              });
+              if (url) {
+                out[lower] = url;
+                if (norm) out[norm] = url;
+              }
+            }
+          });
+        }
+      } catch {
+        // Resilient fallback to verified curated banners
+      }
+    }
+
+    return out;
+  }
 
   app.get('/api/news-pulse', async (req, res) => {
     const forceRefresh = req.query.refresh === '1';
@@ -3476,7 +4612,7 @@ async function startServer() {
               studios(isMain: true) { nodes { name } }
             }
           }
-          trending: Page(page: 1, perPage: 8) {
+          trending: Page(page: 1, perPage: 10) {
             media(sort: [TRENDING_DESC], type: ANIME, isAdult: false) {
               id idMal type format status countryOfOrigin episodes chapters averageScore popularity seasonYear siteUrl
               startDate { year }
@@ -3487,28 +4623,93 @@ async function startServer() {
               studios(isMain: true) { nodes { name } }
             }
           }
+          trendingManga: Page(page: 1, perPage: 6) {
+            media(sort: [TRENDING_DESC], type: MANGA, isAdult: false) {
+              id idMal type format status countryOfOrigin episodes chapters averageScore popularity seasonYear siteUrl
+              startDate { year }
+              title { romaji english native }
+              genres description(asHtml: false)
+              coverImage { large extraLarge }
+              bannerImage
+            }
+          }
         }
       `;
 
+      const liveSources: string[] = [];
       let upcomingHighlights: MediaItem[] = [];
       let trendingPool: MediaItem[] = [];
+      let liveWireArticles: AnimeNewsArticle[] = [];
 
-      try {
-        const aniRes = await fetch('https://graphql.anilist.co', {
+      const [aniResult, annResult, jikanResult] = await Promise.allSettled([
+        fetch('https://graphql.anilist.co', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
           body: JSON.stringify({ query: upcomingGql }),
-          signal: AbortSignal.timeout(6500),
-        });
-        if (aniRes.ok) {
-          const json: any = await aniRes.json();
-          const upRaw = Array.isArray(json?.data?.upcoming?.media) ? json.data.upcoming.media : [];
-          const trRaw = Array.isArray(json?.data?.trending?.media) ? json.data.trending.media : [];
-          upcomingHighlights = upRaw.map(mapAniListMedia);
-          trendingPool = trRaw.map(mapAniListMedia);
+          signal: AbortSignal.timeout(5500),
+        }).then((r) => (r.ok ? r.json() : null)),
+        fetch('https://www.animenewsnetwork.com/all/rss.xml?ann-edition=us', {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; SorakaTV/2.2; +https://soraka.tv)',
+            Accept: 'application/rss+xml, application/xml, text/xml',
+          },
+          signal: AbortSignal.timeout(5000),
+        }).then((r) => (r.ok ? r.text() : '')),
+        fetch('https://api.jikan.moe/v4/top/anime?filter=airing&limit=6', {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500),
+        }).then((r) => (r.ok ? r.json() : null)),
+      ]);
+
+      if (aniResult.status === 'fulfilled' && aniResult.value?.data) {
+        const d = aniResult.value.data;
+        const upRaw = Array.isArray(d?.upcoming?.media) ? d.upcoming.media : [];
+        const trRaw = Array.isArray(d?.trending?.media) ? d.trending.media : [];
+        const mgRaw = Array.isArray(d?.trendingManga?.media) ? d.trendingManga.media : [];
+        upcomingHighlights = upRaw.map(mapAniListMedia);
+        trendingPool = [...trRaw.slice(0, 6).map(mapAniListMedia), ...mgRaw.slice(0, 2).map(mapAniListMedia)];
+        if (trendingPool.length > 0 || upcomingHighlights.length > 0) {
+          liveSources.push('AniList Live Charts');
         }
-      } catch {
-        // graceful fallback
+      }
+
+      if (annResult.status === 'fulfilled' && typeof annResult.value === 'string' && annResult.value.includes('<item')) {
+        const parsedAnn = parseAnnRssNewsXml(annResult.value);
+        if (parsedAnn.length > 0) {
+          liveWireArticles = parsedAnn;
+          liveSources.push('Anime News Network RSS');
+        }
+      }
+
+      if (jikanResult.status === 'fulfilled' && Array.isArray(jikanResult.value?.data)) {
+        const jikanItems = jikanResult.value.data as any[];
+        if (jikanItems.length > 0) {
+          liveSources.push('MyAnimeList / Jikan Live');
+          if (trendingPool.length === 0) {
+            trendingPool = jikanItems.map((j: any) => ({
+              id: `mal-${j.mal_id}`,
+              title: String(j.title_english || j.title || 'Anime'),
+              mediaType: 'Anime' as const,
+              origin: 'Japanese' as const,
+              status: 'Ongoing' as const,
+              studioOrAuthor: j.studios?.[0]?.name || 'Anime Studio',
+              rating: Number((Number(j.score || 8.0)).toFixed(1)),
+              ratingCount: Number(j.scored_by || 1200),
+              popularity: Number(j.members || 10000),
+              year: Number(j.year || new Date().getFullYear()),
+              episodeCount: Number(j.episodes || 12),
+              chapterCount: 0,
+              synopsis: String(j.synopsis || '').slice(0, 280),
+              coverUrl: j.images?.jpg?.large_image_url || j.images?.jpg?.image_url || '',
+              bannerUrl: j.trailer?.images?.maximum_image_url || j.images?.jpg?.large_image_url || '',
+              genres: Array.isArray(j.genres) ? j.genres.map((g: any) => g.name).slice(0, 3) : ['Action'],
+              audioLanguages: ['Japanese', 'English'],
+              subtitleLanguages: ['English', 'Bangla'],
+              resolutions: ['Auto', '1080p', '720p'],
+              sourceLabel: 'MyAnimeList Live',
+            }));
+          }
+        }
       }
 
       if (trendingPool.length === 0) {
@@ -3518,14 +4719,29 @@ async function startServer() {
         upcomingHighlights = WORLDWIDE_CATALOG.filter((m) => m.status === 'Upcoming').slice(0, 6);
       }
 
-      const articles = buildAutomatedAnimeIntelligence(trendingPool);
+      // Strictly resolve exact official artwork for every curated + live RSS title so images NEVER mismatch
+      const titlesToResolve = [
+        ...CURATED_ANIME_INTELLIGENCE.map((c) => c.linkedTitle || ''),
+        ...liveWireArticles.map((a) => a.linkedTitle || ''),
+      ].filter(Boolean);
+
+      const resolvedArtworkMap = await batchResolveExactSeriesArtwork(titlesToResolve);
+
+      const articles = buildAutomatedAnimeIntelligence(
+        trendingPool,
+        new Date(),
+        resolvedArtworkMap,
+        liveWireArticles
+      );
 
       newsPulseCache = {
-        expiresAt: Date.now() + 5 * 60 * 1000, // 5-minute automated update interval
+        expiresAt: Date.now() + 90 * 1000, // Real-time 90-second cache for fresh live updates
         payload: {
           updatedAtMs: Date.now(),
           articles,
           upcomingHighlights,
+          liveSources: liveSources.length > 0 ? liveSources : ['Soraka Live Archive'],
+          isRealtime: true,
         },
       };
 
@@ -3536,12 +4752,324 @@ async function startServer() {
           updatedAtMs: Date.now(),
           articles: buildAutomatedAnimeIntelligence([]),
           upcomingHighlights: [],
+          liveSources: ['Soraka Live Archive'],
+          isRealtime: false,
         }
       );
     }
   });
 
-  // Background 5-minute scheduled auto-refresh for anime news & intel
+  // Infinite Anime Character Profile Pictures API (AniList Characters + Jikan/MAL fallback)
+  const infiniteAvatarCache = new Map<
+    string,
+    { expiresAt: number; payload: { items: any[]; page: number; hasNextPage: boolean; source: string } }
+  >();
+
+  app.get('/api/media/anime-avatars', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    const page = Math.max(1, Math.min(500, Number(req.query.page) || 1));
+    const category = String(req.query.category || 'popular').trim().toLowerCase();
+
+    const effectiveSearch =
+      q ||
+      (category === 'gojo'
+        ? 'Gojo'
+        : category === 'onepiece'
+          ? 'Luffy'
+          : category === 'naruto'
+            ? 'Naruto'
+            : category === 'sololeveling'
+              ? 'Jinwoo'
+              : category === 'aot'
+                ? 'Levi'
+                : category === 'demonslayer'
+                  ? 'Tanjiro'
+                  : category === 'cyber'
+                    ? 'Zero Two'
+                    : '');
+
+    const cacheKey = `${effectiveSearch.toLowerCase()}|${page}|${category}`;
+    const cached = infiniteAvatarCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      res.json(cached.payload);
+      return;
+    }
+
+    const items: Array<{
+      id: string;
+      name: string;
+      animeTitle: string;
+      imageUrl: string;
+      favorites: number;
+    }> = [];
+    let hasNextPage = false;
+    let source = 'AniList Global Characters';
+
+    try {
+      const charGql = effectiveSearch
+        ? `
+          query ($page: Int, $search: String) {
+            Page(page: $page, perPage: 24) {
+              pageInfo { hasNextPage }
+              characters(search: $search, sort: [FAVOURITES_DESC]) {
+                id
+                name { full }
+                image { large medium }
+                favourites
+                media(perPage: 1, sort: [POPULARITY_DESC]) {
+                  nodes { title { english romaji } }
+                }
+              }
+            }
+          }
+        `
+        : `
+          query ($page: Int) {
+            Page(page: $page, perPage: 24) {
+              pageInfo { hasNextPage }
+              characters(sort: [FAVOURITES_DESC]) {
+                id
+                name { full }
+                image { large medium }
+                favourites
+                media(perPage: 1, sort: [POPULARITY_DESC]) {
+                  nodes { title { english romaji } }
+                }
+              }
+            }
+          }
+        `;
+
+      const aniRes = await fetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          query: charGql,
+          variables: effectiveSearch ? { page, search: effectiveSearch } : { page },
+        }),
+        signal: AbortSignal.timeout(5500),
+      });
+
+      if (aniRes.ok) {
+        const json: any = await aniRes.json();
+        const pageData = json?.data?.Page;
+        const chars = Array.isArray(pageData?.characters) ? pageData.characters : [];
+        hasNextPage = Boolean(pageData?.pageInfo?.hasNextPage);
+        for (const ch of chars) {
+          const img = ch?.image?.large || ch?.image?.medium || '';
+          if (!img || img.includes('default.jpg')) continue;
+          const animeTitle =
+            ch?.media?.nodes?.[0]?.title?.english ||
+            ch?.media?.nodes?.[0]?.title?.romaji ||
+            'Anime Character';
+          items.push({
+            id: `al-char-${ch.id}`,
+            name: String(ch?.name?.full || 'Anime Character'),
+            animeTitle: String(animeTitle),
+            imageUrl: img,
+            favorites: Number(ch?.favourites || 0),
+          });
+        }
+      }
+    } catch {
+      // Fallback to Jikan/MAL below
+    }
+
+    if (items.length === 0) {
+      try {
+        const jikanUrl = effectiveSearch
+          ? `https://api.jikan.moe/v4/characters?q=${encodeURIComponent(effectiveSearch)}&page=${page}&limit=24&order_by=favorites&sort=desc`
+          : `https://api.jikan.moe/v4/top/characters?page=${page}&limit=24`;
+        const jRes = await fetch(jikanUrl, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5500),
+        });
+        if (jRes.ok) {
+          const json: any = await jRes.json();
+          const list = Array.isArray(json?.data) ? json.data : [];
+          hasNextPage = Boolean(json?.pagination?.has_next_page);
+          source = 'MyAnimeList / Jikan Characters';
+          for (const ch of list) {
+            const img = ch?.images?.webp?.image_url || ch?.images?.jpg?.image_url || '';
+            if (!img) continue;
+            items.push({
+              id: `mal-char-${ch.mal_id}`,
+              name: String(ch.name || 'Anime Character'),
+              animeTitle: ch.nicknames?.[0] || 'MyAnimeList Character',
+              imageUrl: img,
+              favorites: Number(ch.favorites || 0),
+            });
+          }
+        }
+      } catch {
+        // graceful empty
+      }
+    }
+
+    const payload = { items, page, hasNextPage, source };
+    if (items.length > 0) {
+      if (infiniteAvatarCache.size > 200) infiniteAvatarCache.clear();
+      infiniteAvatarCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60 * 1000, payload });
+    }
+    res.json(payload);
+  });
+
+  // Infinite Anime & Manga HD Banners API (AniList Media + Kitsu fallback)
+  const infiniteBannerCache = new Map<
+    string,
+    { expiresAt: number; payload: { items: any[]; page: number; hasNextPage: boolean; source: string } }
+  >();
+
+  app.get('/api/media/anime-banners', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    const page = Math.max(1, Math.min(500, Number(req.query.page) || 1));
+    const genre = String(req.query.genre || '').trim().slice(0, 40);
+
+    const cacheKey = `${q.toLowerCase()}|${page}|${genre.toLowerCase()}`;
+    const cached = infiniteBannerCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      res.json(cached.payload);
+      return;
+    }
+
+    const items: Array<{
+      id: string;
+      name?: string;
+      title: string;
+      subtitle?: string;
+      imageUrl?: string;
+      bannerUrl: string;
+      coverUrl: string;
+      genres: string[];
+      year: number;
+      mediaType: string;
+    }> = [];
+    let hasNextPage = false;
+    let source = 'AniList HD Banners';
+
+    try {
+      const vars: Record<string, any> = { page };
+      const argDefs = ['$page: Int'];
+      const mediaArgs = ['isAdult: false', 'sort: [POPULARITY_DESC, TRENDING_DESC]'];
+      if (q) {
+        argDefs.push('$search: String');
+        mediaArgs.push('search: $search');
+        vars.search = q;
+      }
+      if (genre && genre.toLowerCase() !== 'all') {
+        argDefs.push('$genre: String');
+        mediaArgs.push('genre: $genre');
+        vars.genre = genre;
+      }
+
+      const bannerGql = `
+        query (${argDefs.join(', ')}) {
+          Page(page: $page, perPage: 24) {
+            pageInfo { hasNextPage }
+            media(${mediaArgs.join(', ')}) {
+              id
+              type
+              seasonYear
+              startDate { year }
+              title { english romaji }
+              bannerImage
+              coverImage { extraLarge large }
+              genres
+            }
+          }
+        }
+      `;
+
+      const aniRes = await fetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ query: bannerGql, variables: vars }),
+        signal: AbortSignal.timeout(5500),
+      });
+
+      if (aniRes.ok) {
+        const json: any = await aniRes.json();
+        const pageData = json?.data?.Page;
+        const list = Array.isArray(pageData?.media) ? pageData.media : [];
+        hasNextPage = Boolean(pageData?.pageInfo?.hasNextPage);
+        for (const m of list) {
+          const banner = m?.bannerImage || m?.coverImage?.extraLarge || m?.coverImage?.large || '';
+          if (!banner) continue;
+          const titleStr = String(m?.title?.english || m?.title?.romaji || 'Anime Artwork');
+          const genresArr = Array.isArray(m?.genres) ? m.genres.slice(0, 3) : [];
+          const yr = Number(m?.seasonYear || m?.startDate?.year || 2025);
+          items.push({
+            id: `al-banner-${m.id}`,
+            name: titleStr,
+            title: titleStr,
+            subtitle: `${genresArr.slice(0, 2).join(' · ')}${yr ? ` · ${yr}` : ''}`,
+            imageUrl: banner,
+            bannerUrl: banner,
+            coverUrl: m?.coverImage?.extraLarge || m?.coverImage?.large || banner,
+            genres: genresArr,
+            year: yr,
+            mediaType: m?.type === 'MANGA' ? 'Manga' : 'Anime',
+          });
+        }
+        // Sort genuine wide banners first within the page
+        items.sort((a, b) => {
+          const aWide = a.bannerUrl.includes('/banner/') ? 1 : 0;
+          const bWide = b.bannerUrl.includes('/banner/') ? 1 : 0;
+          return bWide - aWide;
+        });
+      }
+    } catch {
+      // Fallback to Kitsu below
+    }
+
+    if (items.length === 0) {
+      try {
+        const offset = (page - 1) * 20;
+        const kitsuUrl = q
+          ? `https://kitsu.io/api/edge/anime?filter[text]=${encodeURIComponent(q)}&page[limit]=20&page[offset]=${offset}`
+          : `https://kitsu.io/api/edge/anime?sort=popularityRank&page[limit]=20&page[offset]=${offset}`;
+        const kRes = await fetch(kitsuUrl, {
+          headers: { Accept: 'application/vnd.api+json' },
+          signal: AbortSignal.timeout(5500),
+        });
+        if (kRes.ok) {
+          const json: any = await kRes.json();
+          const list = Array.isArray(json?.data) ? json.data : [];
+          hasNextPage = list.length >= 18;
+          source = 'Kitsu Global Artwork';
+          for (const k of list) {
+            const attr = k?.attributes || {};
+            const banner =
+              attr?.coverImage?.original ||
+              attr?.coverImage?.large ||
+              attr?.posterImage?.large ||
+              '';
+            if (!banner) continue;
+            items.push({
+              id: `kitsu-banner-${k.id}`,
+              title: String(attr.canonicalTitle || attr.titles?.en || 'Anime Artwork'),
+              bannerUrl: banner,
+              coverUrl: attr?.posterImage?.large || banner,
+              genres: [],
+              year: Number(String(attr.startDate || '2025').slice(0, 4)) || 2025,
+              mediaType: 'Anime',
+            });
+          }
+        }
+      } catch {
+        // graceful empty
+      }
+    }
+
+    const payload = { items, page, hasNextPage, source };
+    if (items.length > 0) {
+      if (infiniteBannerCache.size > 200) infiniteBannerCache.clear();
+      infiniteBannerCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60 * 1000, payload });
+    }
+    res.json(payload);
+  });
+
+  // Background 2-minute scheduled auto-refresh for real-time anime news & intel
   setInterval(async () => {
     try {
       const res = await fetch('http://localhost:3000/api/news-pulse?refresh=1').catch(() => null);
@@ -3551,7 +5079,7 @@ async function startServer() {
     } catch {
       // keep resilient
     }
-  }, 5 * 60 * 1000);
+  }, 2 * 60 * 1000);
 
   app.get('/api/sanka/home', async (_req, res) => {
     const sanka = await fetchSankaHomeRaw();
@@ -3596,12 +5124,16 @@ async function startServer() {
     const nativeTitle = String(req.query.nativeTitle || '').trim();
     const aliasesParam = String(req.query.aliases || '').trim();
     const mediaType = String(req.query.mediaType || 'Anime');
+    const includeAdult =
+      req.query.includeAdult === '1' ||
+      req.query.includeAdult === 'true' ||
+      isAdultSearchIntent(title);
     if (!title) {
       res.status(400).json({ error: 'Missing title' });
       return;
     }
 
-    const cacheKey = `${mediaType}:${title.toLowerCase()}`;
+    const cacheKey = `${mediaType}:${includeAdult ? '18' : 'sfw'}:${title.toLowerCase()}`;
     const cached = resolvedAnimeCache.get(cacheKey);
     if (cached && Date.now() < cached.expiresAt) {
       res.json({ item: cached.item });
@@ -3617,11 +5149,20 @@ async function startServer() {
         ? expandTitleVariants(title, providedAliases, nativeTitle)
         : await resolveOfficialTitleVariants(title, providedAliases, 'anime', nativeTitle);
 
-    const activeQueries = searchQueries.slice(0, 5);
+    const baseQueries = searchQueries.slice(0, 4);
+    const activeQueries = includeAdult && baseQueries[0]
+      ? Array.from(new Set([...baseQueries, `${baseQueries[0]} uncensored`, `${baseQueries[0]} bd`])).slice(0, 6)
+      : searchQueries.slice(0, 5);
     const candidateTasks = activeQueries.flatMap((q) =>
       mediaType === 'Donghua'
         ? [fetchDonghuaSearch(q), fetchOploverzSearch(q), fetchSamehadakuSearch(q)]
-        : [fetchOploverzSearch(q), fetchSamehadakuSearch(q), fetchSankaSearch(q), fetchDonghuaSearch(q)]
+        : [
+            fetchAnimeHeavenSearch(q),
+            fetchOploverzSearch(q),
+            fetchSamehadakuSearch(q),
+            fetchSankaSearch(q),
+            fetchDonghuaSearch(q),
+          ]
     );
     const [results, archiveItems] = await Promise.all([
       Promise.allSettled(candidateTasks),
@@ -3645,24 +5186,33 @@ async function startServer() {
       return;
     }
 
-    // Score candidates strictly against all known title variants so sequels never regress to prequels
+    // Score candidates strictly against all known title variants; prioritize Uncensored / BD releases when enabled
     const titleVariants = expandTitleVariants(title, [...searchQueries, nativeTitle], nativeTitle);
     const ranked = allCandidates
       .map((cand) => {
-        const bestScore = scoreCandidateAgainstVariants(titleVariants, [cand.title, ...(cand.aliases || [])]);
+        const bestScore = scoreCandidateAgainstVariants(titleVariants, [cand.title, ...(cand.aliases || [])], {
+          includeAdult,
+        });
         const epCoverageBonus =
           cand.episodes && cand.episodes.some((e) => e.number === 1 && e.sankaEpisodeId) ? 8 : 0;
+        const uncensoredBonus = isUncensoredOrAdultReleaseTitle(cand.title)
+          ? includeAdult
+            ? 38
+            : 12
+          : 0;
         const providerBonus =
-          cand.sankaProvider === 'oploverz'
-            ? 22
-            : cand.sankaProvider === 'samehadaku'
-              ? 7
-              : cand.sankaProvider === 'otakudesu'
-                ? 6
-                : cand.sankaProvider === 'animestream'
-                  ? 5
-                  : 2;
-        return { cand, bestScore, score: bestScore + providerBonus + epCoverageBonus };
+          cand.sankaProvider === 'animeheaven'
+            ? 25
+            : cand.sankaProvider === 'oploverz'
+              ? 22
+              : cand.sankaProvider === 'samehadaku'
+                ? 7
+                : cand.sankaProvider === 'otakudesu'
+                  ? 6
+                  : cand.sankaProvider === 'animestream'
+                    ? 5
+                    : 2;
+        return { cand, bestScore, score: bestScore + providerBonus + epCoverageBonus + uncensoredBonus };
       })
       .filter((entry) => entry.bestScore >= 55)
       .sort((a, b) => b.score - a.score);
@@ -3913,23 +5463,146 @@ async function startServer() {
     return entries[0]?.val || null;
   }
 
+  const itunesPreviewCache = createTimedSearchCache<{
+    found: boolean;
+    previewUrl: string;
+    artworkUrl?: string;
+    durationSec?: number;
+    externalUrl?: string;
+  }>(300, 60 * 60 * 1000);
+
+  async function resolveItunesAudioPreview(
+    trackTitle: string,
+    artist: string,
+    animeTitle: string
+  ): Promise<{
+    previewUrl: string;
+    artworkUrl?: string;
+    durationSec?: number;
+    externalUrl?: string;
+  } | null> {
+    const cleanTitle = trackTitle.trim();
+    if (!cleanTitle) return null;
+    const cacheKey = `${cleanTitle.toLowerCase()}|${artist.trim().toLowerCase()}|${animeTitle.trim().toLowerCase()}`;
+    const hit = itunesPreviewCache.get(cacheKey);
+    if (hit) {
+      return hit.found
+        ? {
+            previewUrl: hit.previewUrl,
+            artworkUrl: hit.artworkUrl,
+            durationSec: hit.durationSec,
+            externalUrl: hit.externalUrl,
+          }
+        : null;
+    }
+
+    const searchQueries = Array.from(
+      new Set(
+        [
+          `${cleanTitle} ${artist}`.trim(),
+          `${cleanTitle} ${animeTitle}`.trim(),
+          cleanTitle,
+        ].filter((q) => q.length >= 2)
+      )
+    );
+
+    let bestResult: {
+      score: number;
+      previewUrl: string;
+      artworkUrl?: string;
+      durationSec?: number;
+      externalUrl?: string;
+    } | null = null;
+
+    for (const q of searchQueries.slice(0, 2)) {
+      try {
+        const itRes = await fetch(
+          `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=6`,
+          { signal: AbortSignal.timeout(2500) }
+        );
+        if (!itRes.ok) continue;
+        const itj: any = await itRes.json();
+        const rows: ItunesSongCandidate[] = Array.isArray(itj?.results) ? itj.results : [];
+        for (const row of rows) {
+          if (!isSafeAudioPreviewUrl(row?.previewUrl)) continue;
+          const score = scoreItunesTrackMatch(cleanTitle, artist, row);
+          if (score >= 42 && (!bestResult || score > bestResult.score)) {
+            bestResult = {
+              score,
+              previewUrl: row.previewUrl,
+              artworkUrl:
+                typeof row.artworkUrl100 === 'string' && /^https:\/\//i.test(row.artworkUrl100)
+                  ? row.artworkUrl100.replace('100x100bb', '200x200bb')
+                  : undefined,
+              durationSec:
+                typeof row.trackTimeMillis === 'number' && row.trackTimeMillis > 0
+                  ? Math.round(row.trackTimeMillis / 1000)
+                  : 30,
+              externalUrl: buildYoutubeMusicSearchUrl(animeTitle, cleanTitle, artist),
+            };
+          }
+        }
+        if (bestResult && bestResult.score >= 70) break;
+      } catch {
+        // Continue to fallback query
+      }
+    }
+
+    const finalVal = bestResult
+      ? {
+          previewUrl: bestResult.previewUrl,
+          artworkUrl: bestResult.artworkUrl,
+          durationSec: bestResult.durationSec,
+          externalUrl: bestResult.externalUrl,
+        }
+      : null;
+    itunesPreviewCache.set(
+      cacheKey,
+      finalVal ? { found: true, ...finalVal } : { found: false, previewUrl: '' }
+    );
+    return finalVal;
+  }
+
+  app.get('/api/anime/music/preview', async (req, res) => {
+    const title = String(req.query.title || '').trim();
+    const artist = String(req.query.artist || '').trim();
+    const anime = cleanSankaTitle(String(req.query.anime || '').trim());
+    if (!title) {
+      res.status(400).json({ previewUrl: '' });
+      return;
+    }
+    const found = await resolveItunesAudioPreview(title, artist, anime);
+    res.json(
+      found || {
+        previewUrl: '',
+        externalUrl: buildYoutubeMusicSearchUrl(anime, title, artist),
+      }
+    );
+  });
+
   app.get('/api/anime/music', async (req, res) => {
     const title = cleanSankaTitle(String(req.query.title || '').trim());
     let malId = Number(req.query.malId) || 0;
-    const cacheKey = `${malId}:${title.toLowerCase()}`;
+    const isMature = req.query.isMature === '1' || req.query.isMature === 'true';
+    const cacheKey = `${malId}:${isMature ? '18' : 'std'}:${title.toLowerCase()}`;
     const cached = jikanThemesCache.get(cacheKey);
     if (cached && Date.now() < cached.expiresAt) {
-      res.json({ openings: cached.openings, endings: cached.endings });
+      res.json({
+        openings: cached.openings,
+        endings: cached.endings,
+        tracks: cached.tracks,
+      });
       return;
     }
 
     let openings: string[] = [];
     let endings: string[] = [];
+    let directItunesTracks: MusicTrackItem[] = [];
 
     try {
       if (!malId && title) {
         const sRes = await fetch(
-          `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(title)}&limit=5&sfw=true`,
+          `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(title)}&limit=5${isMature ? '' : '&sfw=true'}`,
           { signal: AbortSignal.timeout(2500) }
         );
         if (sRes.ok) {
@@ -3946,6 +5619,28 @@ async function startServer() {
             .filter((x) => x.id > 0 && x.score >= 55)
             .sort((a, b) => b.score - a.score)[0];
           malId = best?.id || 0;
+        }
+        // Retry without sfw=true for ecchi/mature anime if nothing matched
+        if (!malId && !isMature) {
+          const retryRes = await fetch(
+            `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(title)}&limit=5`,
+            { signal: AbortSignal.timeout(2200) }
+          );
+          if (retryRes.ok) {
+            const sj: any = await retryRes.json();
+            const list: any[] = Array.isArray(sj?.data) ? sj.data : [];
+            const best = list
+              .map((h) => ({
+                id: Number(h?.mal_id || 0),
+                score: Math.max(
+                  scoreTitleMatch(title, String(h?.title_english || '')),
+                  scoreTitleMatch(title, String(h?.title || ''))
+                ),
+              }))
+              .filter((x) => x.id > 0 && x.score >= 55)
+              .sort((a, b) => b.score - a.score)[0];
+            malId = best?.id || 0;
+          }
         }
       }
       if (malId) {
@@ -3970,17 +5665,44 @@ async function startServer() {
       } else {
         try {
           const itRes = await fetch(
-            `https://itunes.apple.com/search?term=${encodeURIComponent(`${title} anime theme`)}&entity=song&limit=6`,
+            `https://itunes.apple.com/search?term=${encodeURIComponent(`${title} anime`)}&entity=song&limit=6`,
             { signal: AbortSignal.timeout(2500) }
           );
           if (itRes.ok) {
             const itj: any = await itRes.json();
-            const tracks = Array.isArray(itj?.results) ? itj.results : [];
-            const formatted = tracks
-              .map((t: any) => (t?.trackName && t?.artistName ? `"${t.trackName}" by ${t.artistName}` : ''))
-              .filter(Boolean);
+            const rows: ItunesSongCandidate[] = Array.isArray(itj?.results) ? itj.results : [];
+            const validRows = rows.filter((t) => t?.trackName && t?.artistName);
+            const formatted = validRows.map((t) => `"${t.trackName}" by ${t.artistName}`);
             openings = formatted.slice(0, 3);
             endings = formatted.slice(3, 6);
+            directItunesTracks = validRows.slice(0, 6).map((row, idx) => {
+              const kind = idx < 3 ? 'OP' : 'ED';
+              const localIdx = idx < 3 ? idx + 1 : idx - 2;
+              const safePreview = isSafeAudioPreviewUrl(row.previewUrl) ? row.previewUrl : undefined;
+              return {
+                id: `${kind.toLowerCase()}-${localIdx}-it-${idx}`,
+                kind,
+                index: localIdx,
+                rawLabel: `"${row.trackName}" by ${row.artistName}`,
+                title: String(row.trackName || ''),
+                artist: String(row.artistName || 'Official OST'),
+                previewUrl: safePreview,
+                artworkUrl:
+                  typeof row.artworkUrl100 === 'string' && /^https:\/\//i.test(row.artworkUrl100)
+                    ? row.artworkUrl100.replace('100x100bb', '200x200bb')
+                    : undefined,
+                durationSec:
+                  typeof row.trackTimeMillis === 'number' && row.trackTimeMillis > 0
+                    ? Math.round(row.trackTimeMillis / 1000)
+                    : 30,
+                externalUrl: buildYoutubeMusicSearchUrl(
+                  title,
+                  String(row.trackName || ''),
+                  String(row.artistName || '')
+                ),
+                source: 'itunes',
+              };
+            });
           }
         } catch {
           // Return whatever is available
@@ -3988,13 +5710,368 @@ async function startServer() {
       }
     }
 
+    let tracks: MusicTrackItem[] = directItunesTracks;
+    if (tracks.length === 0 && (openings.length > 0 || endings.length > 0)) {
+      const built: MusicTrackItem[] = [
+        ...openings.map((raw, idx) => {
+          const parsed = parseJikanThemeText(raw);
+          return {
+            id: `op-${idx + 1}-${parsed.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24) || idx}`,
+            kind: 'OP' as const,
+            index: idx + 1,
+            rawLabel: raw,
+            title: parsed.title || raw,
+            artist: parsed.artist || 'Official OST',
+            externalUrl: buildYoutubeMusicSearchUrl(title, parsed.title || raw, parsed.artist),
+            source: 'jikan' as const,
+          };
+        }),
+        ...endings.map((raw, idx) => {
+          const parsed = parseJikanThemeText(raw);
+          return {
+            id: `ed-${idx + 1}-${parsed.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24) || idx}`,
+            kind: 'ED' as const,
+            index: idx + 1,
+            rawLabel: raw,
+            title: parsed.title || raw,
+            artist: parsed.artist || 'Official OST',
+            externalUrl: buildYoutubeMusicSearchUrl(title, parsed.title || raw, parsed.artist),
+            source: 'jikan' as const,
+          };
+        }),
+      ];
+
+      // Pre-resolve playable audio previews for top 4 tracks (2 OPs + 2 EDs) in parallel
+      const targets = [
+        ...built.filter((t) => t.kind === 'OP').slice(0, 2),
+        ...built.filter((t) => t.kind === 'ED').slice(0, 2),
+      ];
+      await Promise.allSettled(
+        targets.map(async (track) => {
+          const preview = await resolveItunesAudioPreview(
+            track.title,
+            track.artist === 'Official OST' ? '' : track.artist,
+            title
+          );
+          if (preview) {
+            track.previewUrl = preview.previewUrl;
+            track.artworkUrl = preview.artworkUrl;
+            track.durationSec = preview.durationSec;
+          }
+        })
+      );
+      tracks = built;
+    }
+
     if (jikanThemesCache.size > 300) jikanThemesCache.clear();
     jikanThemesCache.set(cacheKey, {
       expiresAt: Date.now() + 60 * 60 * 1000,
       openings,
       endings,
+      tracks,
     });
-    res.json({ openings, endings });
+    res.json({ openings, endings, tracks });
+  });
+
+  const mediaPreviewsCache = createTimedSearchCache<MediaPreviewStill[]>(240, 30 * 60 * 1000);
+
+  app.get('/api/media/previews', async (req, res) => {
+    const id = String(req.query.id || '').trim();
+    const rawTitle = String(req.query.title || '').trim();
+    const nativeTitle = String(req.query.nativeTitle || '').trim();
+    const aliasesParam = String(req.query.aliases || '').trim();
+    const mediaType = String(req.query.mediaType || 'Anime').trim();
+    const genresParam = String(req.query.genres || '').trim();
+    const isMature = req.query.isMature === '1' || req.query.isMature === 'true';
+    const explicitMalId = extractMalIdFromItem(id, req.query.malId as string | undefined);
+    const chapterIdHint = String(req.query.chapterId || '').trim();
+    const chapterNumHint = Math.max(1, Number(req.query.chapterNumber || 1) || 1);
+    const bannerFallback = String(req.query.bannerUrl || '').trim();
+    const coverFallback = String(req.query.coverUrl || '').trim();
+
+    if (!rawTitle && !id) {
+      res.json({ previews: [] });
+      return;
+    }
+
+    const genreList = genresParam
+      .split('|')
+      .map((g) => g.trim())
+      .filter(Boolean);
+
+    if (!isPreviewAllowedForMedia(rawTitle, genreList)) {
+      res.json({ previews: [] });
+      return;
+    }
+
+    const cleanTitle = cleanSankaTitle(rawTitle) || rawTitle;
+    const cacheKey = `${mediaType}:${id || cleanTitle.toLowerCase()}:${chapterIdHint}:${isMature ? '1' : '0'}`;
+    const cached = mediaPreviewsCache.get(cacheKey);
+    if (cached && cached.length > 0) {
+      res.json({ previews: cached });
+      return;
+    }
+
+    const isReadable = /^(Manga|Manhwa|Manhua|Comic)$/i.test(mediaType);
+
+    try {
+      if (isReadable) {
+        let collectedPages: string[] = [];
+        let chosenChNum = chapterNumHint;
+
+        const fetchPagesForChapter = async (chId: string, chNum: number) => {
+          const isExternal = /^(wc:|mp:|mk:|ck:|komiku:)/i.test(chId);
+          const q = new URLSearchParams({
+            chapter: String(chNum),
+            title: rawTitle,
+            ...(isExternal ? { externalChapterId: chId } : {}),
+          });
+          const pRes = await fetch(
+            `http://127.0.0.1:${PORT}/api/manga/chapter/${encodeURIComponent(chId)}/pages?${q.toString()}`,
+            { signal: AbortSignal.timeout(7000) }
+          );
+          if (!pRes.ok) return [];
+          const pJson: any = await pRes.json();
+          return Array.isArray(pJson?.pages) ? (pJson.pages as string[]) : [];
+        };
+
+        if (chapterIdHint) {
+          collectedPages = await fetchPagesForChapter(chapterIdHint, chosenChNum).catch(() => []);
+        }
+
+        if (collectedPages.length < 4 && id) {
+          const chRes = await fetch(
+            `http://127.0.0.1:${PORT}/api/manga/${encodeURIComponent(id)}/chapters?title=${encodeURIComponent(rawTitle)}${isMature ? '&includeAdult=1' : ''}`,
+            { signal: AbortSignal.timeout(7500) }
+          ).catch(() => null);
+          if (chRes && chRes.ok) {
+            const chData: any = await chRes.json();
+            const chapters: any[] = Array.isArray(chData?.chapters) ? chData.chapters : [];
+            const targets = chapters.slice(0, 3);
+            for (const ch of targets) {
+              const targetId = String(ch?.externalChapterId || ch?.id || '').trim();
+              if (!targetId) continue;
+              const chPages = await fetchPagesForChapter(targetId, Number(ch?.number || 1) || 1).catch(() => []);
+              if (chPages.length >= 4) {
+                collectedPages = chPages;
+                chosenChNum = Number(ch?.number || 1) || 1;
+                break;
+              }
+              if (chPages.length > collectedPages.length) {
+                collectedPages = chPages;
+                chosenChNum = Number(ch?.number || 1) || 1;
+              }
+            }
+          }
+        }
+
+        // Also enrich from Jikan Manga Pictures if chapter pages were scarce
+        const mangaPanels = buildMangaPreviewPanels(collectedPages, rawTitle, chosenChNum, {
+          maxCount: 6,
+          isMature,
+        });
+
+        if (mangaPanels.length > 0) {
+          mediaPreviewsCache.set(cacheKey, mangaPanels);
+          res.json({ previews: mangaPanels });
+          return;
+        }
+
+        // Ultimate fallback for newly added entries: banner + cover
+        const fallbackStills = buildAnimePreviewStills(
+          [
+            ...(bannerFallback ? [{ url: bannerFallback, caption: `${rawTitle} · Art`, sourceLabel: 'Series Artwork', priority: 20, aspect: 'portrait' as const }] : []),
+            ...(coverFallback ? [{ url: coverFallback, caption: `${rawTitle} · Cover`, sourceLabel: 'Series Cover', priority: 15, aspect: 'portrait' as const }] : []),
+          ],
+          rawTitle,
+          { maxCount: 6, isMature, proxyBase: '/api/manga/image' }
+        );
+        res.json({ previews: fallbackStills });
+        return;
+      }
+
+      // Watchable Media (Anime / Movie / Donghua): Kitsu Episode Stills + Jikan Episode Videos + Jikan Pictures
+      const searchTitle =
+        cleanTitle ||
+        cleanSankaTitle(aliasesParam.split('|')[0] || '') ||
+        cleanSankaTitle(nativeTitle) ||
+        rawTitle;
+      const candidates: RawAnimeStillCandidate[] = [];
+
+      const fetchKitsuStills = async () => {
+        try {
+          const kSearch = await fetch(
+            `https://kitsu.io/api/edge/anime?filter[text]=${encodeURIComponent(searchTitle)}&page[limit]=5`,
+            { headers: { Accept: 'application/vnd.api+json' }, signal: AbortSignal.timeout(4500) }
+          );
+          if (!kSearch.ok) return;
+          const ksJson: any = await kSearch.json();
+          const list: any[] = Array.isArray(ksJson?.data) ? ksJson.data : [];
+          const bestKitsu = list
+            .map((entry) => {
+              const attr = entry?.attributes || {};
+              const candTitles = [
+                attr.canonicalTitle,
+                attr.titles?.en,
+                attr.titles?.en_jp,
+                attr.titles?.ja_jp,
+              ].filter(Boolean);
+              const score = Math.max(
+                0,
+                ...candTitles.map((t: string) => scoreTitleMatch(searchTitle, String(t)))
+              );
+              return { id: entry?.id, attr, score };
+            })
+            .filter((x) => x.id && x.score >= 48)
+            .sort((a, b) => b.score - a.score)[0];
+
+          if (!bestKitsu?.id) return;
+
+          if (bestKitsu.attr?.coverImage?.large || bestKitsu.attr?.coverImage?.original) {
+            candidates.push({
+              url: bestKitsu.attr.coverImage.large || bestKitsu.attr.coverImage.original,
+              caption: `${rawTitle} · Key Banner`,
+              sourceLabel: 'Official Visual',
+              priority: 62,
+              aspect: 'landscape',
+            });
+          }
+
+          const epRes = await fetch(
+            `https://kitsu.io/api/edge/anime/${encodeURIComponent(bestKitsu.id)}/episodes?page[limit]=14`,
+            { headers: { Accept: 'application/vnd.api+json' }, signal: AbortSignal.timeout(4500) }
+          );
+          if (!epRes.ok) return;
+          const epJson: any = await epRes.json();
+          const eps: any[] = Array.isArray(epJson?.data) ? epJson.data : [];
+          const spread = eps.filter((e) => e?.attributes?.thumbnail?.original || e?.attributes?.thumbnail?.large);
+          spread.slice(0, 8).forEach((ep, idx) => {
+            const thumb = ep.attributes.thumbnail.original || ep.attributes.thumbnail.large;
+            const epNum = ep.attributes.number || idx + 1;
+            const epTitle = String(ep.attributes.canonicalTitle || '').trim();
+            candidates.push({
+              url: thumb,
+              caption: epTitle ? `Ep. ${epNum} · ${epTitle.slice(0, 42)}` : `Episode ${epNum} Scene`,
+              sourceLabel: 'Episode Still',
+              priority: 96 - idx * 2,
+              aspect: 'landscape',
+            });
+          });
+        } catch {
+          // Ignore Kitsu failure
+        }
+      };
+
+      const fetchJikanStills = async () => {
+        try {
+          let malId = explicitMalId;
+          if (!malId && searchTitle) {
+            const sUrl = `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(searchTitle)}&limit=5${isMature ? '' : '&sfw=true'}`;
+            const sRes = await fetch(sUrl, { signal: AbortSignal.timeout(4500) });
+            if (sRes.ok) {
+              const sj: any = await sRes.json();
+              const hits: any[] = Array.isArray(sj?.data) ? sj.data : [];
+              const best = hits
+                .filter((h) => {
+                  const rating = String(h?.rating || '');
+                  return !/\bRx\b|Hentai/i.test(rating);
+                })
+                .map((h) => ({
+                  id: Number(h?.mal_id || 0),
+                  score: Math.max(
+                    scoreTitleMatch(searchTitle, String(h?.title_english || '')),
+                    scoreTitleMatch(searchTitle, String(h?.title || ''))
+                  ),
+                }))
+                .filter((x) => x.id > 0 && x.score >= 48)
+                .sort((a, b) => b.score - a.score)[0];
+              malId = best?.id || null;
+            }
+          }
+          if (!malId) return;
+
+          const [vidRes, picRes] = await Promise.allSettled([
+            fetch(`https://api.jikan.moe/v4/anime/${malId}/videos/episodes`, {
+              signal: AbortSignal.timeout(4500),
+            }),
+            fetch(`https://api.jikan.moe/v4/anime/${malId}/pictures`, {
+              signal: AbortSignal.timeout(4500),
+            }),
+          ]);
+
+          if (vidRes.status === 'fulfilled' && vidRes.value.ok) {
+            const vj: any = await vidRes.value.json();
+            const epVids: any[] = Array.isArray(vj?.data) ? vj.data : [];
+            epVids.slice(0, 8).forEach((ev, idx) => {
+              const imgUrl = ev?.images?.jpg?.image_url;
+              if (imgUrl) {
+                const epLabel = String(ev?.episode || `Episode ${idx + 1}`).trim();
+                const tLabel = String(ev?.title || '').trim();
+                candidates.push({
+                  url: imgUrl,
+                  caption: tLabel && tLabel !== epLabel ? `${epLabel} · ${tLabel.slice(0, 40)}` : `${epLabel} Scene`,
+                  sourceLabel: 'Episode Preview',
+                  priority: 90 - idx * 2,
+                  aspect: 'landscape',
+                });
+              }
+            });
+          }
+
+          if (picRes.status === 'fulfilled' && picRes.value.ok) {
+            const pj: any = await picRes.value.json();
+            const pics: any[] = Array.isArray(pj?.data) ? pj.data : [];
+            pics.slice(0, 8).forEach((p, idx) => {
+              const imgUrl = p?.jpg?.large_image_url || p?.webp?.large_image_url || p?.jpg?.image_url;
+              if (imgUrl) {
+                candidates.push({
+                  url: imgUrl,
+                  caption: isMature ? `Mature Artwork · Scene ${idx + 1}` : `Key Visual · Frame ${idx + 1}`,
+                  sourceLabel: 'Key Artwork',
+                  priority: 72 - idx * 2,
+                  aspect: 'landscape',
+                });
+              }
+            });
+          }
+        } catch {
+          // Ignore Jikan failure
+        }
+      };
+
+      await Promise.allSettled([fetchKitsuStills(), fetchJikanStills()]);
+
+      if (bannerFallback && !bannerFallback.includes('/api/artwork/')) {
+        candidates.push({
+          url: bannerFallback,
+          caption: `${rawTitle} · Backdrop`,
+          sourceLabel: 'Backdrop Still',
+          priority: 25,
+          aspect: 'landscape',
+        });
+      }
+      if (coverFallback && !coverFallback.includes('/api/artwork/')) {
+        candidates.push({
+          url: coverFallback,
+          caption: `${rawTitle} · Key Poster`,
+          sourceLabel: 'Poster Art',
+          priority: 15,
+          aspect: 'portrait',
+        });
+      }
+
+      const previews = buildAnimePreviewStills(candidates, rawTitle, {
+        maxCount: 6,
+        isMature,
+      });
+
+      if (previews.length > 0) {
+        mediaPreviewsCache.set(cacheKey, previews);
+      }
+      res.json({ previews });
+    } catch {
+      res.json({ previews: [] });
+    }
   });
 
   function normalizeStreamUrl(rawUrl: string): string {
@@ -4052,11 +6129,29 @@ async function startServer() {
     const url = normalizeStreamUrl(rawUrl);
     if (!url) return { ok: false, kind: 'blocked', url };
 
-    // Upgrade pixeldrain view links directly to downloadable MP4 stream endpoint
+    // Upgrade pixeldrain view links to direct API file stream and ACTUALLY probe them (prevents dead 404 black screens!)
     const pixelMatch = url.match(/^https?:\/\/pixeldrain\.com\/(?:u|file)\/([a-zA-Z0-9_-]+)/i);
     if (pixelMatch?.[1]) {
       const apiFile = `https://pixeldrain.com/api/file/${pixelMatch[1]}`;
-      return { ok: true, kind: 'video', url: buildProxiedVideoUrl(apiFile, url) };
+      try {
+        const pdRes = await fetch(apiFile, {
+          method: 'GET',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+            Range: 'bytes=0-64',
+          },
+          signal: AbortSignal.timeout(3500),
+        });
+        const pdCt = String(pdRes.headers.get('content-type') || '').toLowerCase();
+        pdRes.body?.cancel().catch(() => {});
+        if (pdRes.status >= 400 || pdCt.includes('text/html') || pdCt.includes('application/json')) {
+          return { ok: false, kind: 'blocked', url };
+        }
+        return { ok: true, kind: 'video', url: buildProxiedVideoUrl(apiFile, url) };
+      } catch {
+        return { ok: false, kind: 'blocked', url };
+      }
     }
 
     const initialKind = classifyStreamUrl(url);
@@ -4067,29 +6162,37 @@ async function startServer() {
       };
       if (/xtwap\.top|gdplayer\.to|wibufile|anime-indo|filedon|r2\.dev/i.test(url)) {
         commonHeaders.Referer = 'https://anime-indo.lol/';
+      } else if (/animeheaven\.me/i.test(url)) {
+        commonHeaders.Referer = 'https://animeheaven.me/';
       }
-      try {
-        const res = await fetch(url, {
-          method: 'HEAD',
-          headers: commonHeaders,
-          signal: AbortSignal.timeout(3000),
-        });
-        res.body?.cancel().catch(() => {});
-        if (res.status < 400) {
-          return { ok: true, kind: 'video', url: buildProxiedVideoUrl(url) };
+      const refToForward = commonHeaders.Referer;
+      const isArchiveUrl = /archive\.org\/download\//i.test(url);
+      if (!isArchiveUrl) {
+        try {
+          const res = await fetch(url, {
+            method: 'HEAD',
+            headers: commonHeaders,
+            signal: AbortSignal.timeout(3000),
+          });
+          const headCt = String(res.headers.get('content-type') || '').toLowerCase();
+          res.body?.cancel().catch(() => {});
+          if (res.status < 400 && !headCt.includes('text/html') && !headCt.includes('application/json')) {
+            return { ok: true, kind: 'video', url: buildProxiedVideoUrl(url, refToForward) };
+          }
+        } catch {
+          // Fallback to ranged GET check below (many CDNs reject HEAD with 403/405)
         }
-      } catch {
-        // Fallback to ranged GET check below (many CDNs reject HEAD with 403/405)
       }
       try {
         const getRes = await fetch(url, {
           method: 'GET',
           headers: { ...commonHeaders, Range: 'bytes=0-64' },
-          signal: AbortSignal.timeout(3500),
+          signal: AbortSignal.timeout(isArchiveUrl ? 7000 : 3500),
         });
+        const getCt = String(getRes.headers.get('content-type') || '').toLowerCase();
         getRes.body?.cancel().catch(() => {});
-        if (getRes.status < 400) {
-          return { ok: true, kind: 'video', url: buildProxiedVideoUrl(url) };
+        if (getRes.status < 400 && !getCt.includes('text/html') && !getCt.includes('application/json')) {
+          return { ok: true, kind: 'video', url: buildProxiedVideoUrl(url, refToForward) };
         }
       } catch {
         // Blocked
@@ -4152,6 +6255,8 @@ async function startServer() {
           const probeCt = String(probe.headers.get('content-type') || '').toLowerCase();
           let isValidMedia =
             probe.status < 400 &&
+            !probeCt.includes('text/html') &&
+            !probeCt.includes('application/json') &&
             (probeCt.startsWith('video/') ||
               /mpegurl|m3u8|octet-stream/i.test(probeCt) ||
               isHlsCandidate);
@@ -4222,7 +6327,10 @@ async function startServer() {
           return check.ok ? { ...check, label: info.label } : null;
         })
       );
-      const videoHit = checked.find((c) => c && c.kind === 'video');
+      const videoHits = checked
+        .filter((c): c is NonNullable<typeof c> => Boolean(c && c.kind === 'video'))
+        .sort((a, b) => scoreStreamHostReliability(b.url, b.label) - scoreStreamHostReliability(a.url, a.label));
+      const videoHit = videoHits[0];
       if (videoHit) {
         return {
           resolvedUrl: videoHit.url,
@@ -4243,10 +6351,105 @@ async function startServer() {
   }
 
   async function resolveStreamForEpisode(provider: SankaProvider, episodeId: string) {
-    const cacheKey = `${provider}:${episodeId}`;
-    const cachedStream = resolvedStreamCache.get(cacheKey);
-    if (cachedStream && Date.now() < cachedStream.expiresAt && cachedStream.payload?.defaultStreamingUrl) {
-      return cachedStream.payload;
+    try {
+      const cacheKey = `${provider}:${episodeId}`;
+      const cachedStream = resolvedStreamCache.get(cacheKey);
+      if (cachedStream && Date.now() < cachedStream.expiresAt && cachedStream.payload?.defaultStreamingUrl) {
+        return cachedStream.payload;
+      }
+
+    if (provider === 'animeheaven') {
+      const cleanHash = String(episodeId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!cleanHash) return null;
+      try {
+        const res = await fetch('https://animeheaven.me/gate.php', {
+          method: 'POST',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Accept: 'text/html',
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Referer: 'https://animeheaven.me/',
+            Cookie: `key=${cleanHash}`,
+          },
+          body: `a=${encodeURIComponent(cleanHash)}`,
+          signal: AbortSignal.timeout(6500),
+        });
+        if (!res.ok) return null;
+        const { mirrors } = parseAnimeHeavenGateHtml(await res.text(), cleanHash);
+        if (mirrors.length === 0) return null;
+        const { resolvedUrl, streamKind, activeServerLabel } = await probePlayableBatch(
+          mirrors.slice(0, 6),
+          async (m) => m
+        );
+        if (!resolvedUrl) return null;
+        const payload = {
+          title: cleanHash,
+          animeId: '',
+          defaultStreamingUrl: resolvedUrl,
+          streamEmbeddable: true,
+          streamKind: streamKind === 'video' ? 'video' : 'iframe',
+          activeServerLabel: activeServerLabel || mirrors[0].label,
+          qualities: [
+            {
+              title: '1080p / 720p HD',
+              serverList: mirrors.map((m) => ({
+                title: m.label,
+                serverId: `url:${m.url}`,
+              })),
+            },
+          ],
+          prevEpisode: null,
+          nextEpisode: null,
+        };
+        if (resolvedStreamCache.size > 300) resolvedStreamCache.clear();
+        resolvedStreamCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60 * 1000, payload });
+        return payload;
+      } catch {
+        return null;
+      }
+    }
+
+    if (provider === 'samehadaku' && episodeId.startsWith('direct:')) {
+      const epSlug = episodeId.slice(7).replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!epSlug) return null;
+      try {
+        const res = await fetch(`https://v1.samehadaku.si/${encodeURIComponent(epSlug)}/`, {
+          headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!res.ok) return null;
+        const { candidates } = parseSamehadakuDirectEpisodeHtml(await res.text());
+        if (candidates.length === 0) return null;
+        const { resolvedUrl, streamKind, activeServerLabel } = await probePlayableBatch(
+          candidates.slice(0, 6),
+          async (c) => ({ label: c.label, url: c.url })
+        );
+        if (!resolvedUrl) return null;
+        const payload = {
+          title: cleanSankaTitle(epSlug.replace(/-/g, ' ')),
+          animeId: '',
+          defaultStreamingUrl: resolvedUrl,
+          streamEmbeddable: true,
+          streamKind: streamKind === 'video' ? 'video' : 'iframe',
+          activeServerLabel: activeServerLabel || candidates[0].label,
+          qualities: [
+            {
+              title: 'HD Mirrors',
+              serverList: candidates.map((c) => ({
+                title: c.label,
+                serverId: `url:${c.url}`,
+              })),
+            },
+          ],
+          prevEpisode: null,
+          nextEpisode: null,
+        };
+        if (resolvedStreamCache.size > 300) resolvedStreamCache.clear();
+        resolvedStreamCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60 * 1000, payload });
+        return payload;
+      } catch {
+        return null;
+      }
     }
 
     if (provider === 'oploverz') {
@@ -4538,19 +6741,24 @@ async function startServer() {
     if (resolvedUrl) {
       if (resolvedStreamCache.size > 300) resolvedStreamCache.clear();
       resolvedStreamCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60 * 1000, payload: result });
+      return result;
     }
-    return result;
+    return null;
+  } catch {
+    return null;
   }
+}
 
   app.get('/api/stream/episode', async (req, res) => {
     const episodeId = String(req.query.episodeId || '')
       .trim()
-      .replace(/[^a-zA-Z0-9_-]/g, '');
+      .replace(/[^a-zA-Z0-9_:-]/g, '');
     const provRaw = String(req.query.provider || 'otakudesu').toLowerCase();
     const provider: SankaProvider =
       provRaw === 'samehadaku' ||
       provRaw === 'donghua' ||
       provRaw === 'animestream' ||
+      provRaw === 'animeheaven' ||
       provRaw === 'oploverz' ||
       provRaw === 'animexin'
         ? (provRaw as SankaProvider)
@@ -4575,8 +6783,19 @@ async function startServer() {
     const title = String(req.query.title || '').trim();
     const nativeTitle = String(req.query.nativeTitle || '').trim();
     const aliasesParam = String(req.query.aliases || '').trim();
+    const excludeProviders = new Set(
+      String(req.query.excludeProvider || '')
+        .toLowerCase()
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
     const epNum = Math.max(1, Number(req.query.ep || req.query.episode) || 1);
     const mediaType = String(req.query.mediaType || 'Anime');
+    const includeAdult =
+      req.query.includeAdult === '1' ||
+      req.query.includeAdult === 'true' ||
+      isAdultSearchIntent(title);
     if (!title) {
       res.json({
         found: false,
@@ -4588,6 +6807,43 @@ async function startServer() {
     }
 
     try {
+      // Check Admin custom stream override first (if attached and approved)
+      const adminOv = findOverrideByTitle(title, adminStore.catalogOverrides);
+      if (
+        adminOv?.customStreamUrl &&
+        adminOv.policy !== 'blocked' &&
+        !excludeProviders.has('admin_custom')
+      ) {
+        const rawCustom = adminOv.customStreamUrl;
+        const isDirect = /\.(m3u8|mp4|webm)(\?|$)/i.test(rawCustom) || rawCustom.startsWith('/api/');
+        const finalUrl =
+          rawCustom.startsWith('/api/')
+            ? rawCustom
+            : isDirect
+              ? `/api/video-proxy?url=${encodeURIComponent(rawCustom)}`
+              : rawCustom;
+        res.json({
+          found: true,
+          provider: 'admin_custom',
+          episodeId: `admin-${epNum}`,
+          title: `${adminOv.title} — Episode ${epNum}`,
+          animeId: adminOv.mediaId,
+          defaultStreamingUrl: finalUrl,
+          streamEmbeddable: true,
+          streamKind: isDirect ? 'video' : 'iframe',
+          activeServerLabel: 'Admin Verified Mirror',
+          qualities: [
+            {
+              title: 'HD',
+              serverList: [{ title: 'Admin Verified Mirror', serverId: `url:${rawCustom}` }],
+            },
+          ],
+          prevEpisode: null,
+          nextEpisode: null,
+        });
+        return;
+      }
+
       const providedAliases = aliasesParam
         .split('|')
         .map((a) => a.trim())
@@ -4597,15 +6853,30 @@ async function startServer() {
           ? expandTitleVariants(title, providedAliases, nativeTitle)
           : await resolveOfficialTitleVariants(title, providedAliases, 'anime', nativeTitle);
 
-      const activeVariants = queryVariants.slice(0, 5);
+      const baseVariants = queryVariants.slice(0, 3);
+      const activeVariants = includeAdult && baseVariants[0]
+        ? Array.from(new Set([...baseVariants, `${baseVariants[0]} uncensored`])).slice(0, 4)
+        : queryVariants.slice(0, 3);
       const tasks = activeVariants.flatMap((q) =>
         mediaType === 'Donghua'
-          ? [fetchDonghuaSearch(q), fetchOploverzSearch(q), fetchSamehadakuSearch(q)]
-          : [fetchOploverzSearch(q), fetchSamehadakuSearch(q), fetchSankaSearch(q), fetchDonghuaSearch(q)]
+          ? [
+              withSearchTimeBudget(fetchDonghuaSearch(q), 5000, []),
+              withSearchTimeBudget(fetchOploverzSearch(q), 5000, []),
+              withSearchTimeBudget(fetchSamehadakuSearch(q), 5000, []),
+            ]
+          : [
+              withSearchTimeBudget(fetchOploverzSearch(q), 5000, []),
+              withSearchTimeBudget(fetchSamehadakuSearch(q), 5000, []),
+              withSearchTimeBudget(fetchSankaSearch(q), 5000, []),
+              withSearchTimeBudget(fetchAnimeHeavenSearch(q), 5000, []),
+              withSearchTimeBudget(fetchDonghuaSearch(q), 5000, []),
+            ]
       );
       const [settled, archiveCandidates] = await Promise.all([
         Promise.allSettled(tasks),
-        mediaType === 'Donghua' ? Promise.resolve([] as MediaItem[]) : fetchAnimeStreamByTitles(activeVariants),
+        mediaType === 'Donghua'
+          ? Promise.resolve([] as MediaItem[])
+          : withSearchTimeBudget(fetchAnimeStreamByTitles(activeVariants), 5000, []),
       ]);
       const dedup = new Map<string, MediaItem>();
       for (const s of settled) {
@@ -4618,69 +6889,115 @@ async function startServer() {
       for (const item of archiveCandidates) {
         dedup.set(`${item.sankaProvider || 'animestream'}:${item.sankaAnimeId || item.id}`, item);
       }
-      const candidates: MediaItem[] = Array.from(dedup.values());
+      const candidates: MediaItem[] = Array.from(dedup.values()).filter(
+        (cand) => !excludeProviders.has(String(cand.sankaProvider || '').toLowerCase())
+      );
 
       const ranked = candidates
         .map((cand) => {
-          const bestScore = scoreCandidateAgainstVariants(queryVariants, [cand.title, ...(cand.aliases || [])]);
+          const bestScore = scoreCandidateAgainstVariants(queryVariants, [cand.title, ...(cand.aliases || [])], {
+            includeAdult,
+          });
           const hasEp = cand.episodes?.some((e) => e.number === epNum && e.sankaEpisodeId) ? 10 : 0;
+          const uncensoredBonus = isUncensoredOrAdultReleaseTitle(cand.title)
+            ? includeAdult
+              ? 38
+              : 14
+            : 0;
           const provBonus =
-            cand.sankaProvider === 'oploverz'
-              ? 22
-              : cand.sankaProvider === 'samehadaku'
-                ? 7
-                : cand.sankaProvider === 'otakudesu'
-                  ? 6
-                  : cand.sankaProvider === 'animestream'
-                    ? 5
-                    : 2;
-          return { cand, bestScore, totalScore: bestScore + hasEp + provBonus };
+            cand.sankaProvider === 'animestream'
+              ? 32
+              : cand.sankaProvider === 'oploverz'
+                ? 22
+                : cand.sankaProvider === 'animeheaven'
+                  ? 16
+                  : cand.sankaProvider === 'otakudesu'
+                    ? 10
+                    : cand.sankaProvider === 'samehadaku'
+                      ? 8
+                      : 2;
+          return { cand, bestScore, totalScore: bestScore + hasEp + uncensoredBonus + provBonus };
         })
         .filter((x) => x.bestScore >= 52)
         .sort((a, b) => b.totalScore - a.totalScore);
 
       let bestIframeFallback: any = null;
-      for (const { cand } of ranked.slice(0, 10)) {
+      const tryResolveCand = async (cand: MediaItem) => {
         const directMatch = cand.episodes?.find((e) => e.number === epNum && e.sankaEpisodeId);
         if (directMatch?.sankaEpisodeId) {
           const prov = directMatch.sankaProvider || cand.sankaProvider || 'samehadaku';
-          const stream = await resolveStreamForEpisode(prov, directMatch.sankaEpisodeId);
-          if (stream && stream.defaultStreamingUrl) {
-            const payload = {
-              found: true,
-              provider: prov,
-              episodeId: directMatch.sankaEpisodeId,
-              ...stream,
-            };
-            if (stream.streamKind === 'video') {
-              res.json(payload);
-              return;
-            }
-            if (!bestIframeFallback) bestIframeFallback = payload;
-          }
-        }
-        if (cand.sankaAnimeId && cand.sankaProvider) {
-          const detail = await fetchSankaDetailByProvider(cand.sankaProvider, cand.sankaAnimeId);
-          const epMatch = detail?.episodes?.find((e) => e.number === epNum && e.sankaEpisodeId);
-          if (epMatch?.sankaEpisodeId) {
-            const prov = epMatch.sankaProvider || cand.sankaProvider;
-            const stream = await resolveStreamForEpisode(prov, epMatch.sankaEpisodeId);
+          if (!excludeProviders.has(String(prov).toLowerCase())) {
+            const stream = await resolveStreamForEpisode(prov, directMatch.sankaEpisodeId);
             if (stream && stream.defaultStreamingUrl) {
-              const payload = {
+              return {
                 found: true,
                 provider: prov,
-                episodeId: epMatch.sankaEpisodeId,
+                episodeId: directMatch.sankaEpisodeId,
                 ...stream,
               };
-              if (stream.streamKind === 'video') {
-                res.json(payload);
-                return;
-              }
-              if (!bestIframeFallback) bestIframeFallback = payload;
             }
+          }
+        }
+        if (cand.sankaAnimeId && cand.sankaProvider && !excludeProviders.has(String(cand.sankaProvider).toLowerCase())) {
+          const detail = await fetchSankaDetailByProvider(cand.sankaProvider, cand.sankaAnimeId);
+          const epMatch =
+            detail?.episodes?.find((e) => e.number === epNum && e.sankaEpisodeId) ||
+            (mediaType === 'Movie' ? detail?.episodes?.[0] : undefined);
+          if (epMatch?.sankaEpisodeId) {
+            const prov = epMatch.sankaProvider || cand.sankaProvider;
+            if (!excludeProviders.has(String(prov).toLowerCase())) {
+              const stream = await resolveStreamForEpisode(prov, epMatch.sankaEpisodeId);
+              if (stream && stream.defaultStreamingUrl) {
+                return {
+                  found: true,
+                  provider: prov,
+                  episodeId: epMatch.sankaEpisodeId,
+                  ...stream,
+                };
+              }
+            }
+          }
+        }
+        return null;
+      };
+
+      const topCandidates = ranked.slice(0, 9).map((r) => r.cand);
+      for (let i = 0; i < topCandidates.length; i += 3) {
+        const batch = topCandidates.slice(i, i + 3);
+        const batchResults = await Promise.all(
+          batch.map((c) => withSearchTimeBudget(tryResolveCand(c), 7500, null))
+        );
+        const validPayloads = batchResults.filter(Boolean);
+        const videoPayloads = validPayloads
+          .filter((p) => p.streamKind === 'video')
+          .sort(
+            (a, b) =>
+              scoreStreamHostReliability(String(b.defaultStreamingUrl || ''), String(b.activeServerLabel || '')) -
+              scoreStreamHostReliability(String(a.defaultStreamingUrl || ''), String(a.activeServerLabel || ''))
+          );
+        if (videoPayloads[0]) {
+          res.json(videoPayloads[0]);
+          return;
+        }
+        if (!bestIframeFallback && validPayloads[0]) {
+          bestIframeFallback = validPayloads[0];
+        }
+      }
+
+      if (!excludeProviders.has('archive') && !excludeProviders.has('dailymotion')) {
+        const globalFallback = await resolveGlobalArchiveAndDailymotion(
+          queryVariants,
+          epNum,
+          mediaType === 'Movie'
+        );
+        if (globalFallback && !excludeProviders.has(String(globalFallback.provider || '').toLowerCase())) {
+          if (globalFallback.streamKind === 'video' || !bestIframeFallback) {
+            res.json(globalFallback);
+            return;
           }
         }
       }
+
       if (bestIframeFallback) {
         res.json(bestIframeFallback);
         return;
@@ -4697,15 +7014,137 @@ async function startServer() {
     });
   });
 
+  const audioTracksCache = createTimedSearchCache<{ dubTracks: AudioTrackOption[] }>(160, 8 * 60 * 1000);
+
+  app.get('/api/stream/audio-tracks', async (req, res) => {
+    const title = String(req.query.title || '').trim();
+    const nativeTitle = String(req.query.nativeTitle || '').trim();
+    const aliasesParam = String(req.query.aliases || '').trim();
+    const epNum = Math.max(1, Number(req.query.ep || req.query.episode) || 1);
+    const mediaType = String(req.query.mediaType || 'Anime');
+    if (!title) {
+      res.json({ dubTracks: [] });
+      return;
+    }
+
+    const cacheKey = `${mediaType}:${title.toLowerCase()}:ep${epNum}`;
+    const cached = audioTracksCache.get(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    try {
+      const providedAliases = aliasesParam
+        .split('|')
+        .map((a) => a.trim())
+        .filter((a) => a.length >= 2);
+      const baseVariants = expandTitleVariants(title, providedAliases, nativeTitle);
+      const primaryBase = baseVariants[0] || title;
+      const dubSearchQueries = Array.from(
+        new Set([
+          primaryBase,
+          `${primaryBase} dub`,
+          `${primaryBase} english dub`,
+          `${primaryBase} hindi dub`,
+          `${primaryBase} bangla dub`,
+          `${primaryBase} indo dub`,
+          `${primaryBase} fan dub`,
+          `${primaryBase} multi audio`,
+        ])
+      ).slice(0, 6);
+
+      const tasks = dubSearchQueries.flatMap((q) => [
+        withSearchTimeBudget(fetchOploverzSearch(q), 2200, []),
+        withSearchTimeBudget(fetchSamehadakuSearch(q), 2200, []),
+        withSearchTimeBudget(fetchSankaSearch(q), 2200, []),
+        ...(mediaType === 'Donghua' ? [withSearchTimeBudget(fetchDonghuaSearch(q), 2200, [])] : []),
+      ]);
+      const [settled, archiveCandidates] = await Promise.all([
+        Promise.allSettled(tasks),
+        mediaType === 'Donghua' ? Promise.resolve([] as MediaItem[]) : fetchAnimeStreamByTitles(dubSearchQueries),
+      ]);
+
+      const dedup = new Map<string, MediaItem>();
+      for (const s of settled) {
+        if (s.status === 'fulfilled') {
+          for (const item of s.value) {
+            dedup.set(`${item.sankaProvider || 'x'}:${item.sankaAnimeId || item.id}`, item);
+          }
+        }
+      }
+      for (const item of archiveCandidates) {
+        dedup.set(`${item.sankaProvider || 'animestream'}:${item.sankaAnimeId || item.id}`, item);
+      }
+
+      const candidates = Array.from(dedup.values())
+        .map((cand) => {
+          const score = scoreCandidateAgainstVariants(baseVariants, [cand.title, ...(cand.aliases || [])], {
+            includeAdult: true,
+          });
+          const hasDubTag = /\b(dub|dubbed|fan[\s-]*dub|fandub|multi[\s-]*audio|dual[\s-]*audio|hindi|bangla|urdu|spanish|arabic|indo\s*dub)\b/i.test(
+            cand.title
+          );
+          return { cand, score, hasDubTag };
+        })
+        .filter((x) => x.score >= 52)
+        .sort((a, b) => (b.hasDubTag ? 1 : 0) - (a.hasDubTag ? 1 : 0) || b.score - a.score)
+        .slice(0, 8);
+
+      const discovered: AudioTrackOption[] = [];
+      const seenKeys = new Set<string>();
+
+      await Promise.allSettled(
+        candidates.map(async ({ cand, hasDubTag }) => {
+          let targetEp = cand.episodes?.find((e) => e.number === epNum && e.sankaEpisodeId);
+          let prov: SankaProvider = (targetEp?.sankaProvider || cand.sankaProvider || 'samehadaku') as SankaProvider;
+          if (!targetEp?.sankaEpisodeId && cand.sankaAnimeId && cand.sankaProvider) {
+            const detail = await withSearchTimeBudget(
+              fetchSankaDetailByProvider(cand.sankaProvider, cand.sankaAnimeId),
+              2600,
+              null
+            );
+            targetEp = detail?.episodes?.find((e) => e.number === epNum && e.sankaEpisodeId);
+            if (targetEp?.sankaProvider) prov = targetEp.sankaProvider;
+          }
+          if (!targetEp?.sankaEpisodeId) return;
+
+          const stream = await withSearchTimeBudget(resolveStreamForEpisode(prov, targetEp.sankaEpisodeId), 2600, null);
+          if (!stream || !Array.isArray(stream.qualities)) return;
+
+          const tracks = detectDubMirrorsFromQualities(stream.qualities, {
+            provider: prov,
+            seriesTitle: cand.title,
+            includeTitleTaggedServers: hasDubTag,
+          });
+          for (const t of tracks) {
+            const k = `${t.mirrorProvider || prov}:${t.mirrorServerId || t.id}`;
+            if (!seenKeys.has(k)) {
+              seenKeys.add(k);
+              discovered.push(t);
+            }
+          }
+        })
+      );
+
+      const payload = { dubTracks: discovered };
+      audioTracksCache.set(cacheKey, payload);
+      res.json(payload);
+    } catch {
+      res.json({ dubTracks: [] });
+    }
+  });
+
   app.get('/api/sanka/episode/:episodeId', async (req, res) => {
     const episodeId = String(req.params.episodeId || '')
       .trim()
-      .replace(/[^a-zA-Z0-9_-]/g, '');
+      .replace(/[^a-zA-Z0-9_:-]/g, '');
     const provRaw = String(req.query.provider || 'otakudesu').toLowerCase();
     const provider: SankaProvider =
       provRaw === 'samehadaku' ||
       provRaw === 'donghua' ||
       provRaw === 'animestream' ||
+      provRaw === 'animeheaven' ||
       provRaw === 'oploverz' ||
       provRaw === 'animexin'
         ? (provRaw as SankaProvider)
@@ -4733,6 +7172,7 @@ async function startServer() {
       provRaw === 'samehadaku' ||
       provRaw === 'donghua' ||
       provRaw === 'animestream' ||
+      provRaw === 'animeheaven' ||
       provRaw === 'oploverz' ||
       provRaw === 'animexin'
         ? (provRaw as SankaProvider)
@@ -4767,6 +7207,7 @@ async function startServer() {
       provRaw === 'samehadaku' ||
       provRaw === 'donghua' ||
       provRaw === 'animestream' ||
+      provRaw === 'animeheaven' ||
       provRaw === 'oploverz' ||
       provRaw === 'animexin'
         ? (provRaw as SankaProvider)
@@ -4787,6 +7228,1655 @@ async function startServer() {
       });
     } catch {
       res.status(502).json({ error: 'Failed to resolve stream server' });
+    }
+  });
+
+  interface UniversalSearchPayload {
+    mode: 'normal' | 'universal';
+    items: MediaItem[];
+    sourcesQueried: string[];
+    adultGateSuggested: boolean;
+    hiddenAdultCount: number;
+  }
+
+  const universalSearchCache = createTimedSearchCache<UniversalSearchPayload>(160, 6 * 60 * 1000);
+  const universalBrowseCache = createTimedSearchCache<UniversalSearchPayload>(40, 10 * 60 * 1000);
+  const matureHubCache = createTimedSearchCache<{
+    tab: MatureHubTab;
+    page: number;
+    hasMore: boolean;
+    items: MediaItem[];
+    sourcesQueried: string[];
+  }>(120, 10 * 60 * 1000);
+  const matureNewsCache = createTimedSearchCache<{
+    category: MatureNewsCategory;
+    page: number;
+    hasMore: boolean;
+    updatedAt: string;
+    items: MatureNewsItem[];
+    sourcesQueried: string[];
+  }>(60, 8 * 60 * 1000);
+
+  const MANGADEX_SAFE_TAG_IDS: Record<string, string> = {
+    thriller: '07251805-a27e-4d59-b488-f0bfbec15168',
+    action: '391b0423-d847-456f-aff0-8b0cfc03066b',
+    psychological: '3b60b75c-a2d7-4860-ab56-05f391bb889c',
+    romance: '423e2eae-a7a2-4a8b-ac03-a8351462d71d',
+    comedy: '4d32cc48-9f00-4cca-9b5a-a839f0764984',
+    'reverse harem': '65761a2a-415e-47f3-bef2-a9dababba7a6',
+    harem: 'aafb99c1-7f60-43fa-b75f-fc9502ce29c7',
+    drama: 'b9af3a63-f058-46de-a9a0-e0c13906197a',
+    'school life': 'caaa44eb-cd40-4177-b930-79d3ef2afe87',
+    horror: 'cdad7e68-1419-41dd-bdce-27753074a640',
+    fantasy: 'cdc58593-87dd-415e-bbc0-2ec27bf404cc',
+    'monster girls': 'dd1f77c5-dea9-4e2b-97ae-224af09caf99',
+    'slice of life': 'e5301a23-ebd9-49dd-a0cb-2add944c7fe9',
+    supernatural: 'eabc5b4c-6aff-42f3-b657-3e90cbd00b75',
+    gyaru: 'fad12b5e-68ba-460e-b933-9ae8318f5b65',
+  };
+
+  async function fetchMangaDexMatureSafe(options: {
+    originalLanguage?: string[];
+    contentRating?: Array<'safe' | 'suggestive'>;
+    includedTagName?: string;
+    order?: 'followedCount' | 'rating' | 'latestUploadedChapter';
+    limit?: number;
+    offset?: number;
+  }): Promise<MediaItem[]> {
+    try {
+      const limit = Math.max(1, Math.min(48, options.limit || 24));
+      const offset = Math.max(0, Math.min(9900, options.offset || 0));
+      const params = new URLSearchParams();
+      params.set('limit', String(limit));
+      params.set('offset', String(offset));
+      params.append('includes[]', 'cover_art');
+      params.append('includes[]', 'author');
+      const orderField = options.order || 'followedCount';
+      params.set(`order[${orderField}]`, 'desc');
+      const ratings = options.contentRating?.length ? options.contentRating : ['safe', 'suggestive'];
+      for (const r of ratings) params.append('contentRating[]', r);
+      for (const lang of options.originalLanguage || []) {
+        params.append('originalLanguage[]', lang);
+      }
+      const tagKey = String(options.includedTagName || '').trim().toLowerCase();
+      if (tagKey && MANGADEX_SAFE_TAG_IDS[tagKey]) {
+        params.append('includedTags[]', MANGADEX_SAFE_TAG_IDS[tagKey]);
+      }
+      const response = await fetch(`https://api.mangadex.org/manga?${params.toString()}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'soraka-tv/2.1' },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!response.ok) return [];
+      const j: any = await response.json();
+      const list = Array.isArray(j?.data) ? j.data : [];
+      return list
+        .map((raw: any, idx: number): MediaItem => {
+          const attrs = raw.attributes || {};
+          const titleObj = attrs.title || {};
+          const title =
+            titleObj.en || titleObj['ja-ro'] || Object.values(titleObj)[0] || 'Untitled';
+          const origLang = String(attrs.originalLanguage || 'ja').toLowerCase();
+          const originVal: MediaOrigin =
+            origLang === 'ko' ? 'Korean' : origLang === 'zh' || origLang === 'zh-hk' ? 'Chinese' : origLang === 'en' ? 'English' : 'Japanese';
+          const mType: MediaType =
+            origLang === 'ko' ? 'Manhwa' : origLang === 'zh' || origLang === 'zh-hk' ? 'Manhua' : origLang === 'en' ? 'Comic' : 'Manga';
+          const coverRel = (raw.relationships || []).find((rel: any) => rel.type === 'cover_art');
+          const coverFile = coverRel?.attributes?.fileName;
+          const authorRel = (raw.relationships || []).find((rel: any) => rel.type === 'author');
+          const id = normalizeMediaId(`md-${raw.id}`);
+          const coverUrl = coverFile
+            ? `https://uploads.mangadex.org/covers/${raw.id}/${coverFile}.512.jpg`
+            : `/api/artwork/${id}.svg`;
+          const genresList: string[] = Array.isArray(attrs.tags)
+            ? attrs.tags.map((t: any) => t?.attributes?.name?.en).filter(Boolean).slice(0, 6)
+            : [];
+          const mdRating = String(attrs.contentRating || 'suggestive').toLowerCase();
+          const isUnexpectedExplicit = mdRating === 'erotica' || mdRating === 'pornographic';
+          const hasMatureMdTag = genresList.some((g) =>
+            /ecchi|harem|gyaru|sexual|ero|adult|mature|suggestive/i.test(String(g))
+          );
+          if (
+            mdRating === 'suggestive' &&
+            (hasMatureMdTag || options.includedTagName) &&
+            !genresList.some((g) => g.toLowerCase() === 'ecchi')
+          ) {
+            genresList.push('Ecchi');
+          }
+          if (options.includedTagName && !genresList.some((g) => g.toLowerCase() === options.includedTagName!.toLowerCase())) {
+            genresList.unshift(options.includedTagName);
+          }
+          return {
+            id,
+            title: String(title),
+            nativeTitle: titleObj.ja || titleObj.ko || titleObj.zh || undefined,
+            aliases: [],
+            mediaType: mType,
+            origin: originVal,
+            year: Number(attrs.year || 2024),
+            status: attrs.status === 'completed' ? 'Completed' : 'Ongoing',
+            studioOrAuthor: String(authorRel?.attributes?.name || `${originVal} Creator`),
+            rating: 8.4,
+            ratingCount: 520,
+            popularity:
+              mdRating === 'suggestive'
+                ? Math.max(7500, 11850 - Math.floor(offset * 10) - idx * 35)
+                : Math.max(5800, 7400 - Math.floor(offset * 6) - idx * 35),
+            genres: genresList.length > 0 ? genresList : ['Drama'],
+            synopsis: String(attrs.description?.en || 'Non-explicit mature comic indexed via MangaDex.'),
+            coverUrl,
+            bannerUrl: coverUrl,
+            audioLanguages: [],
+            subtitleLanguages: ['English', 'Bangla'],
+            resolutions: [],
+            episodeCount: 0,
+            chapterCount: Number(attrs.lastChapter || 36) || 36,
+            sourceLabel: 'MangaDex Mature',
+            isAdult: isUnexpectedExplicit,
+            contentRating: isUnexpectedExplicit ? 'adult' : mdRating === 'suggestive' ? 'suggestive' : 'safe',
+          };
+        })
+        .filter((item: MediaItem) => isGenuineMatureHubItem(item));
+    } catch {
+      return [];
+    }
+  }
+
+  async function fetchAniListMatureSafe(options: {
+    type: 'ANIME' | 'MANGA';
+    genres?: string[];
+    tags?: string[];
+    countryOfOrigin?: 'JP' | 'KR' | 'CN';
+    page?: number;
+    perPage?: number;
+    suggestiveBoost?: boolean;
+    sort?: 'POPULARITY_DESC' | 'START_DATE_DESC' | 'TRENDING_DESC';
+    status?: 'RELEASING' | 'NOT_YET_RELEASED';
+  }): Promise<MediaItem[]> {
+    if (isAniListCoolingDown()) return [];
+    try {
+      const safePage = Math.max(1, Math.min(250, Math.floor(options.page || 1)));
+      const perPage = Math.max(1, Math.min(35, Math.floor(options.perPage || 24)));
+      const query = `
+        query ($page: Int, $perPage: Int, $type: MediaType, $genres: [String], $tags: [String], $country: CountryCode, $sort: [MediaSort], $status: MediaStatus) {
+          Page(page: $page, perPage: $perPage) {
+            media(type: $type, isAdult: false, genre_in: $genres, tag_in: $tags, countryOfOrigin: $country, status: $status, sort: $sort) {
+              id
+              idMal
+              type
+              format
+              status
+              episodes
+              chapters
+              seasonYear
+              startDate { year month day }
+              nextAiringEpisode { episode airingAt }
+              countryOfOrigin
+              genres
+              isAdult
+              averageScore
+              popularity
+              siteUrl
+              synonyms
+              description(asHtml: false)
+              title { english romaji native }
+              coverImage { large extraLarge }
+              bannerImage
+              studios(isMain: true) { nodes { name } }
+            }
+          }
+        }
+      `;
+      const response = await fetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          query,
+          variables: {
+            page: safePage,
+            perPage,
+            type: options.type,
+            genres: options.genres?.length ? options.genres : null,
+            tags: options.tags?.length ? options.tags : null,
+            country: options.countryOfOrigin || null,
+            sort: [options.sort || 'POPULARITY_DESC'],
+            status: options.status || null,
+          },
+        }),
+        signal: AbortSignal.timeout(4200),
+      });
+      if (response.status === 429) {
+        aniListCooldownUntil = Date.now() + 20 * 1000;
+        return [];
+      }
+      if (!response.ok) return [];
+      const json: any = await response.json();
+      const rawList = Array.isArray(json?.data?.Page?.media) ? json.data.Page.media : [];
+      return rawList
+        .map((raw: any, idx: number): MediaItem => {
+          const item = mapAniListMedia(raw);
+          const hasEcchi = item.genres.some((g) => g.toLowerCase() === 'ecchi');
+          const shouldSuggest = Boolean(options.suggestiveBoost || hasEcchi);
+          const boostedPopularity = shouldSuggest
+            ? 11100 - (safePage - 1) * 350 - idx * 30
+            : Math.min(10200, Math.max(6000, Math.round((item.popularity || 5000) / 30)));
+          return {
+            ...item,
+            popularity: boostedPopularity,
+            contentRating:
+              item.isAdult === true ? 'adult' : shouldSuggest ? 'suggestive' : item.contentRating,
+          };
+        })
+        .filter((item: MediaItem) => isSafeMatureCatalogItem(item));
+    } catch {
+      return [];
+    }
+  }
+
+  app.get('/api/mature-hub', async (req, res) => {
+    const rawTab = String(req.query.tab || 'anime').toLowerCase();
+    const tab: MatureHubTab =
+      rawTab === 'manga' || rawTab === 'manhwa' || rawTab === 'romance' ? rawTab : 'anime';
+    const genre = String(req.query.genre || 'All').trim() || 'All';
+    const rawSort = String(req.query.sort || 'popular').toLowerCase();
+    const sort: MatureSortOrder =
+      rawSort === 'rating' || rawSort === 'newest' ? rawSort : 'popular';
+    const page = Math.max(1, Math.min(250, Math.floor(Number(req.query.page) || 1)));
+
+    const cacheKey = `mhub-v3:${tab}:${genre.toLowerCase()}:${sort}:p${page}`;
+    const cached = matureHubCache.get(cacheKey);
+    if (cached) {
+      const manualMature = Object.values(adminStore.catalogOverrides)
+        .filter((ov) => (ov.policy === 'mature_only' || ov.policy === 'featured') && ov.isManual)
+        .map(buildMediaItemFromOverride);
+      const patched = applyAdminOverridesToItems(
+        [...manualMature, ...(cached.items || [])],
+        adminStore.catalogOverrides,
+        'mature'
+      );
+      res.json({ ...cached, items: patched });
+      return;
+    }
+
+    const orderParam: 'popularity' | 'ranked' | 'aired_on' =
+      sort === 'rating' ? 'ranked' : sort === 'newest' ? 'aired_on' : 'popularity';
+    const aniSort: 'POPULARITY_DESC' | 'START_DATE_DESC' =
+      sort === 'newest' ? 'START_DATE_DESC' : 'POPULARITY_DESC';
+    const safeLocalFallback =
+      page === 1 ? WORLDWIDE_CATALOG.filter((m) => isGenuineMatureHubItem(m)) : [];
+
+    try {
+      const gKey = genre.toLowerCase();
+      const mdOrder: 'followedCount' | 'rating' | 'latestUploadedChapter' =
+        sort === 'rating' ? 'rating' : sort === 'newest' ? 'latestUploadedChapter' : 'followedCount';
+      let upstreamPool: MediaItem[] = [];
+      let sourcesQueried: string[] = [];
+
+      if (tab === 'anime') {
+        const aniGenres =
+          gKey === 'all'
+            ? ['Ecchi']
+            : ['ecchi', 'comedy', 'psychological', 'thriller', 'horror', 'romance'].includes(gKey)
+              ? [genre]
+              : undefined;
+        const aniTags = gKey === 'harem' ? ['Female Harem', 'Male Harem'] : gKey === 'seinen' || gKey === 'josei' ? [genre] : gKey === 'all' ? ['Nudity'] : undefined;
+
+        const batches = await Promise.all(
+          gKey === 'ecchi' || gKey === 'harem'
+            ? [
+                withSearchTimeBudget(
+                  fetchShikimoriByGenre('animes', gKey, gKey === 'ecchi' ? 24 : 16, orderParam, page, 'r_plus'),
+                  4500,
+                  []
+                ),
+                withSearchTimeBudget(
+                  fetchShikimoriByGenre('animes', gKey, 20, orderParam, page, 'r_plus,r'),
+                  4500,
+                  []
+                ),
+                withSearchTimeBudget(
+                  fetchAniListMatureSafe({
+                    type: 'ANIME',
+                    genres: gKey === 'ecchi' ? ['Ecchi'] : undefined,
+                    tags: gKey === 'harem' ? ['Female Harem', 'Male Harem'] : undefined,
+                    page,
+                    perPage: 25,
+                    suggestiveBoost: true,
+                    sort: aniSort,
+                  }),
+                  4200,
+                  []
+                ),
+              ]
+            : gKey !== 'all' && SHIKIMORI_ANIME_GENRE_IDS[gKey]
+              ? [
+                  withSearchTimeBudget(fetchShikimoriByGenre('animes', gKey, 20, orderParam, page, 'r_plus'), 4500, []),
+                  withSearchTimeBudget(fetchShikimoriByGenre('animes', gKey, 24, orderParam, page, 'r_plus,r'), 4500, []),
+                  withSearchTimeBudget(
+                    fetchAniListMatureSafe({
+                      type: 'ANIME',
+                      genres: aniGenres,
+                      tags: aniTags,
+                      page,
+                      perPage: 22,
+                      sort: aniSort,
+                    }),
+                    4200,
+                    []
+                  ),
+                ]
+              : [
+                  withSearchTimeBudget(fetchShikimoriByGenre('animes', 'ecchi', 24, orderParam, page, 'r_plus'), 4500, []),
+                  withSearchTimeBudget(fetchShikimoriByGenre('animes', 'harem', 16, orderParam, page, 'r_plus'), 4500, []),
+                  withSearchTimeBudget(fetchShikimoriByRating('animes', 'r_plus', 30, orderParam, page), 4500, []),
+                  withSearchTimeBudget(
+                    fetchAniListMatureSafe({
+                      type: 'ANIME',
+                      genres: ['Ecchi'],
+                      page,
+                      perPage: 24,
+                      suggestiveBoost: true,
+                      sort: aniSort,
+                    }),
+                    4200,
+                    []
+                  ),
+                ]
+        );
+        upstreamPool = batches.flat();
+        sourcesQueried = ['MAL / Shikimori (R+ / R · Non-Explicit)', 'AniList (Non-Explicit)', 'soraka.tv Infinite Feed'];
+      } else if (tab === 'manga') {
+        const mdOffset = (page - 1) * 20;
+        const batches = await Promise.all(
+          gKey === 'ecchi' || gKey === 'harem'
+            ? [
+                withSearchTimeBudget(fetchShikimoriByGenre('mangas', gKey, 28, orderParam, page), 4500, []),
+                withSearchTimeBudget(
+                  fetchMangaDexMatureSafe({
+                    originalLanguage: ['ja'],
+                    contentRating: ['suggestive'],
+                    includedTagName: gKey === 'harem' ? 'Harem' : undefined,
+                    order: mdOrder,
+                    limit: 20,
+                    offset: mdOffset,
+                  }),
+                  4500,
+                  []
+                ),
+                withSearchTimeBudget(
+                  fetchMangaDexMatureSafe({
+                    originalLanguage: ['ja'],
+                    contentRating: ['suggestive'],
+                    includedTagName: 'gyaru',
+                    order: mdOrder,
+                    limit: 12,
+                    offset: (page - 1) * 12,
+                  }),
+                  4500,
+                  []
+                ),
+                withSearchTimeBudget(
+                  fetchAniListMatureSafe({
+                    type: 'MANGA',
+                    countryOfOrigin: 'JP',
+                    genres: gKey === 'ecchi' ? ['Ecchi'] : undefined,
+                    tags: gKey === 'harem' ? ['Female Harem', 'Male Harem'] : undefined,
+                    page,
+                    perPage: 20,
+                    suggestiveBoost: true,
+                    sort: aniSort,
+                  }),
+                  4200,
+                  []
+                ),
+              ]
+            : gKey !== 'all' && SHIKIMORI_MANGA_GENRE_IDS[gKey]
+              ? [
+                  withSearchTimeBudget(fetchShikimoriByGenre('mangas', gKey, 28, orderParam, page), 4500, []),
+                  withSearchTimeBudget(
+                    fetchMangaDexMatureSafe({
+                      originalLanguage: ['ja'],
+                      contentRating: ['suggestive'],
+                      includedTagName: gKey !== 'seinen' && gKey !== 'josei' ? genre : undefined,
+                      order: mdOrder,
+                      limit: 20,
+                      offset: mdOffset,
+                    }),
+                    4500,
+                    []
+                  ),
+                  withSearchTimeBudget(
+                    fetchAniListMatureSafe({
+                      type: 'MANGA',
+                      countryOfOrigin: 'JP',
+                      genres: gKey !== 'seinen' && gKey !== 'josei' ? [genre] : undefined,
+                      tags: gKey === 'seinen' || gKey === 'josei' ? [genre] : undefined,
+                      page,
+                      perPage: 20,
+                      sort: aniSort,
+                    }),
+                    4200,
+                    []
+                  ),
+                ]
+              : [
+                  withSearchTimeBudget(fetchShikimoriByGenre('mangas', 'ecchi', 20, orderParam, page), 4500, []),
+                  withSearchTimeBudget(fetchShikimoriByGenre('mangas', 'harem', 14, orderParam, page), 4500, []),
+                  withSearchTimeBudget(fetchShikimoriByGenre('mangas', 'seinen', 14, orderParam, page), 4500, []),
+                  withSearchTimeBudget(
+                    fetchMangaDexMatureSafe({
+                      originalLanguage: ['ja'],
+                      contentRating: ['suggestive'],
+                      order: mdOrder,
+                      limit: 20,
+                      offset: mdOffset,
+                    }),
+                    4500,
+                    []
+                  ),
+                  withSearchTimeBudget(
+                    fetchMangaDexMatureSafe({
+                      originalLanguage: ['ja'],
+                      contentRating: ['suggestive'],
+                      includedTagName: 'Harem',
+                      order: mdOrder,
+                      limit: 12,
+                      offset: (page - 1) * 12,
+                    }),
+                    4500,
+                    []
+                  ),
+                  withSearchTimeBudget(
+                    fetchMangaDexMatureSafe({
+                      originalLanguage: ['ja'],
+                      contentRating: ['suggestive'],
+                      includedTagName: 'gyaru',
+                      order: mdOrder,
+                      limit: 12,
+                      offset: (page - 1) * 12,
+                    }),
+                    4500,
+                    []
+                  ),
+                  withSearchTimeBudget(
+                    fetchAniListMatureSafe({
+                      type: 'MANGA',
+                      countryOfOrigin: 'JP',
+                      genres: ['Ecchi'],
+                      page,
+                      perPage: 20,
+                      suggestiveBoost: true,
+                      sort: aniSort,
+                    }),
+                    4200,
+                    []
+                  ),
+                ]
+        );
+        upstreamPool = batches.flat();
+        sourcesQueried = ['MAL / Shikimori Manga', 'MangaDex Suggestive', 'AniList Manga (Non-Explicit)'];
+      } else if (tab === 'manhwa') {
+        const mdTag = gKey !== 'all' ? genre : undefined;
+        const prefersSuggestive = gKey === 'all' || gKey === 'romance' || gKey === 'comedy' || gKey === 'harem';
+        const ratings: Array<'safe' | 'suggestive'> = prefersSuggestive ? ['suggestive'] : ['safe', 'suggestive'];
+        const [koHarem, koSuggestive, koRomance, zhItems, koSafe, aniKrItems] = await Promise.all([
+          gKey === 'all'
+            ? withSearchTimeBudget(
+                fetchMangaDexMatureSafe({
+                  originalLanguage: ['ko'],
+                  contentRating: ['suggestive'],
+                  includedTagName: 'Harem',
+                  order: mdOrder,
+                  limit: 18,
+                  offset: (page - 1) * 18,
+                }),
+                4500,
+                []
+              )
+            : Promise.resolve([]),
+          withSearchTimeBudget(
+            fetchMangaDexMatureSafe({
+              originalLanguage: ['ko'],
+              contentRating: ratings,
+              includedTagName: mdTag,
+              order: mdOrder,
+              limit: 20,
+              offset: (page - 1) * 20,
+            }),
+            4500,
+            []
+          ),
+          gKey === 'all'
+            ? withSearchTimeBudget(
+                fetchMangaDexMatureSafe({
+                  originalLanguage: ['ko'],
+                  contentRating: ['suggestive'],
+                  includedTagName: 'Romance',
+                  order: mdOrder,
+                  limit: 14,
+                  offset: (page - 1) * 14,
+                }),
+                4500,
+                []
+              )
+            : Promise.resolve([]),
+          withSearchTimeBudget(
+            fetchMangaDexMatureSafe({
+              originalLanguage: ['zh', 'zh-hk'],
+              contentRating: ratings,
+              includedTagName: mdTag,
+              order: mdOrder,
+              limit: 18,
+              offset: (page - 1) * 18,
+            }),
+            4500,
+            []
+          ),
+          prefersSuggestive
+            ? withSearchTimeBudget(
+                fetchMangaDexMatureSafe({
+                  originalLanguage: ['ko'],
+                  contentRating: ['safe'],
+                  includedTagName: mdTag,
+                  order: mdOrder,
+                  limit: 10,
+                  offset: (page - 1) * 10,
+                }),
+                4500,
+                []
+              )
+            : Promise.resolve([]),
+          withSearchTimeBudget(
+            fetchAniListMatureSafe({
+              type: 'MANGA',
+              countryOfOrigin: 'KR',
+              genres: gKey !== 'all' ? [genre] : undefined,
+              tags: gKey === 'all' ? ['Nudity'] : undefined,
+              page,
+              perPage: 20,
+              suggestiveBoost: gKey === 'all' || gKey === 'romance',
+              sort: aniSort,
+            }),
+            4200,
+            []
+          ),
+        ]);
+        upstreamPool = [...koHarem, ...koSuggestive, ...koRomance, ...zhItems, ...aniKrItems, ...koSafe];
+        sourcesQueried = ['MangaDex Manhwa & Manhua (Suggestive / Safe)', 'AniList Manhwa (Non-Explicit)'];
+      } else {
+        const shikiKey = gKey !== 'all' && SHIKIMORI_ANIME_GENRE_IDS[gKey] ? gKey : 'ecchi';
+        const shikiMangaKey = gKey !== 'all' && SHIKIMORI_MANGA_GENRE_IDS[gKey] ? gKey : 'ecchi';
+        const [
+          shikiAnimePrimary,
+          shikiAnimeHarem,
+          shikiRPlusAll,
+          shikiMangaPrimary,
+          shikiMangaHarem,
+          mdSuggestive,
+          mdJaHarem,
+          mdKoSuggestive,
+          aniEcchiAnime,
+        ] = await Promise.all([
+          withSearchTimeBudget(fetchShikimoriByGenre('animes', shikiKey, 20, orderParam, page, 'r_plus'), 4500, []),
+          gKey === 'all'
+            ? withSearchTimeBudget(fetchShikimoriByGenre('animes', 'harem', 14, orderParam, page, 'r_plus'), 4500, [])
+            : Promise.resolve([]),
+          gKey === 'all'
+            ? withSearchTimeBudget(fetchShikimoriByRating('animes', 'r_plus', 20, orderParam, page), 4500, [])
+            : Promise.resolve([]),
+          withSearchTimeBudget(fetchShikimoriByGenre('mangas', shikiMangaKey, 14, orderParam, page), 4500, []),
+          gKey === 'all'
+            ? withSearchTimeBudget(fetchShikimoriByGenre('mangas', 'harem', 10, orderParam, page), 4500, [])
+            : Promise.resolve([]),
+          withSearchTimeBudget(
+            fetchMangaDexMatureSafe({
+              originalLanguage: ['ja'],
+              contentRating: ['suggestive'],
+              includedTagName: gKey !== 'all' && gKey !== 'ecchi' ? genre : 'gyaru',
+              order: mdOrder,
+              limit: 14,
+              offset: (page - 1) * 14,
+            }),
+            4500,
+            []
+          ),
+          gKey === 'all'
+            ? withSearchTimeBudget(
+                fetchMangaDexMatureSafe({
+                  originalLanguage: ['ja'],
+                  contentRating: ['suggestive'],
+                  includedTagName: 'Harem',
+                  order: mdOrder,
+                  limit: 12,
+                  offset: (page - 1) * 12,
+                }),
+                4500,
+                []
+              )
+            : Promise.resolve([]),
+          withSearchTimeBudget(
+            fetchMangaDexMatureSafe({
+              originalLanguage: ['ko', 'zh'],
+              contentRating: ['suggestive'],
+              includedTagName: gKey !== 'all' && gKey !== 'ecchi' ? genre : 'Harem',
+              order: mdOrder,
+              limit: 14,
+              offset: (page - 1) * 14,
+            }),
+            4500,
+            []
+          ),
+          withSearchTimeBudget(
+            fetchAniListMatureSafe({
+              type: 'ANIME',
+              genres: gKey !== 'all' ? [genre] : ['Ecchi'],
+              page,
+              perPage: 18,
+              suggestiveBoost: true,
+              sort: aniSort,
+            }),
+            4200,
+            []
+          ),
+        ]);
+        upstreamPool = [
+          ...shikiAnimePrimary,
+          ...shikiAnimeHarem,
+          ...shikiRPlusAll,
+          ...shikiMangaPrimary,
+          ...shikiMangaHarem,
+          ...mdSuggestive,
+          ...mdJaHarem,
+          ...mdKoSuggestive,
+          ...aniEcchiAnime,
+        ];
+        sourcesQueried = ['MAL / Shikimori (R+ / Ecchi · Non-Explicit)', 'MangaDex Suggestive', 'AniList Ecchi'];
+      }
+
+      const manualMature = Object.values(adminStore.catalogOverrides)
+        .filter((ov) => (ov.policy === 'mature_only' || ov.policy === 'featured') && ov.isManual)
+        .map(buildMediaItemFromOverride);
+      const rawItems = filterAndSortMatureItems([...upstreamPool, ...safeLocalFallback], {
+        tab,
+        genre,
+        sort,
+      }).slice(0, 72);
+      const hasMore = upstreamPool.length >= 4 && page < 250;
+      const cachePayload = { tab, page, hasMore, items: rawItems, sourcesQueried };
+      if (rawItems.length > 0) matureHubCache.set(cacheKey, cachePayload);
+      const items = applyAdminOverridesToItems(
+        page === 1 ? [...manualMature, ...rawItems] : rawItems,
+        adminStore.catalogOverrides,
+        'mature'
+      );
+      res.json({ tab, page, hasMore, items, sourcesQueried });
+    } catch {
+      const items = filterAndSortMatureItems(safeLocalFallback, { tab, genre, sort }).slice(0, 36);
+      res.json({
+        tab,
+        page,
+        hasMore: false,
+        items,
+        sourcesQueried: ['soraka.tv Catalog'],
+      });
+    }
+  });
+
+  app.get('/api/mature-hub/news', async (req, res) => {
+    const rawCat = String(req.query.category || 'all').toLowerCase();
+    const category: MatureNewsCategory =
+      rawCat === 'airing' || rawCat === 'upcoming' || rawCat === 'fresh_manga' || rawCat === 'fresh_manhwa'
+        ? rawCat
+        : 'all';
+    const page = Math.max(1, Math.min(100, Math.floor(Number(req.query.page) || 1)));
+    const forceRefresh = req.query.refresh === '1';
+
+    const cacheKey = `mhub-news-v4:${category}:p${page}`;
+    if (!forceRefresh) {
+      const cached = matureNewsCache.get(cacheKey);
+      if (cached) {
+        res.json(cached);
+        return;
+      }
+    }
+
+    const KIDS_BLOCK_RE = /\b(crayon shin-chan|shin-chan|chiikawa|spongebob|suponjibobu|anpanman|pokemon|pokémon|doraemon|chibi maruko|sazae-san|precure|pretty cure|beyblade|yu-gi-oh|nintama|boboiboy|upin|ipin|peppa)\b/i;
+
+    async function fetchKitsuMatureNews(options: {
+      newsCategory: 'airing' | 'upcoming';
+      status?: 'current' | 'upcoming';
+      categorySlug?: string;
+      ageRating?: 'R';
+      seasonYear?: number;
+      sort?: string;
+      limit: number;
+      badgeEn?: string;
+      badgeBn?: string;
+    }): Promise<MatureNewsItem[]> {
+      try {
+        const params = new URLSearchParams();
+        if (options.status) params.set('filter[status]', options.status);
+        if (options.categorySlug) params.set('filter[categories]', options.categorySlug);
+        if (options.ageRating) params.set('filter[ageRating]', options.ageRating);
+        if (options.seasonYear) params.set('filter[seasonYear]', String(options.seasonYear));
+        params.set('page[limit]', String(Math.min(20, Math.max(1, options.limit))));
+        if (page > 1) params.set('page[offset]', String((page - 1) * Math.min(20, options.limit)));
+        params.set('sort', options.sort || (options.status === 'upcoming' ? 'startDate' : '-userCount'));
+
+        const url = `https://kitsu.io/api/edge/anime?${params.toString()}`;
+        const response = await fetch(url, {
+          headers: {
+            Accept: 'application/vnd.api+json',
+            'User-Agent': 'soraka-tv/2.1 (Worldwide Anime & Manga Index)',
+          },
+          signal: AbortSignal.timeout(4800),
+        });
+        if (!response.ok) return [];
+        const json: any = await response.json();
+        const rows = Array.isArray(json?.data) ? json.data : [];
+        const slugGenreMap: Record<string, string> = {
+          ecchi: 'Ecchi',
+          harem: 'Harem',
+          seinen: 'Seinen',
+          psychological: 'Psychological',
+          thriller: 'Thriller',
+          horror: 'Horror',
+          romance: 'Romance',
+        };
+        const out: MatureNewsItem[] = [];
+        for (const raw of rows) {
+          const attr = raw?.attributes;
+          if (!attr) continue;
+          const ageRating = String(attr.ageRating || '').toUpperCase();
+          if (ageRating === 'G' || ageRating === 'PG' || ageRating === 'R18') continue;
+          if (attr.nsfw === true) continue;
+
+          const title = String(
+            attr.canonicalTitle || attr.titles?.en || attr.titles?.en_jp || ''
+          ).trim();
+          if (!title || KIDS_BLOCK_RE.test(title)) continue;
+
+          const cover =
+            attr.posterImage?.large ||
+            attr.posterImage?.original ||
+            attr.posterImage?.medium ||
+            '';
+          if (!cover) continue;
+
+          const banner =
+            attr.coverImage?.large ||
+            attr.coverImage?.original ||
+            cover;
+
+          const startDate = typeof attr.startDate === 'string' && attr.startDate ? attr.startDate : undefined;
+          const parsedYear = startDate ? Number(startDate.slice(0, 4)) : NaN;
+          const year = Number.isFinite(parsedYear) && parsedYear > 1950 ? parsedYear : new Date().getFullYear();
+          const mappedCategoryGenre = options.categorySlug ? slugGenreMap[options.categorySlug] : undefined;
+          const genres: string[] = [];
+          if (mappedCategoryGenre) genres.push(mappedCategoryGenre);
+          if (ageRating === 'R' && !genres.includes('Seinen')) genres.push('Seinen');
+          if (genres.length === 0) genres.push('Seinen');
+
+          const isEcchiOrHarem = genres.some((g) => /ecchi|harem/i.test(g));
+          const rawScore = Number(attr.averageRating);
+          const rating = Number.isFinite(rawScore) && rawScore > 0 ? Math.round((rawScore / 10) * 10) / 10 : 7.0;
+          const kitsuStatus = String(attr.status || '').toLowerCase();
+          const mediaStatus: 'Ongoing' | 'Upcoming' | 'Completed' =
+            kitsuStatus === 'current'
+              ? 'Ongoing'
+              : kitsuStatus === 'upcoming' || kitsuStatus === 'tba'
+                ? 'Upcoming'
+                : 'Completed';
+          const badgeEn =
+            options.badgeEn ||
+            (options.newsCategory === 'upcoming'
+              ? 'UPCOMING'
+              : kitsuStatus === 'current'
+                ? 'AIRING NOW'
+                : 'NEW RELEASE');
+          const badgeBn =
+            options.badgeBn ||
+            (options.newsCategory === 'upcoming'
+              ? 'আসছে'
+              : kitsuStatus === 'current'
+                ? 'চলমান'
+                : 'নতুন রিলিজ');
+
+          const epCount = typeof attr.episodeCount === 'number' && attr.episodeCount > 0 ? attr.episodeCount : 0;
+          const candidate: MediaItem = {
+            id: `kitsu-mhub-${raw.id}`,
+            title,
+            nativeTitle: attr.titles?.ja_jp || undefined,
+            synopsis: String(attr.synopsis || attr.description || '').trim(),
+            mediaType: String(attr.subtype || '').toLowerCase() === 'movie' ? 'Movie' : 'Anime',
+            origin: 'Japanese',
+            studioOrAuthor: 'Kitsu Live Feed',
+            coverUrl: cover,
+            bannerUrl: banner,
+            year,
+            rating,
+            ratingCount: Number(attr.userCount) || 0,
+            audioLanguages: ['Japanese', 'English'],
+            subtitleLanguages: ['English', 'Bangla'],
+            resolutions: ['Auto', '1080p', '720p', '480p'],
+            episodeCount: epCount,
+            chapterCount: 0,
+            status: mediaStatus,
+            genres,
+            isAdult: false,
+            contentRating: isEcchiOrHarem || ageRating === 'R' ? 'suggestive' : 'safe',
+            popularity: Number(attr.userCount) || (12000 - out.length * 100),
+            sourceLabel: 'Kitsu Live',
+            latestReleaseDate: startDate,
+            externalUrl: attr.slug ? `https://kitsu.io/anime/${attr.slug}` : 'https://kitsu.io',
+          };
+          if (!isGenuineMatureHubItem(candidate)) continue;
+          out.push({
+            ...candidate,
+            newsCategory: options.newsCategory,
+            newsBadge: badgeEn,
+            newsBadgeBn: badgeBn,
+            releaseDate: startDate || (year ? `${year}` : options.newsCategory === 'upcoming' ? 'TBA' : undefined),
+          });
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    }
+
+    async function fetchAniListNewsWithDates(options: {
+      type: 'ANIME' | 'MANGA';
+      status?: 'RELEASING' | 'NOT_YET_RELEASED';
+      genres?: string[];
+      countryOfOrigin?: 'JP' | 'KR' | 'CN';
+      sort: 'START_DATE_DESC' | 'TRENDING_DESC';
+      perPage: number;
+      newsCategory: Exclude<MatureNewsCategory, 'all'>;
+    }): Promise<MatureNewsItem[]> {
+      if (isAniListCoolingDown()) return [];
+      try {
+        const query = `
+          query ($page: Int, $perPage: Int, $type: MediaType, $genres: [String], $country: CountryCode, $sort: [MediaSort], $status: MediaStatus) {
+            Page(page: $page, perPage: $perPage) {
+              media(type: $type, isAdult: false, genre_in: $genres, countryOfOrigin: $country, status: $status, sort: $sort) {
+                id
+                idMal
+                type
+                format
+                status
+                episodes
+                chapters
+                seasonYear
+                startDate { year month day }
+                nextAiringEpisode { episode airingAt }
+                countryOfOrigin
+                genres
+                isAdult
+                averageScore
+                popularity
+                siteUrl
+                synonyms
+                description(asHtml: false)
+                title { english romaji native }
+                coverImage { large extraLarge }
+                bannerImage
+                studios(isMain: true) { nodes { name } }
+              }
+            }
+          }
+        `;
+        const response = await fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            query,
+            variables: {
+              page,
+              perPage: options.perPage,
+              type: options.type,
+              genres: options.genres?.length ? options.genres : null,
+              country: options.countryOfOrigin || null,
+              sort: [options.sort],
+              status: options.status || null,
+            },
+          }),
+          signal: AbortSignal.timeout(4800),
+        });
+        if (response.status === 429) {
+          aniListCooldownUntil = Date.now() + 20 * 1000;
+          return [];
+        }
+        if (!response.ok) return [];
+        const json: any = await response.json();
+        const rawList = Array.isArray(json?.data?.Page?.media) ? json.data.Page.media : [];
+        const badgeMap: Record<Exclude<MatureNewsCategory, 'all'>, { en: string; bn: string }> = {
+          airing: { en: 'AIRING NOW', bn: 'চলমান' },
+          upcoming: { en: 'UPCOMING', bn: 'আসছে' },
+          fresh_manga: { en: 'FRESH MANGA', bn: 'নতুন মাঙ্গা' },
+          fresh_manhwa: { en: 'FRESH MANHWA', bn: 'নতুন মানহোয়া' },
+        };
+        const out: MatureNewsItem[] = [];
+        for (const raw of rawList) {
+          const base = mapAniListMedia(raw);
+          if (KIDS_BLOCK_RE.test(base.title || '')) continue;
+          const candidate: MediaItem = {
+            ...base,
+            contentRating:
+              base.isAdult === true
+                ? 'adult'
+                : base.genres.some((g) => /ecchi|harem/i.test(g))
+                  ? 'suggestive'
+                  : base.contentRating,
+          };
+          if (!isGenuineMatureHubItem(candidate)) continue;
+          const sd = raw?.startDate;
+          const dateStr =
+            sd?.year
+              ? `${sd.year}${sd.month ? `-${String(sd.month).padStart(2, '0')}` : ''}${sd.day ? `-${String(sd.day).padStart(2, '0')}` : ''}`
+              : undefined;
+          const nextEpNum =
+            typeof raw?.nextAiringEpisode?.episode === 'number'
+              ? raw.nextAiringEpisode.episode
+              : undefined;
+          const airingDateStr =
+            typeof raw?.nextAiringEpisode?.airingAt === 'number'
+              ? new Date(raw.nextAiringEpisode.airingAt * 1000).toISOString().slice(0, 10)
+              : dateStr;
+          const b = badgeMap[options.newsCategory];
+          out.push({
+            ...candidate,
+            newsCategory: options.newsCategory,
+            newsBadge: nextEpNum ? `EP ${nextEpNum} SOON` : b.en,
+            newsBadgeBn: nextEpNum ? `পর্ব ${nextEpNum} আসছে` : b.bn,
+            releaseDate: airingDateStr,
+            nextEpisode: nextEpNum,
+          });
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    }
+
+    function wrapNewsItems(
+      list: MediaItem[],
+      newsCategory: Exclude<MatureNewsCategory, 'all'>,
+      en: string,
+      bn: string
+    ): MatureNewsItem[] {
+      const currentYear = new Date().getFullYear();
+      const todayIso = new Date().toISOString().slice(0, 10);
+      return list
+        .filter((it) => !KIDS_BLOCK_RE.test(it.title || '') && isGenuineMatureHubItem(it))
+        .map((it) => ({
+          ...it,
+          newsCategory,
+          newsBadge: newsCategory === 'airing' && it.status === 'Ongoing' ? 'AIRING NOW' : en,
+          newsBadgeBn: newsCategory === 'airing' && it.status === 'Ongoing' ? 'চলমান' : bn,
+          releaseDate:
+            newsCategory === 'upcoming'
+              ? it.year && it.year >= currentYear
+                ? `${it.year}`
+                : 'TBA'
+              : newsCategory === 'fresh_manga' || newsCategory === 'fresh_manhwa'
+                ? it.year
+                  ? `${it.year}`
+                  : 'NEW'
+                : it.year
+                  ? `${it.year}`
+                  : todayIso,
+        }));
+    }
+
+    function dedupeBucket(list: MatureNewsItem[]): MatureNewsItem[] {
+      const seen = new Set<string>();
+      const out: MatureNewsItem[] = [];
+      for (const item of list) {
+        if (KIDS_BLOCK_RE.test(item.title || '') || !isGenuineMatureHubItem(item)) continue;
+        const normTitle = String(item.title || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9\u0980-\u09ff]+/g, ' ')
+          .trim();
+        const key = `${item.mediaType}:${normTitle}`;
+        if (!normTitle || seen.has(key)) continue;
+        seen.add(key);
+        out.push(item);
+      }
+      return out;
+    }
+
+    try {
+      const needAiring = category === 'all' || category === 'airing';
+      const needUpcoming = category === 'all' || category === 'upcoming';
+      const needManga = category === 'all' || category === 'fresh_manga';
+      const needManhwa = category === 'all' || category === 'fresh_manhwa';
+      const currentYear = new Date().getFullYear();
+
+      const [
+        airingAni,
+        airingKitsuEcchi,
+        airingKitsuPsych,
+        airingKitsuHorror,
+        airingKitsuThriller,
+        airingKitsuR,
+        airingKitsuSeinen,
+        airingKitsuEcchiYear,
+        airingShikiRPlusOngoing,
+        airingShikiRPlusRecent,
+        upcomingAni,
+        upcomingKitsuEcchi,
+        upcomingKitsuHarem,
+        upcomingKitsuSeinen,
+        upcomingKitsuPsych,
+        upcomingKitsuThriller,
+        upcomingKitsuHorror,
+        upcomingKitsuR,
+        upcomingShikiRPlus,
+        mangaMdFresh,
+        mangaMdHarem,
+        mangaShikiFresh,
+        manhwaKoMdFresh,
+        manhwaZhMdFresh,
+        manhwaAniFresh,
+      ] = await Promise.all([
+        needAiring
+          ? withSearchTimeBudget(
+              fetchAniListNewsWithDates({
+                type: 'ANIME',
+                status: 'RELEASING',
+                genres: ['Ecchi', 'Psychological', 'Thriller', 'Horror'],
+                sort: 'TRENDING_DESC',
+                perPage: category === 'airing' ? 28 : 20,
+                newsCategory: 'airing',
+              }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needAiring
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'airing', status: 'current', categorySlug: 'ecchi', limit: 12 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needAiring
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'airing', status: 'current', categorySlug: 'psychological', limit: 10 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needAiring
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'airing', status: 'current', categorySlug: 'horror', limit: 10 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needAiring
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'airing', status: 'current', categorySlug: 'thriller', limit: 10 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needAiring
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'airing', status: 'current', ageRating: 'R', limit: 12 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needAiring
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'airing', status: 'current', categorySlug: 'seinen', limit: 10 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needAiring
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'airing', categorySlug: 'ecchi', seasonYear: currentYear, sort: '-startDate', limit: 14 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needAiring
+          ? withSearchTimeBudget(
+              fetchShikimoriByRating('animes', 'r_plus', category === 'airing' ? 20 : 12, 'aired_on', page, 'ongoing'),
+              4500,
+              []
+            )
+          : Promise.resolve([]),
+        needAiring
+          ? withSearchTimeBudget(
+              fetchShikimoriByRating('animes', 'r_plus', category === 'airing' ? 18 : 12, 'aired_on', page),
+              4500,
+              []
+            )
+          : Promise.resolve([]),
+        needUpcoming
+          ? withSearchTimeBudget(
+              fetchAniListNewsWithDates({
+                type: 'ANIME',
+                status: 'NOT_YET_RELEASED',
+                genres: ['Ecchi', 'Psychological', 'Thriller', 'Horror'],
+                sort: 'TRENDING_DESC',
+                perPage: category === 'upcoming' ? 24 : 16,
+                newsCategory: 'upcoming',
+              }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needUpcoming
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'upcoming', status: 'upcoming', categorySlug: 'ecchi', limit: 12 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needUpcoming
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'upcoming', status: 'upcoming', categorySlug: 'harem', limit: 10 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needUpcoming
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'upcoming', status: 'upcoming', categorySlug: 'seinen', limit: 10 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needUpcoming
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'upcoming', status: 'upcoming', categorySlug: 'psychological', limit: 8 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needUpcoming
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'upcoming', status: 'upcoming', categorySlug: 'thriller', limit: 8 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needUpcoming
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'upcoming', status: 'upcoming', categorySlug: 'horror', limit: 8 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needUpcoming
+          ? withSearchTimeBudget(
+              fetchKitsuMatureNews({ newsCategory: 'upcoming', status: 'upcoming', ageRating: 'R', limit: 10 }),
+              4800,
+              []
+            )
+          : Promise.resolve([]),
+        needUpcoming
+          ? withSearchTimeBudget(
+              fetchShikimoriByRating('animes', 'r_plus', category === 'upcoming' ? 18 : 10, 'popularity', page, 'anons'),
+              4500,
+              []
+            )
+          : Promise.resolve([]),
+        needManga
+          ? withSearchTimeBudget(
+              fetchMangaDexMatureSafe({
+                originalLanguage: ['ja'],
+                contentRating: ['suggestive'],
+                order: 'latestUploadedChapter',
+                limit: category === 'fresh_manga' ? 24 : 16,
+                offset: (page - 1) * (category === 'fresh_manga' ? 24 : 16),
+              }),
+              4500,
+              []
+            )
+          : Promise.resolve([]),
+        needManga
+          ? withSearchTimeBudget(
+              fetchMangaDexMatureSafe({
+                originalLanguage: ['ja'],
+                contentRating: ['suggestive'],
+                includedTagName: 'Harem',
+                order: 'latestUploadedChapter',
+                limit: category === 'fresh_manga' ? 16 : 10,
+                offset: (page - 1) * (category === 'fresh_manga' ? 16 : 10),
+              }),
+              4500,
+              []
+            )
+          : Promise.resolve([]),
+        needManga
+          ? withSearchTimeBudget(
+              fetchShikimoriByGenre('mangas', 'ecchi', category === 'fresh_manga' ? 16 : 10, 'aired_on', page),
+              4500,
+              []
+            )
+          : Promise.resolve([]),
+        needManhwa
+          ? withSearchTimeBudget(
+              fetchMangaDexMatureSafe({
+                originalLanguage: ['ko'],
+                contentRating: ['suggestive'],
+                order: 'latestUploadedChapter',
+                limit: category === 'fresh_manhwa' ? 24 : 16,
+                offset: (page - 1) * (category === 'fresh_manhwa' ? 24 : 16),
+              }),
+              4500,
+              []
+            )
+          : Promise.resolve([]),
+        needManhwa
+          ? withSearchTimeBudget(
+              fetchMangaDexMatureSafe({
+                originalLanguage: ['zh', 'zh-hk'],
+                contentRating: ['suggestive'],
+                order: 'latestUploadedChapter',
+                limit: category === 'fresh_manhwa' ? 16 : 12,
+                offset: (page - 1) * (category === 'fresh_manhwa' ? 16 : 12),
+              }),
+              4500,
+              []
+            )
+          : Promise.resolve([]),
+        needManhwa
+          ? withSearchTimeBudget(
+              fetchAniListNewsWithDates({
+                type: 'MANGA',
+                countryOfOrigin: 'KR',
+                sort: 'START_DATE_DESC',
+                perPage: category === 'fresh_manhwa' ? 16 : 10,
+                newsCategory: 'fresh_manhwa',
+              }),
+              4500,
+              []
+            )
+          : Promise.resolve([]),
+      ]);
+
+      // Prioritize genuinely airing shows first, then recent same-year R+/Ecchi releases
+      const airingList = dedupeBucket([
+        ...airingAni,
+        ...wrapNewsItems(airingShikiRPlusOngoing, 'airing', 'AIRING NOW', 'চলমান'),
+        ...airingKitsuEcchi,
+        ...airingKitsuR,
+        ...airingKitsuPsych,
+        ...airingKitsuHorror,
+        ...airingKitsuThriller,
+        ...airingKitsuSeinen,
+        ...airingKitsuEcchiYear,
+        ...wrapNewsItems(airingShikiRPlusRecent, 'airing', 'NEW RELEASE', 'নতুন রিলিজ'),
+      ]);
+      const upcomingList = dedupeBucket([
+        ...upcomingAni,
+        ...wrapNewsItems(upcomingShikiRPlus, 'upcoming', 'UPCOMING', 'আসছে'),
+        ...upcomingKitsuEcchi,
+        ...upcomingKitsuHarem,
+        ...upcomingKitsuR,
+        ...upcomingKitsuSeinen,
+        ...upcomingKitsuPsych,
+        ...upcomingKitsuThriller,
+        ...upcomingKitsuHorror,
+      ]);
+      const mangaList = dedupeBucket([
+        ...wrapNewsItems(mangaMdFresh, 'fresh_manga', 'FRESH CH.', 'নতুন চ্যা.'),
+        ...wrapNewsItems(mangaMdHarem, 'fresh_manga', 'FRESH CH.', 'নতুন চ্যা.'),
+        ...wrapNewsItems(mangaShikiFresh, 'fresh_manga', 'NEW MANGA', 'নতুন মাঙ্গা'),
+      ]);
+      const manhwaList = dedupeBucket([
+        ...wrapNewsItems(manhwaKoMdFresh, 'fresh_manhwa', 'FRESH CH.', 'নতুন চ্যা.'),
+        ...wrapNewsItems(manhwaZhMdFresh, 'fresh_manhwa', 'FRESH CH.', 'নতুন চ্যা.'),
+        ...manhwaAniFresh,
+      ]);
+
+      // Interleave evenly on 'all' so the feed always blends Airing, Upcoming, Manga & Manhwa
+      const interleaved: MatureNewsItem[] = [];
+      if (category === 'all') {
+        const buckets = [airingList, mangaList, manhwaList, upcomingList];
+        const maxLen = Math.max(...buckets.map((b) => b.length), 0);
+        for (let i = 0; i < maxLen; i += 1) {
+          for (const bucket of buckets) {
+            if (bucket[i]) interleaved.push(bucket[i]);
+          }
+        }
+      } else if (category === 'airing') {
+        interleaved.push(...airingList);
+      } else if (category === 'upcoming') {
+        interleaved.push(...upcomingList);
+      } else if (category === 'fresh_manga') {
+        interleaved.push(...mangaList);
+      } else {
+        interleaved.push(...manhwaList);
+      }
+
+      const items = dedupeBucket(interleaved);
+
+      const payload = {
+        category,
+        page,
+        hasMore: items.length >= 6 && page < 100,
+        updatedAt: new Date().toISOString(),
+        items: items.slice(0, 60),
+        buckets: {
+          airing: airingList.slice(0, 18),
+          upcoming: upcomingList.slice(0, 18),
+          freshManga: mangaList.slice(0, 18),
+          freshManhwa: manhwaList.slice(0, 18),
+        },
+        sourcesQueried: [
+          'Kitsu Live Airing & Upcoming',
+          'AniList Live Airing & Upcoming',
+          'MAL / Shikimori (R+ Ongoing & Recent)',
+          'MangaDex Latest Suggestive Chapters',
+        ],
+      };
+      if (payload.items.length > 0) matureNewsCache.set(cacheKey, payload);
+      res.json(payload);
+    } catch {
+      res.json({
+        category,
+        page,
+        hasMore: false,
+        updatedAt: new Date().toISOString(),
+        items: [],
+        buckets: { airing: [], upcoming: [], freshManga: [], freshManhwa: [] },
+        sourcesQueried: ['Live Feed Temporarily Unavailable'],
+      });
+    }
+  });
+
+  app.get('/api/mature-hub/search', async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    const rawTab = String(req.query.tab || 'all').toLowerCase();
+    const filterTab: 'all' | MatureHubTab =
+      rawTab === 'anime' || rawTab === 'manga' || rawTab === 'manhwa' || rawTab === 'romance'
+        ? rawTab
+        : 'all';
+
+    try {
+      if (!q) {
+        const recKey = 'mhub-v3:anime:all:popular:p1';
+        const cachedRec = matureHubCache.get(recKey) || matureHubCache.get('mhub-v2:anime:all:popular:p1');
+        const recPool = Array.isArray(cachedRec?.items) && cachedRec.items.length > 0
+          ? (cachedRec.items as MediaItem[])
+          : WORLDWIDE_CATALOG;
+        const recommendations = recPool
+          .filter((item) => isGenuineMatureHubItem(item))
+          .slice(0, 36);
+        res.json({ q: '', items: recommendations });
+        return;
+      }
+
+      const [shikiAnimes, shikiMangas, aniItems, mdItems] = await Promise.all([
+        withSearchTimeBudget(queryShikimori(q, 'animes', false), 4200, []),
+        withSearchTimeBudget(queryShikimori(q, 'mangas', false), 4200, []),
+        withSearchTimeBudget(queryAniList(q, false, false), 4200, []),
+        withSearchTimeBudget(queryMangaDex(q, false), 4200, []),
+      ]);
+
+      const localMatches = WORLDWIDE_CATALOG.filter(
+        (m) =>
+          isGenuineMatureHubItem(m) &&
+          (m.title.toLowerCase().includes(q.toLowerCase()) ||
+            (m.aliases || []).some((a) => a.toLowerCase().includes(q.toLowerCase())))
+      );
+
+      const combined = [...shikiAnimes, ...shikiMangas, ...aniItems, ...mdItems, ...localMatches];
+      const seen = new Set<string>();
+      const items: MediaItem[] = [];
+      for (const item of combined) {
+        if (!isGenuineMatureHubItem(item)) continue;
+        if (filterTab === 'anime' && !['Anime', 'Donghua', 'Movie'].includes(item.mediaType)) continue;
+        if (filterTab === 'manga' && item.mediaType !== 'Manga') continue;
+        if (filterTab === 'manhwa' && !['Manhwa', 'Manhua'].includes(item.mediaType)) continue;
+        const key = `${item.mediaType}:${String(item.title || '').trim().toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push(item);
+      }
+
+      items.sort((a, b) => {
+        const ql = q.toLowerCase();
+        const aExact = a.title.toLowerCase().startsWith(ql) ? 1 : 0;
+        const bExact = b.title.toLowerCase().startsWith(ql) ? 1 : 0;
+        if (bExact !== aExact) return bExact - aExact;
+        return (b.popularity || 0) - (a.popularity || 0);
+      });
+
+      const manualMatches = Object.values(adminStore.catalogOverrides)
+        .filter(
+          (ov) =>
+            ov.isManual &&
+            ov.policy !== 'blocked' &&
+            ov.policy !== 'hidden' &&
+            ov.title.toLowerCase().includes(q.toLowerCase())
+        )
+        .map(buildMediaItemFromOverride);
+      const moderated = applyAdminOverridesToItems(
+        [...manualMatches, ...items],
+        adminStore.catalogOverrides,
+        'mature'
+      );
+      res.json({ q, items: moderated.slice(0, 48) });
+    } catch {
+      res.json({ q, items: [] });
+    }
+  });
+
+  const imageSearchRateMap = new Map<string, { count: number; resetAt: number }>();
+
+  app.post('/api/image-search', express.json({ limit: '10mb' }), async (req, res) => {
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const rateEntry = imageSearchRateMap.get(clientIp);
+    if (!rateEntry || now >= rateEntry.resetAt) {
+      if (imageSearchRateMap.size > 500) imageSearchRateMap.clear();
+      imageSearchRateMap.set(clientIp, { count: 1, resetAt: now + 60_000 });
+    } else if (rateEntry.count >= 20) {
+      res.status(429).json({ error: 'Too many image searches. Please wait a minute and try again.' });
+      return;
+    } else {
+      rateEntry.count += 1;
+    }
+
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const includeAdult = body.includeAdult === true;
+    const rawImageUrl = typeof body.imageUrl === 'string' ? body.imageUrl.trim() : '';
+    const rawBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+
+    try {
+      let traceResponse: Response;
+
+      if (rawBase64) {
+        const cleaned = rawBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '');
+        if (!cleaned || cleaned.length > Math.ceil((MAX_IMAGE_UPLOAD_BYTES * 4) / 3) + 64) {
+          res.status(413).json({ error: 'Image is too large. Please use an image under 6 MB.' });
+          return;
+        }
+        const imageBuffer = Buffer.from(cleaned, 'base64');
+        if (imageBuffer.length === 0 || imageBuffer.length > MAX_IMAGE_UPLOAD_BYTES) {
+          res.status(400).json({ error: 'Invalid image upload or exceeds 6 MB limit.' });
+          return;
+        }
+        const detectedMime = detectImageMagicMime(imageBuffer);
+        if (!detectedMime) {
+          res.status(400).json({ error: 'Unsupported file format. Please upload a JPG, PNG, WebP, or GIF screenshot.' });
+          return;
+        }
+        traceResponse = await fetch('https://api.trace.moe/search?anilistInfo&cutBorders', {
+          method: 'POST',
+          headers: {
+            'Content-Type': detectedMime,
+            Accept: 'application/json',
+            'User-Agent': 'soraka-tv/2.1',
+          },
+          body: new Uint8Array(imageBuffer),
+          signal: AbortSignal.timeout(12_000),
+        });
+      } else if (rawImageUrl) {
+        const validatePublicImageUrl = async (candidate: string): Promise<URL> => {
+          if (!isSafeImageSearchUrl(candidate)) {
+            throw new Error('INVALID_URL');
+          }
+          const parsedCandidate = new URL(candidate);
+          let resolved: Array<{ address: string }>;
+          try {
+            resolved = await dns.lookup(parsedCandidate.hostname, { all: true });
+          } catch {
+            throw new Error('DNS_FAILED');
+          }
+          if (!resolved.length || resolved.some((entry) => isPrivateOrReservedHost(entry.address))) {
+            throw new Error('PRIVATE_HOST');
+          }
+          return parsedCandidate;
+        };
+
+        let validatedUrl: URL;
+        try {
+          validatedUrl = await validatePublicImageUrl(rawImageUrl);
+        } catch (err: any) {
+          const msg =
+            err?.message === 'PRIVATE_HOST'
+              ? 'Private or local network image URLs are not allowed.'
+              : err?.message === 'DNS_FAILED'
+                ? 'Could not resolve the image URL hostname.'
+                : 'Please provide a valid public http(s) image URL.';
+          res.status(400).json({ error: msg });
+          return;
+        }
+
+        // Safely download the image bytes server-side (SSRF-checked per redirect) and POST binary to trace.moe
+        let downloadedBuffer: Buffer | null = null;
+        let downloadedMime: string | null = null;
+        try {
+          let currentUrl = validatedUrl;
+          for (let hop = 0; hop < 4; hop++) {
+            const imgRes = await fetch(currentUrl.toString(), {
+              method: 'GET',
+              redirect: 'manual',
+              headers: {
+                'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                Referer: `${currentUrl.origin}/`,
+              },
+              signal: AbortSignal.timeout(9_000),
+            });
+
+            if (imgRes.status >= 300 && imgRes.status < 400) {
+              const loc = imgRes.headers.get('location');
+              imgRes.body?.cancel().catch(() => {});
+              if (!loc) break;
+              const nextAbs = new URL(loc, currentUrl).toString();
+              currentUrl = await validatePublicImageUrl(nextAbs);
+              continue;
+            }
+
+            if (!imgRes.ok) {
+              imgRes.body?.cancel().catch(() => {});
+              break;
+            }
+
+            const reader = imgRes.body?.getReader();
+            if (!reader) break;
+            const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                totalBytes += value.byteLength;
+                if (totalBytes > MAX_IMAGE_UPLOAD_BYTES) {
+                  await reader.cancel().catch(() => {});
+                  res.status(413).json({ error: 'Image is too large. Please use an image under 6 MB.' });
+                  return;
+                }
+                chunks.push(Buffer.from(value));
+              }
+            }
+            const buf = Buffer.concat(chunks);
+            const mime = detectImageMagicMime(buf);
+            if (mime) {
+              downloadedBuffer = buf;
+              downloadedMime = mime;
+            }
+            break;
+          }
+        } catch {
+          // Fall back to direct URL lookup below
+        }
+
+        if (downloadedBuffer && downloadedMime) {
+          traceResponse = await fetch('https://api.trace.moe/search?anilistInfo&cutBorders', {
+            method: 'POST',
+            headers: {
+              'Content-Type': downloadedMime,
+              Accept: 'application/json',
+              'User-Agent': 'soraka-tv/2.1',
+            },
+            body: new Uint8Array(downloadedBuffer),
+            signal: AbortSignal.timeout(12_000),
+          });
+        } else {
+          traceResponse = await fetch(
+            `https://api.trace.moe/search?anilistInfo&cutBorders&url=${encodeURIComponent(validatedUrl.toString())}`,
+            {
+              method: 'GET',
+              headers: {
+                Accept: 'application/json',
+                'User-Agent': 'soraka-tv/2.1',
+              },
+              signal: AbortSignal.timeout(12_000),
+            }
+          );
+        }
+      } else {
+        res.status(400).json({ error: 'Please upload a screenshot or paste an image URL.' });
+        return;
+      }
+
+      if (!traceResponse.ok) {
+        res.status(traceResponse.status === 429 ? 429 : 502).json({
+          error:
+            traceResponse.status === 429
+              ? 'Scene search service is busy right now. Please try again in a few seconds.'
+              : traceResponse.status === 403
+                ? 'That image host blocked automated access. Please save/upload the screenshot or paste it (Ctrl+V).'
+                : 'Unable to match this image right now. Try a clearer anime screenshot.',
+        });
+        return;
+      }
+
+      const payload: any = await traceResponse.json();
+      if (payload?.error) {
+        res.status(400).json({ error: 'Could not read this image. Please try another screenshot.' });
+        return;
+      }
+
+      const matches = normalizeTraceMoeResults(payload?.result, {
+        includeAdult,
+        maxResults: 8,
+      });
+
+      res.json({
+        matches,
+        frameCount: Number(payload?.frameCount || 0),
+        source: 'trace.moe + AniList',
+      });
+    } catch {
+      res.status(502).json({
+        error: 'Scene search timed out or failed. Please try again with a smaller screenshot.',
+      });
     }
   });
 
@@ -4813,10 +8903,192 @@ async function startServer() {
 
     if (query.length < 2) {
       if (isBrowseMode) {
+        const wantsAdultGenre =
+          includeAdult && (isAdultSearchIntent('', genre) || genre.toLowerCase() === 'ecchi');
+        const browseKey = `${mode}|${mediaType}|${origin}|${genre}|${language}|${wantsAdultGenre ? '18' : 'sfw'}`;
+        const cachedBrowse = universalBrowseCache.get(browseKey);
+        if (cachedBrowse) {
+          res.json(cachedBrowse);
+          return;
+        }
         try {
+          if (wantsAdultGenre) {
+            const wantAnimeBrowse = mediaType === 'All' || ['Anime', 'Donghua', 'Movie'].includes(mediaType);
+            const wantMangaBrowse =
+              mode === 'universal' ||
+              mediaType === 'All' ||
+              ['Manga', 'Manhwa', 'Manhua', 'Comic'].includes(mediaType);
+            const isEcchiOnly = genre.toLowerCase() === 'ecchi';
+            const [aniAdultItems, mdAdultItems, shikiAdultAnime, shikiAdultManga] = await Promise.all([
+              withSearchTimeBudget(
+                (async () => {
+                  if (isAniListCoolingDown()) return [] as MediaItem[];
+                  const aniGql = `
+                    query {
+                      Page(page: 1, perPage: 24) {
+                        media(
+                          sort: [POPULARITY_DESC, SCORE_DESC],
+                          ${isEcchiOnly ? 'isAdult: false, genre_in: ["Ecchi"]' : 'isAdult: true'}
+                        ) {
+                          id idMal type format status isAdult countryOfOrigin episodes chapters averageScore popularity seasonYear siteUrl
+                          startDate { year }
+                          title { romaji english native }
+                          synonyms genres description(asHtml: false)
+                          coverImage { large extraLarge }
+                          bannerImage
+                          trailer { id site thumbnail }
+                          studios(isMain: true) { nodes { name } }
+                        }
+                      }
+                    }
+                  `;
+                  const r = await fetch('https://graphql.anilist.co', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: JSON.stringify({ query: aniGql }),
+                    signal: AbortSignal.timeout(4500),
+                  });
+                  noteAniListStatus(r.status);
+                  if (!r.ok) return [] as MediaItem[];
+                  const j: any = await r.json();
+                  const list = Array.isArray(j?.data?.Page?.media) ? j.data.Page.media : [];
+                  return list.map(mapAniListMedia);
+                })(),
+                3000,
+                []
+              ),
+              wantMangaBrowse
+                ? withSearchTimeBudget(
+                    (async () => {
+                      const mdUrl = isEcchiOnly
+                        ? 'https://api.mangadex.org/manga?limit=20&includes[]=cover_art&includes[]=author&contentRating[]=safe&contentRating[]=suggestive&order[followedCount]=desc'
+                        : 'https://api.mangadex.org/manga?limit=20&includes[]=cover_art&includes[]=author&contentRating[]=erotica&contentRating[]=pornographic&order[followedCount]=desc';
+                      const r = await fetch(mdUrl, {
+                        headers: { Accept: 'application/json', 'User-Agent': 'soraka-tv/2.1' },
+                        signal: AbortSignal.timeout(3500),
+                      });
+                      if (!r.ok) return [] as MediaItem[];
+                      const j: any = await r.json();
+                      const list = Array.isArray(j?.data) ? j.data : [];
+                      return list.map((raw: any): MediaItem => {
+                        const attrs = raw.attributes || {};
+                        const titleObj = attrs.title || {};
+                        const title =
+                          titleObj.en || titleObj['ja-ro'] || Object.values(titleObj)[0] || 'Untitled';
+                        const origLang = String(attrs.originalLanguage || 'ja').toLowerCase();
+                        const originVal: MediaOrigin =
+                          origLang === 'ko' ? 'Korean' : origLang === 'zh' || origLang === 'zh-hk' ? 'Chinese' : origLang === 'en' ? 'English' : 'Japanese';
+                        const mType: MediaType =
+                          origLang === 'ko' ? 'Manhwa' : origLang === 'zh' || origLang === 'zh-hk' ? 'Manhua' : origLang === 'en' ? 'Comic' : 'Manga';
+                        const mdRating = String(attrs.contentRating || 'erotica').toLowerCase();
+                        const coverRel = (raw.relationships || []).find((rel: any) => rel.type === 'cover_art');
+                        const coverFile = coverRel?.attributes?.fileName;
+                        const authorRel = (raw.relationships || []).find((rel: any) => rel.type === 'author');
+                        const id = normalizeMediaId(`md-${raw.id}`);
+                        const coverUrl = coverFile
+                          ? `https://uploads.mangadex.org/covers/${raw.id}/${coverFile}.512.jpg`
+                          : `/api/artwork/${id}.svg`;
+                        const genresList: string[] = Array.isArray(attrs.tags)
+                          ? attrs.tags.map((t: any) => t?.attributes?.name?.en).filter(Boolean).slice(0, 6)
+                          : [];
+                        if (!isEcchiOnly && !genresList.some((g) => /hentai|erotica|adult/i.test(g))) {
+                          genresList.unshift(mdRating === 'pornographic' ? 'Hentai' : 'Erotica');
+                        } else if (isEcchiOnly && !genresList.some((g) => /ecchi/i.test(g))) {
+                          genresList.unshift('Ecchi');
+                        }
+                        return {
+                          id,
+                          title: String(title),
+                          nativeTitle: titleObj.ja || titleObj.ko || titleObj.zh || undefined,
+                          aliases: [],
+                          mediaType: mType,
+                          origin: originVal,
+                          year: Number(attrs.year || 2024),
+                          status: attrs.status === 'completed' ? 'Completed' : 'Ongoing',
+                          studioOrAuthor: String(authorRel?.attributes?.name || `${originVal} Creator`),
+                          rating: 8.6,
+                          ratingCount: 480,
+                          popularity: 820,
+                          genres: genresList.length > 0 ? genresList : ['Adult 18+'],
+                          synopsis: String(attrs.description?.en || 'Worldwide 18+ uncensored comic indexed via MangaDex.'),
+                          coverUrl,
+                          bannerUrl: coverUrl,
+                          audioLanguages: [],
+                          subtitleLanguages: ['English', 'Bangla'],
+                          resolutions: [],
+                          episodeCount: 0,
+                          chapterCount: Number(attrs.lastChapter || 36) || 36,
+                          sourceLabel: 'MangaDex 18+ Index',
+                          isAdult: mdRating === 'erotica' || mdRating === 'pornographic',
+                          contentRating: mdRating === 'erotica' || mdRating === 'pornographic' ? 'adult' : 'suggestive',
+                        };
+                      });
+                    })(),
+                    3000,
+                    []
+                  )
+                : Promise.resolve([]),
+              wantAnimeBrowse
+                ? withSearchTimeBudget(
+                    isEcchiOnly
+                      ? fetchShikimoriByGenre('animes', 'ecchi', 24)
+                      : queryShikimori('hentai', 'animes', true),
+                    2500,
+                    []
+                  )
+                : Promise.resolve([]),
+              wantMangaBrowse
+                ? withSearchTimeBudget(
+                    isEcchiOnly
+                      ? fetchShikimoriByGenre('mangas', 'ecchi', 24)
+                      : queryShikimori('hentai', 'mangas', true),
+                    2500,
+                    []
+                  )
+                : Promise.resolve([]),
+            ]);
+            const rawCombinedAdult = [
+              ...aniAdultItems,
+              ...mdAdultItems,
+              ...shikiAdultAnime,
+              ...shikiAdultManga,
+            ];
+            const filteredBrowsePool = isEcchiOnly
+              ? rawCombinedAdult.filter((it) => isSafeMatureCatalogItem(it))
+              : filterSearchNoiseAndDoujinshi(rawCombinedAdult, genre, true, true);
+            const combinedAdult = filterAndRankMedia(
+              filteredBrowsePool,
+              { query: '', mode, mediaType, origin, genre: 'All', language },
+              { skipTextFilter: true }
+            );
+            const seenA = new Set<string>();
+            const dedupedA: MediaItem[] = [];
+            for (const it of combinedAdult) {
+              const k = `${it.mediaType}:${cleanSankaTitle(it.title).toLowerCase()}`;
+              if (!seenA.has(k)) {
+                seenA.add(k);
+                dedupedA.push(it);
+              }
+            }
+            const payloadA: UniversalSearchPayload = {
+              mode,
+              items: dedupedA.slice(0, 48),
+              sourcesQueried: isEcchiOnly
+                ? ['MAL / Shikimori Ecchi', 'MangaDex (Safe/Suggestive)', 'AniList Ecchi']
+                : ['AniList Uncensored 18+', 'MangaDex 18+ Index', 'MAL / Shikimori 18+'],
+              adultGateSuggested: false,
+              hiddenAdultCount: 0,
+            };
+            if (dedupedA.length > 0) universalBrowseCache.set(browseKey, payloadA);
+            res.json(payloadA);
+            return;
+          }
+
           const [popAnime, popManga] = await Promise.all([
-            fetchShikimoriPopular('animes', 1, 20),
-            mode === 'universal' ? fetchShikimoriPopular('mangas', 1, 16) : Promise.resolve([]),
+            withSearchTimeBudget(fetchShikimoriPopular('animes', 1, 20), 2500, []),
+            mode === 'universal'
+              ? withSearchTimeBudget(fetchShikimoriPopular('mangas', 1, 16), 2500, [])
+              : Promise.resolve([]),
           ]);
           const combined = filterAndRankMedia(
             filterHomepageSfwItems([...popAnime, ...popManga, ...localResults]),
@@ -4831,13 +9103,17 @@ async function startServer() {
               deduped.push(it);
             }
           }
-          res.json({
+          const payload: UniversalSearchPayload = {
             mode,
             items: deduped.slice(0, 48),
             sourcesQueried: ['MAL / Shikimori Worldwide', 'soraka.tv Live Index'],
             adultGateSuggested: false,
             hiddenAdultCount: 0,
-          });
+          };
+          if (deduped.length > localResults.length) {
+            universalBrowseCache.set(browseKey, payload);
+          }
+          res.json(payload);
           return;
         } catch {
           // fall back to localResults
@@ -4853,6 +9129,13 @@ async function startServer() {
       return;
     }
 
+    const searchCacheKey = `${query.toLowerCase()}|${mode}|${mediaType}|${origin}|${genre}|${language}|${includeAdult ? '1' : '0'}`;
+    const cachedSearch = universalSearchCache.get(searchCacheKey);
+    if (cachedSearch) {
+      res.json(cachedSearch);
+      return;
+    }
+
     const adultIntent = isAdultSearchIntent(query, genre);
     const shouldQueryAdult = includeAdult;
     const sourcesQueried: string[] = [];
@@ -4862,7 +9145,7 @@ async function startServer() {
 
     try {
       // Always search both anime & English manga/manhwa sources when user types a title >= 2 chars
-      // so searching a Manhwa/Manga title in Normal mode NEVER falsely returns "Nothing found"
+      // Strict per-provider time budgets prevent any slow/hanging mirror from stalling search for 6-15s
       const wantManga =
         mode === 'universal' ||
         mediaType === 'All' ||
@@ -4870,50 +9153,67 @@ async function startServer() {
       const wantAnime =
         mediaType === 'All' || ['Anime', 'Donghua', 'Movie'].includes(mediaType);
 
+      const SCRAPER_BUDGET_MS = 2100;
+      const GLOBAL_API_BUDGET_MS = 2500;
+
+      const wantUncensoredBoostQuery =
+        shouldQueryAdult && adultIntent && !/\b(uncensored|no[\s-]*sensor)\b/i.test(query);
+
       const tasks: Array<Promise<MediaItem[]>> = [
-        wantAnime ? fetchOploverzSearch(query) : Promise.resolve([]),
-        wantAnime ? fetchSamehadakuSearch(query) : Promise.resolve([]),
-        wantAnime ? fetchSankaSearch(query) : Promise.resolve([]),
-        wantAnime ? fetchDonghuaSearch(query) : Promise.resolve([]),
-        queryAniList(query, !wantManga, shouldQueryAdult),
-        wantAnime ? queryShikimori(query, 'animes', shouldQueryAdult) : Promise.resolve([]),
-        wantManga ? queryShikimori(query, 'mangas', shouldQueryAdult) : Promise.resolve([]),
-        wantAnime ? queryKitsu(query, 'anime', shouldQueryAdult) : Promise.resolve([]),
-        wantManga ? queryKitsu(query, 'manga', shouldQueryAdult) : Promise.resolve([]),
-        wantManga ? queryWeebCentralSearch(query) : Promise.resolve([]),
-        wantManga ? queryMangaDex(query, shouldQueryAdult) : Promise.resolve([]),
-        wantManga ? queryMangaPillSearch(query) : Promise.resolve([]),
+        wantAnime ? withSearchTimeBudget(fetchOploverzSearch(query), SCRAPER_BUDGET_MS, []) : Promise.resolve([]),
+        wantAnime ? withSearchTimeBudget(fetchSamehadakuSearch(query), SCRAPER_BUDGET_MS, []) : Promise.resolve([]),
+        wantAnime ? withSearchTimeBudget(fetchSankaSearch(query), SCRAPER_BUDGET_MS, []) : Promise.resolve([]),
+        wantAnime ? withSearchTimeBudget(fetchDonghuaSearch(query), SCRAPER_BUDGET_MS, []) : Promise.resolve([]),
+        withSearchTimeBudget(queryAniList(query, !wantManga, shouldQueryAdult), GLOBAL_API_BUDGET_MS, []),
+        wantAnime ? withSearchTimeBudget(queryShikimori(query, 'animes', shouldQueryAdult), GLOBAL_API_BUDGET_MS, []) : Promise.resolve([]),
+        wantManga ? withSearchTimeBudget(queryShikimori(query, 'mangas', shouldQueryAdult), GLOBAL_API_BUDGET_MS, []) : Promise.resolve([]),
+        wantAnime ? withSearchTimeBudget(queryKitsu(query, 'anime', shouldQueryAdult), GLOBAL_API_BUDGET_MS, []) : Promise.resolve([]),
+        wantManga ? withSearchTimeBudget(queryKitsu(query, 'manga', shouldQueryAdult), GLOBAL_API_BUDGET_MS, []) : Promise.resolve([]),
+        wantManga ? withSearchTimeBudget(queryWeebCentralSearch(query), SCRAPER_BUDGET_MS, []) : Promise.resolve([]),
+        wantManga ? withSearchTimeBudget(queryMangaDex(query, shouldQueryAdult), GLOBAL_API_BUDGET_MS, []) : Promise.resolve([]),
+        wantManga ? withSearchTimeBudget(queryMangaPillSearch(query), SCRAPER_BUDGET_MS, []) : Promise.resolve([]),
+        wantUncensoredBoostQuery && wantManga
+          ? withSearchTimeBudget(queryMangaDex(`${query} uncensored`, true), GLOBAL_API_BUDGET_MS, [])
+          : Promise.resolve([]),
+        wantUncensoredBoostQuery && wantAnime
+          ? withSearchTimeBudget(queryShikimori(`${query} uncensored`, 'animes', true), GLOBAL_API_BUDGET_MS, [])
+          : Promise.resolve([]),
+        wantAnime ? withSearchTimeBudget(fetchAnimeHeavenSearch(query), SCRAPER_BUDGET_MS, []) : Promise.resolve([]),
+        wantManga ? withSearchTimeBudget(queryComickSearch(query, shouldQueryAdult), GLOBAL_API_BUDGET_MS, []) : Promise.resolve([]),
       ];
 
-      const results = await Promise.allSettled(tasks);
-      const oploverzRes = results[0]?.status === 'fulfilled' ? results[0].value : [];
-      const samehadakuRes = results[1]?.status === 'fulfilled' ? results[1].value : [];
-      const otakudesuRes = results[2]?.status === 'fulfilled' ? results[2].value : [];
-      const donghuaRes = results[3]?.status === 'fulfilled' ? results[3].value : [];
-      const aniRes = results[4]?.status === 'fulfilled' ? results[4].value : [];
-      const shikiAnimeRes = results[5]?.status === 'fulfilled' ? results[5].value : [];
-      const shikiMangaRes = results[6]?.status === 'fulfilled' ? results[6].value : [];
-      const kitsuAnimeRes = results[7]?.status === 'fulfilled' ? results[7].value : [];
-      const kitsuMangaRes = results[8]?.status === 'fulfilled' ? results[8].value : [];
-      const wcRes = results[9]?.status === 'fulfilled' ? results[9].value : [];
-      const mdRes = results[10]?.status === 'fulfilled' ? results[10].value : [];
-      const mpRes = results[11]?.status === 'fulfilled' ? results[11].value : [];
+      const results = await Promise.all(tasks);
+      const oploverzRes = results[0] || [];
+      const samehadakuRes = results[1] || [];
+      const otakudesuRes = results[2] || [];
+      const donghuaRes = results[3] || [];
+      const aniRes = results[4] || [];
+      const shikiAnimeRes = results[5] || [];
+      const shikiMangaRes = results[6] || [];
+      const kitsuAnimeRes = results[7] || [];
+      const kitsuMangaRes = results[8] || [];
+      const wcRes = results[9] || [];
+      const mdRes = [...(results[10] || []), ...(results[12] || [])];
+      const mpRes = results[11] || [];
+      if (results[13] && results[13].length > 0) {
+        shikiAnimeRes.push(...results[13]);
+      }
+      const ahRes = results[14] || [];
+      const comickRes = results[15] || [];
 
       if (!includeAdult && adultIntent) {
-        const probe = await Promise.allSettled([
-          queryShikimori(query, 'animes', true),
-          queryMangaDex(query, true),
+        const probe = await Promise.all([
+          withSearchTimeBudget(queryShikimori(query, 'animes', true), 1500, []),
+          withSearchTimeBudget(queryMangaDex(query, true), 1500, []),
         ]);
-        const adultHits = probe
-          .flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
-          .filter((it) => isAdultMediaItem(it));
+        const adultHits = probe.flat().filter((it) => isAdultMediaItem(it));
         hiddenAdultCount = Math.max(adultHits.length, 1);
       }
 
-      sankaAnimeItems.push(...oploverzRes, ...samehadakuRes, ...otakudesuRes, ...donghuaRes);
+      sankaAnimeItems.push(...ahRes, ...oploverzRes, ...samehadakuRes, ...otakudesuRes, ...donghuaRes);
 
       const referencePool = [...aniRes, ...shikiAnimeRes, ...kitsuAnimeRes];
-      if (wantAnime && referencePool.length > 0 && sankaAnimeItems.length < 3) {
+      if (wantAnime && referencePool.length > 0 && sankaAnimeItems.length === 0) {
         const romajiAliases = Array.from(
           new Set(
             referencePool
@@ -4921,20 +9221,52 @@ async function startServer() {
               .map((s) => cleanSankaTitle(s))
               .filter((s) => s.length >= 3 && s.toLowerCase() !== query.toLowerCase())
           )
-        ).slice(0, 2);
+        ).slice(0, 1);
 
         if (romajiAliases.length > 0) {
-          const aliasResults = await Promise.allSettled(
-            romajiAliases.flatMap((al) => [fetchOploverzSearch(al), fetchSamehadakuSearch(al)])
+          const aliasResults = await Promise.all(
+            romajiAliases.flatMap((al) => [
+              withSearchTimeBudget(fetchOploverzSearch(al), 1400, []),
+              withSearchTimeBudget(fetchSamehadakuSearch(al), 1400, []),
+            ])
           );
           for (const ar of aliasResults) {
-            if (ar.status === 'fulfilled') sankaAnimeItems.push(...ar.value);
+            sankaAnimeItems.push(...ar);
           }
         }
       }
 
+      // Instant in-memory cross-enrichment using already-fetched AniList/Shikimori/Kitsu metadata
+      // (avoids a slow 5-second sequential GraphQL waterfall during live user typing!)
       if (sankaAnimeItems.length > 0) {
-        sankaAnimeItems = await enrichItemsWithAniList(sankaAnimeItems);
+        if (referencePool.length > 0) {
+          sankaAnimeItems = sankaAnimeItems.map((sItem) => {
+            let bestRef: MediaItem | undefined;
+            let bestScore = 0;
+            for (const ref of referencePool) {
+              const sc = Math.max(
+                scoreTitleMatch(sItem.title, ref.title),
+                ...(ref.aliases || []).map((al) => scoreTitleMatch(sItem.title, String(al)))
+              );
+              if (sc > bestScore && sc >= 68) {
+                bestScore = sc;
+                bestRef = ref;
+              }
+            }
+            if (!bestRef) return sItem;
+            return {
+              ...sItem,
+              coverUrl: bestRef.coverUrl || sItem.coverUrl,
+              bannerUrl: bestRef.bannerUrl || sItem.bannerUrl,
+              synopsis: bestRef.synopsis || sItem.synopsis,
+              rating: bestRef.rating || sItem.rating,
+              genres: bestRef.genres.length > 0 ? bestRef.genres : sItem.genres,
+              year: bestRef.year || sItem.year,
+              malId: bestRef.malId || sItem.malId,
+              trailerYoutubeId: bestRef.trailerYoutubeId || sItem.trailerYoutubeId,
+            };
+          });
+        }
         sourcesQueried.push('soraka.tv Direct HD Mirrors');
       }
       if (aniRes.length > 0) sourcesQueried.push('AniList Worldwide');
@@ -4944,8 +9276,8 @@ async function startServer() {
       if (kitsuAnimeRes.length > 0 || kitsuMangaRes.length > 0) {
         sourcesQueried.push('Kitsu Worldwide');
       }
-      if (wcRes.length > 0 || mdRes.length > 0 || mpRes.length > 0) {
-        sourcesQueried.push('WeebCentral, MangaDex & MangaPill English HD');
+      if (wcRes.length > 0 || mdRes.length > 0 || mpRes.length > 0 || comickRes.length > 0) {
+        sourcesQueried.push('WeebCentral, ComicK, MangaDex & MangaPill English HD');
       }
 
       const attachStreamInfo = (list: MediaItem[]) =>
@@ -4984,6 +9316,7 @@ async function startServer() {
         ...attachedAni,
         ...attachedShikiAnime,
         ...attachedKitsuAnime,
+        ...comickRes,
         ...wcRes,
         ...mdRes,
         ...shikiMangaRes,
@@ -5076,19 +9409,26 @@ async function startServer() {
       const bHasStream = b.sankaAnimeId || /weebcentral/i.test(b.sourceLabel) ? 4 : 0;
       const aOfficial = !/mangadex/i.test(a.sourceLabel) ? 3 : 0;
       const bOfficial = !/mangadex/i.test(b.sourceLabel) ? 3 : 0;
-      const aScore = aMatch + aExactType + aHasStream + aOfficial;
-      const bScore = bMatch + bExactType + bHasStream + bOfficial;
+      const aUncensored = includeAdult && isUncensoredOrAdultReleaseTitle(a.title) ? 18 : 0;
+      const bUncensored = includeAdult && isUncensoredOrAdultReleaseTitle(b.title) ? 18 : 0;
+      const aScore = aMatch + aExactType + aHasStream + aOfficial + aUncensored;
+      const bScore = bMatch + bExactType + bHasStream + bOfficial + bUncensored;
       if (bScore !== aScore) return bScore - aScore;
       return (b.popularity || 0) - (a.popularity || 0);
     });
 
-    res.json({
+    const responsePayload: UniversalSearchPayload = {
       mode,
       items: merged.slice(0, 64),
       sourcesQueried: sourcesQueried.length > 0 ? sourcesQueried : ['MAL / Shikimori Worldwide'],
       adultGateSuggested: !includeAdult && (adultIntent || (hiddenAdultCount > 0 && merged.length < 4)),
       hiddenAdultCount: !includeAdult ? hiddenAdultCount : 0,
-    });
+    };
+
+    if (merged.length > 0) {
+      universalSearchCache.set(searchCacheKey, responsePayload);
+    }
+    res.json(responsePayload);
   });
 
   app.get('/api/manga/:id/chapters', async (req, res) => {
@@ -5129,10 +9469,15 @@ async function startServer() {
               signal: AbortSignal.timeout(5500),
             });
             if (!sRes.ok) continue;
-            const hits = parseWeebCentralSearchHtml(await sRes.text());
+            const hits = parseWeebCentralSearchHtml(await sRes.text()).filter(
+              (h) => includeAdult || !isDoujinshiOrFanworkItem({ title: h.title })
+            );
             const best = hits
-              .map((h) => ({ h, score: scoreCandidateAgainstVariants(titleVariants, [h.title]) }))
-              .filter((x) => x.score >= 55)
+              .map((h) => ({
+                h,
+                score: scoreCandidateAgainstVariants(titleVariants, [h.title], { includeAdult }),
+              }))
+              .filter((x) => x.score >= 64)
               .sort((a, b) => b.score - a.score)[0];
             if (best?.h?.seriesId) {
               seriesId = best.h.seriesId;
@@ -5167,10 +9512,15 @@ async function startServer() {
             }
           );
           if (!sRes.ok) continue;
-          const hits = parseMangaPillSearchHtml(await sRes.text());
+          const hits = parseMangaPillSearchHtml(await sRes.text()).filter(
+            (h) => includeAdult || !isDoujinshiOrFanworkItem({ title: h.title })
+          );
           const best = hits
-            .map((h) => ({ h, score: scoreCandidateAgainstVariants(titleVariants, [h.title]) }))
-            .filter((x) => x.score >= 58)
+            .map((h) => ({
+              h,
+              score: scoreCandidateAgainstVariants(titleVariants, [h.title], { includeAdult }),
+            }))
+            .filter((x) => x.score >= 66)
             .sort((a, b) => b.score - a.score)[0];
           if (!best?.h?.mangaPath) continue;
           const mRes = await fetch(`https://mangapill.com${best.h.mangaPath}`, {
@@ -5200,13 +9550,15 @@ async function startServer() {
           );
           if (!sRes.ok) continue;
           const html = await sRes.text();
-          // If MangaKatana redirected straight to a series page, parse chapters immediately
-          const directChs = parseMangaKatanaChapterListHtml(html, normalizeMediaId(sq));
-          if (directChs.length > 0) return directChs;
-          const hits = parseMangaKatanaSearchHtml(html);
+          const hits = parseMangaKatanaSearchHtml(html).filter(
+            (h) => includeAdult || !isDoujinshiOrFanworkItem({ title: h.title })
+          );
           const best = hits
-            .map((h) => ({ h, score: scoreCandidateAgainstVariants(titleVariants, [h.title]) }))
-            .filter((x) => x.score >= 58)
+            .map((h) => ({
+              h,
+              score: scoreCandidateAgainstVariants(titleVariants, [h.title], { includeAdult }),
+            }))
+            .filter((x) => x.score >= 66)
             .sort((a, b) => b.score - a.score)[0];
           if (!best?.h?.url) continue;
           const mRes = await fetch(best.h.url, {
@@ -5234,7 +9586,12 @@ async function startServer() {
             const lookupRes = await fetch(
               `https://api.mangadex.org/manga?title=${encodeURIComponent(sq)}&limit=6&${ratingQuery}`,
               {
-                headers: { Accept: 'application/json', 'User-Agent': 'soraka-tv/2.0' },
+                headers: {
+                  Accept: 'application/json',
+                  'User-Agent': BROWSER_UA,
+                  Origin: 'https://mangadex.org',
+                  Referer: 'https://mangadex.org/',
+                },
                 signal: AbortSignal.timeout(4500),
               }
             );
@@ -5252,9 +9609,12 @@ async function startServer() {
                     ...Object.values(tObj).map(String),
                     ...altArr,
                   ].filter(Boolean);
-                  return { h, score: scoreCandidateAgainstVariants(titleVariants, candTitles) };
+                  return {
+                    h,
+                    score: scoreCandidateAgainstVariants(titleVariants, candTitles, { includeAdult }),
+                  };
                 })
-                .filter((x) => x.score >= 55)
+                .filter((x) => x.score >= 64)
                 .sort((a, b) => b.score - a.score);
               if (scored[0]?.h?.id) {
                 mangaDexUuid = String(scored[0].h.id);
@@ -5269,7 +9629,12 @@ async function startServer() {
         for (const offset of [0, 100, 200]) {
           const url = `https://api.mangadex.org/manga/${encodeURIComponent(mangaDexUuid)}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=100&offset=${offset}`;
           const response = await fetch(url, {
-            headers: { Accept: 'application/json', 'User-Agent': 'soraka-tv/2.0' },
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': BROWSER_UA,
+              Origin: 'https://mangadex.org',
+              Referer: 'https://mangadex.org/',
+            },
             signal: AbortSignal.timeout(4500),
           });
           if (!response.ok) break;
@@ -5364,22 +9729,80 @@ async function startServer() {
       }
     };
 
-    // Prioritize 100% English Full-HD sources (WeebCentral -> MangaDex Original -> MangaPill -> MangaKatana) first!
-    const [wcChapters, mdChapters, mpChapters] = await Promise.all([
+    const loadComickChapters = async () => {
+      try {
+        let slug = id.startsWith('ck-') ? id.slice(3).replace(/[^a-zA-Z0-9_-]/g, '') : '';
+        if (!slug && searchQueries.length > 0) {
+          for (const sq of searchQueries.slice(0, 3)) {
+            const sRes = await fetch(
+              `https://comick.live/api/search?q=${encodeURIComponent(sq)}&limit=10`,
+              {
+                headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+                signal: AbortSignal.timeout(4500),
+              }
+            );
+            if (!sRes.ok) continue;
+            const sj: any = await sRes.json();
+            const rows: any[] = Array.isArray(sj?.data) ? sj.data : Array.isArray(sj) ? sj : [];
+            const best = rows
+              .filter((r) => !isExplicitComickEntry(r))
+              .map((r) => ({
+                r,
+                score: scoreCandidateAgainstVariants(titleVariants, [String(r?.title || '')], { includeAdult }),
+              }))
+              .filter((x) => x.score >= 62)
+              .sort((a, b) => b.score - a.score)[0];
+            if (best?.r?.slug) {
+              slug = String(best.r.slug);
+              break;
+            }
+          }
+        }
+        if (!slug) return [];
+        const chRes = await fetch(
+          `https://comick.live/api/comics/${encodeURIComponent(slug)}/chapter-list?lang=en&limit=500`,
+          {
+            headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+            signal: AbortSignal.timeout(6000),
+          }
+        );
+        if (!chRes.ok) return [];
+        const chJson: any = await chRes.json();
+        const rawList: any[] = Array.isArray(chJson?.data)
+          ? chJson.data
+          : Array.isArray(chJson?.chapters)
+            ? chJson.chapters
+            : Array.isArray(chJson)
+              ? chJson
+              : [];
+        return mapComickChapterList(rawList, id, slug);
+      } catch {
+        return [];
+      }
+    };
+
+    // Prioritize 100% English Full-HD sources (WeebCentral -> ComicK -> MangaDex Original -> MangaPill -> MangaKatana) first!
+    const [wcChapters, ckChapters, mdChapters, mpChapters] = await Promise.all([
       loadWeebCentralChapters(),
+      loadComickChapters(),
       loadMangaDexChapters(),
       loadMangaPillChapters(),
     ]);
 
     const mkChapters =
-      requestedSource === 'mangakatana' || (wcChapters.length === 0 && mdChapters.length === 0 && mpChapters.length === 0)
+      requestedSource === 'mangakatana' ||
+      (wcChapters.length === 0 && ckChapters.length === 0 && mdChapters.length === 0 && mpChapters.length === 0)
         ? await loadMangaKatanaChapters()
         : [];
 
-    // Only touch non-English Komiku if explicitly requested OR all 4 English HD sources have 0 chapters
+    // Only touch non-English Komiku if explicitly requested OR all 5 English HD sources have 0 chapters
     const komikuChapters =
       requestedSource === 'komiku' ||
-      (wcChapters.length === 0 && mdChapters.length === 0 && mpChapters.length === 0 && mkChapters.length === 0)
+      (wcChapters.length === 0 &&
+        ckChapters.length === 0 &&
+        mdChapters.length === 0 &&
+        mpChapters.length === 0 &&
+        mkChapters.length === 0)
         ? await loadKomikuChapters()
         : [];
 
@@ -5398,6 +9821,7 @@ async function startServer() {
 
     const availableSources = [
       { id: 'weebcentral', label: 'English HD (WeebCentral)', available: wcChapters.length > 0 },
+      { id: 'comick', label: 'English HD (ComicK)', available: ckChapters.length > 0 },
       { id: 'mangadex', label: 'English Original HD (MangaDex)', available: mdChapters.length > 0 },
       { id: 'mangapill', label: 'English HD (MangaPill)', available: mpChapters.length > 0 },
       ...(mkChapters.length > 0
@@ -5408,9 +9832,17 @@ async function startServer() {
         : []),
     ];
 
+    if (requestedSource === 'comick' && ckChapters.length > 0) {
+      res.json({
+        chapters: mergePlayableChapters(ckChapters, wcChapters, mdChapters, mpChapters, mkChapters),
+        activeSource: 'comick',
+        availableSources,
+      });
+      return;
+    }
     if (requestedSource === 'mangadex' && mdChapters.length > 0) {
       res.json({
-        chapters: mergePlayableChapters(mdChapters, wcChapters, mpChapters, mkChapters),
+        chapters: mergePlayableChapters(mdChapters, wcChapters, ckChapters, mpChapters, mkChapters),
         activeSource: 'mangadex',
         availableSources,
       });
@@ -5418,7 +9850,7 @@ async function startServer() {
     }
     if (requestedSource === 'weebcentral' && wcChapters.length > 0) {
       res.json({
-        chapters: mergePlayableChapters(wcChapters, mdChapters, mpChapters, mkChapters),
+        chapters: mergePlayableChapters(wcChapters, ckChapters, mdChapters, mpChapters, mkChapters),
         activeSource: 'weebcentral',
         availableSources,
       });
@@ -5426,7 +9858,7 @@ async function startServer() {
     }
     if (requestedSource === 'mangapill' && mpChapters.length > 0) {
       res.json({
-        chapters: mergePlayableChapters(mpChapters, wcChapters, mdChapters, mkChapters),
+        chapters: mergePlayableChapters(mpChapters, wcChapters, ckChapters, mdChapters, mkChapters),
         activeSource: 'mangapill',
         availableSources,
       });
@@ -5434,7 +9866,7 @@ async function startServer() {
     }
     if (requestedSource === 'mangakatana' && mkChapters.length > 0) {
       res.json({
-        chapters: mergePlayableChapters(mkChapters, wcChapters, mdChapters, mpChapters),
+        chapters: mergePlayableChapters(mkChapters, wcChapters, ckChapters, mdChapters, mpChapters),
         activeSource: 'mangakatana',
         availableSources,
       });
@@ -5442,34 +9874,38 @@ async function startServer() {
     }
     if (requestedSource === 'komiku' && komikuChapters.length > 0) {
       res.json({
-        chapters: mergePlayableChapters(komikuChapters, wcChapters, mdChapters, mpChapters, mkChapters),
+        chapters: mergePlayableChapters(komikuChapters, wcChapters, ckChapters, mdChapters, mpChapters, mkChapters),
         activeSource: 'komiku',
         availableSources,
       });
       return;
     }
 
-    if (wcChapters.length > 0 || mdChapters.length > 0 || mpChapters.length > 0 || mkChapters.length > 0) {
-      // Strictly keep English HD chapters ahead of everything else; choose the fullest English HD primary source
-      const primaryIsWc = wcChapters.length >= mdChapters.length && wcChapters.length > 0;
-      const primaryIsMd = !primaryIsWc && mdChapters.length > 0;
-      const primaryIsMp = !primaryIsWc && !primaryIsMd && mpChapters.length > 0;
+    if (wcChapters.length > 0 || ckChapters.length > 0 || mdChapters.length > 0 || mpChapters.length > 0 || mkChapters.length > 0) {
+      const primaryIsWc = wcChapters.length >= Math.max(ckChapters.length, mdChapters.length) && wcChapters.length > 0;
+      const primaryIsCk = !primaryIsWc && ckChapters.length >= mdChapters.length && ckChapters.length > 0;
+      const primaryIsMd = !primaryIsWc && !primaryIsCk && mdChapters.length > 0;
+      const primaryIsMp = !primaryIsWc && !primaryIsCk && !primaryIsMd && mpChapters.length > 0;
       const merged = primaryIsWc
-        ? mergePlayableChapters(wcChapters, mdChapters, mpChapters, mkChapters)
-        : primaryIsMd
-          ? mergePlayableChapters(mdChapters, wcChapters, mpChapters, mkChapters)
-          : primaryIsMp
-            ? mergePlayableChapters(mpChapters, wcChapters, mdChapters, mkChapters)
-            : mergePlayableChapters(mkChapters, wcChapters, mdChapters, mpChapters);
+        ? mergePlayableChapters(wcChapters, ckChapters, mdChapters, mpChapters, mkChapters)
+        : primaryIsCk
+          ? mergePlayableChapters(ckChapters, wcChapters, mdChapters, mpChapters, mkChapters)
+          : primaryIsMd
+            ? mergePlayableChapters(mdChapters, wcChapters, ckChapters, mpChapters, mkChapters)
+            : primaryIsMp
+              ? mergePlayableChapters(mpChapters, wcChapters, ckChapters, mdChapters, mkChapters)
+              : mergePlayableChapters(mkChapters, wcChapters, ckChapters, mdChapters, mpChapters);
       res.json({
         chapters: merged,
         activeSource: primaryIsWc
           ? 'weebcentral'
-          : primaryIsMd
-            ? 'mangadex'
-            : primaryIsMp
-              ? 'mangapill'
-              : 'mangakatana',
+          : primaryIsCk
+            ? 'comick'
+            : primaryIsMd
+              ? 'mangadex'
+              : primaryIsMp
+                ? 'mangapill'
+                : 'mangakatana',
         availableSources,
       });
       return;
@@ -5499,7 +9935,7 @@ async function startServer() {
     const externalChapterId =
       typeof req.query.externalChapterId === 'string' && req.query.externalChapterId.trim()
         ? req.query.externalChapterId.trim()
-        : /^(wc:|mp:|mk:|komiku:)/i.test(rawParamId)
+        : /^(wc:|mp:|mk:|ck:|komiku:)/i.test(rawParamId)
           ? rawParamId
           : '';
 
@@ -5577,7 +10013,12 @@ async function startServer() {
         const atHomeRes = await fetch(
           `https://api.mangadex.org/at-home/server/${mdChapterId}`,
           {
-            headers: { Accept: 'application/json', 'User-Agent': 'soraka-tv/2.0' },
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': BROWSER_UA,
+              Origin: 'https://mangadex.org',
+              Referer: 'https://mangadex.org/',
+            },
             signal: AbortSignal.timeout(5500),
           }
         );
@@ -5613,6 +10054,77 @@ async function startServer() {
       if (wcPages.length > 0) {
         res.json({ pages: wcPages, source: 'weebcentral' });
         return;
+      }
+    }
+
+    if (externalChapterId.startsWith('ck:') || /^ck-[a-z0-9_-]+-ck-\d+(?:\.\d+)?$/i.test(rawParamId)) {
+      let ckSlug = '';
+      let ckHid = '';
+      let ckChap = String(chapterNum);
+
+      if (externalChapterId.startsWith('ck:')) {
+        const parts = externalChapterId.split(':');
+        ckSlug = String(parts[1] || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        ckHid = String(parts[2] || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        ckChap = String(parts[3] || chapterNum).replace(/[^0-9.]/g, '') || String(chapterNum);
+      } else {
+        const paramM = rawParamId.match(/^ck-([a-z0-9_-]+)-ck-(\d+(?:\.\d+)?)$/i);
+        if (paramM) {
+          ckSlug = paramM[1];
+          ckChap = paramM[2];
+          try {
+            const listRes = await fetch(
+              `https://comick.live/api/comics/${encodeURIComponent(ckSlug)}/chapter-list?lang=en&limit=500`,
+              {
+                headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+                signal: AbortSignal.timeout(5500),
+              }
+            );
+            if (listRes.ok) {
+              const lJson: any = await listRes.json();
+              const rows: any[] = Array.isArray(lJson?.data)
+                ? lJson.data
+                : Array.isArray(lJson?.chapters)
+                  ? lJson.chapters
+                  : Array.isArray(lJson)
+                    ? lJson
+                    : [];
+              const mapped = mapComickChapterList(rows, `ck-${ckSlug}`, ckSlug);
+              const found = mapped.find((c) => Number(c.number) === Number(ckChap));
+              if (found?.externalChapterId) {
+                ckHid = String(found.externalChapterId.split(':')[2] || '');
+              }
+            }
+          } catch {
+            // fall through
+          }
+        }
+      }
+
+      if (ckSlug && ckHid) {
+        try {
+          const readerUrl = `https://comick.live/comic/${encodeURIComponent(ckSlug)}/${encodeURIComponent(ckHid)}-chapter-${encodeURIComponent(ckChap)}-en`;
+          const ckRes = await fetch(readerUrl, {
+            headers: {
+              'User-Agent': BROWSER_UA,
+              Accept: 'text/html,application/json',
+              Referer: `https://comick.live/comic/${encodeURIComponent(ckSlug)}`,
+            },
+            signal: AbortSignal.timeout(6500),
+          });
+          if (ckRes.ok) {
+            const imgs = extractComickImageUrls(await ckRes.text());
+            if (imgs.length > 0) {
+              res.json({
+                pages: imgs.slice(0, 140).map((u) => buildProxyImageUrl(u)),
+                source: 'comick',
+              });
+              return;
+            }
+          }
+        } catch {
+          // fall through cleanly
+        }
       }
     }
 
@@ -5682,7 +10194,7 @@ async function startServer() {
       }
     }
 
-    // Dynamic English HD recovery by title + official aliases + chapter number whenever externalChapterId was omitted or failed
+    // Dynamic English HD recovery by title + official aliases + chapter number across WeebCentral, ComicK, MangaPill & MangaKatana
     if (titleHint) {
       try {
         const aliasList = String(req.query.aliases || '')
@@ -5690,33 +10202,177 @@ async function startServer() {
           .map((a) => a.trim())
           .filter(Boolean);
         const variants = await resolveOfficialTitleVariants(titleHint, aliasList, 'manga');
-        for (const sq of variants.slice(0, 3)) {
-          const wcSearch = await fetch(
-            `https://weebcentral.com/search/data?text=${encodeURIComponent(sq)}&sort=Best+Match&order=Descending&official=Any&anime=Any&adult=Any&display_mode=Full+Display`,
-            { headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' }, signal: AbortSignal.timeout(5000) }
-          );
-          if (!wcSearch.ok) continue;
-          const hits = parseWeebCentralSearchHtml(await wcSearch.text());
-          const best = hits
-            .map((h) => ({ h, score: scoreCandidateAgainstVariants(variants, [h.title]) }))
-            .filter((x) => x.score >= 55)
-            .sort((a, b) => b.score - a.score)[0];
-          if (best?.h?.seriesId) {
-            const chRes = await fetch(
-              `https://weebcentral.com/series/${encodeURIComponent(best.h.seriesId)}/full-chapter-list`,
-              { headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' }, signal: AbortSignal.timeout(5500) }
+
+        // 1. WeebCentral recovery
+        for (const sq of variants.slice(0, 2)) {
+          try {
+            const wcSearch = await fetch(
+              `https://weebcentral.com/search/data?text=${encodeURIComponent(sq)}&sort=Best+Match&order=Descending&official=Any&anime=Any&adult=Any&display_mode=Full+Display`,
+              { headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' }, signal: AbortSignal.timeout(4500) }
             );
-            if (chRes.ok) {
-              const chs = parseWeebCentralChapterListHtml(await chRes.text(), best.h.seriesId);
-              const matched = chs.find((c) => c.number === chapterNum) || chs[Math.max(0, chapterNum - 1)] || chs[0];
-              if (matched?.externalChapterId?.startsWith('wc:')) {
-                const pages = await fetchWeebCentralPages(matched.externalChapterId.slice(3));
-                if (pages.length > 0) {
-                  res.json({ pages, source: 'weebcentral' });
+            if (!wcSearch.ok) continue;
+            const hits = parseWeebCentralSearchHtml(await wcSearch.text()).filter(
+              (h) => !isDoujinshiOrFanworkItem({ title: h.title })
+            );
+            const best = hits
+              .map((h) => ({ h, score: scoreCandidateAgainstVariants(variants, [h.title]) }))
+              .filter((x) => x.score >= 64)
+              .sort((a, b) => b.score - a.score)[0];
+            if (best?.h?.seriesId) {
+              const chRes = await fetch(
+                `https://weebcentral.com/series/${encodeURIComponent(best.h.seriesId)}/full-chapter-list`,
+                { headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' }, signal: AbortSignal.timeout(5000) }
+              );
+              if (chRes.ok) {
+                const chs = parseWeebCentralChapterListHtml(await chRes.text(), best.h.seriesId);
+                const matched = chs.find((c) => Number(c.number) === chapterNum) || chs[Math.max(0, chapterNum - 1)] || chs[0];
+                if (matched?.externalChapterId?.startsWith('wc:')) {
+                  const pages = await fetchWeebCentralPages(matched.externalChapterId.slice(3));
+                  if (pages.length > 0) {
+                    res.json({ pages, source: 'weebcentral' });
+                    return;
+                  }
+                }
+              }
+            }
+          } catch {
+            // try next variant
+          }
+        }
+
+        // 2. ComicK English HD recovery
+        for (const sq of variants.slice(0, 2)) {
+          try {
+            const sRes = await fetch(
+              `https://comick.live/api/search?q=${encodeURIComponent(sq)}&limit=8`,
+              { headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' }, signal: AbortSignal.timeout(4500) }
+            );
+            if (!sRes.ok) continue;
+            const sj: any = await sRes.json();
+            const rows: any[] = Array.isArray(sj?.data) ? sj.data : Array.isArray(sj) ? sj : [];
+            const best = rows
+              .filter((r) => !isExplicitComickEntry(r))
+              .map((r) => ({ r, score: scoreCandidateAgainstVariants(variants, [String(r?.title || '')]) }))
+              .filter((x) => x.score >= 62)
+              .sort((a, b) => b.score - a.score)[0];
+            const ckSlug = best?.r?.slug ? String(best.r.slug) : '';
+            if (!ckSlug) continue;
+            const listRes = await fetch(
+              `https://comick.live/api/comics/${encodeURIComponent(ckSlug)}/chapter-list?lang=en&limit=500`,
+              { headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' }, signal: AbortSignal.timeout(5000) }
+            );
+            if (!listRes.ok) continue;
+            const lJson: any = await listRes.json();
+            const chRows: any[] = Array.isArray(lJson?.data) ? lJson.data : Array.isArray(lJson?.chapters) ? lJson.chapters : Array.isArray(lJson) ? lJson : [];
+            const mapped = mapComickChapterList(chRows, `ck-${ckSlug}`, ckSlug);
+            const matched = mapped.find((c) => Number(c.number) === chapterNum) || mapped[Math.max(0, chapterNum - 1)] || mapped[0];
+            const ckHid = matched?.externalChapterId ? String(matched.externalChapterId.split(':')[2] || '') : '';
+            const ckChap = matched?.externalChapterId ? String(matched.externalChapterId.split(':')[3] || chapterNum) : String(chapterNum);
+            if (ckHid) {
+              const rRes = await fetch(
+                `https://comick.live/comic/${encodeURIComponent(ckSlug)}/${encodeURIComponent(ckHid)}-chapter-${encodeURIComponent(ckChap)}-en`,
+                {
+                  headers: {
+                    'User-Agent': BROWSER_UA,
+                    Accept: 'text/html,application/json',
+                    Referer: `https://comick.live/comic/${encodeURIComponent(ckSlug)}`,
+                  },
+                  signal: AbortSignal.timeout(6000),
+                }
+              );
+              if (rRes.ok) {
+                const imgs = extractComickImageUrls(await rRes.text());
+                if (imgs.length > 0) {
+                  res.json({ pages: imgs.slice(0, 140).map((u) => buildProxyImageUrl(u)), source: 'comick' });
                   return;
                 }
               }
             }
+          } catch {
+            // try next mirror
+          }
+        }
+
+        // 3. MangaPill English HD recovery
+        for (const sq of variants.slice(0, 2)) {
+          try {
+            const mpSearch = await fetch(
+              `https://mangapill.com/search?q=${encodeURIComponent(sq)}`,
+              { headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' }, signal: AbortSignal.timeout(4500) }
+            );
+            if (!mpSearch.ok) continue;
+            const hits = parseMangaPillSearchHtml(await mpSearch.text()).filter(
+              (h) => !isDoujinshiOrFanworkItem({ title: h.title })
+            );
+            const best = hits
+              .map((h) => ({ h, score: scoreCandidateAgainstVariants(variants, [h.title]) }))
+              .filter((x) => x.score >= 64)
+              .sort((a, b) => b.score - a.score)[0];
+            if (best?.h?.mangaPath) {
+              const mRes = await fetch(`https://mangapill.com${best.h.mangaPath}`, {
+                headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' },
+                signal: AbortSignal.timeout(5000),
+              });
+              if (mRes.ok) {
+                const chs = parseMangaPillChapterListHtml(await mRes.text(), best.h.slug);
+                const matched = chs.find((c) => Number(c.number) === chapterNum) || chs[Math.max(0, chapterNum - 1)] || chs[0];
+                if (matched?.externalChapterId?.startsWith('mp:')) {
+                  const mpPages = await fetchMangaPillPages(matched.externalChapterId.slice(3));
+                  if (mpPages.length > 0) {
+                    res.json({ pages: mpPages, source: 'mangapill' });
+                    return;
+                  }
+                }
+              }
+            }
+          } catch {
+            // try next mirror
+          }
+        }
+
+        // 4. MangaKatana English HD recovery
+        for (const sq of variants.slice(0, 2)) {
+          try {
+            const mkSearch = await fetch(
+              `https://mangakatana.com/?search=${encodeURIComponent(sq)}&search_by=book_name`,
+              { headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' }, signal: AbortSignal.timeout(4500) }
+            );
+            if (!mkSearch.ok) continue;
+            const hits = parseMangaKatanaSearchHtml(await mkSearch.text()).filter(
+              (h) => !isDoujinshiOrFanworkItem({ title: h.title })
+            );
+            const best = hits
+              .map((h) => ({ h, score: scoreCandidateAgainstVariants(variants, [h.title]) }))
+              .filter((x) => x.score >= 64)
+              .sort((a, b) => b.score - a.score)[0];
+            if (best?.h?.url) {
+              const mRes = await fetch(best.h.url, {
+                headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' },
+                signal: AbortSignal.timeout(5000),
+              });
+              if (mRes.ok) {
+                const chs = parseMangaKatanaChapterListHtml(await mRes.text(), best.h.slug);
+                const matched = chs.find((c) => Number(c.number) === chapterNum) || chs[Math.max(0, chapterNum - 1)] || chs[0];
+                if (matched?.externalChapterId?.startsWith('mk:')) {
+                  const mkRel = matched.externalChapterId.slice(3).replace(/^\/+/, '');
+                  const chRes = await fetch(`https://mangakatana.com/${mkRel}`, {
+                    headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html', Referer: 'https://mangakatana.com/' },
+                    signal: AbortSignal.timeout(5500),
+                  });
+                  if (chRes.ok) {
+                    const mkPages = parseMangaKatanaChapterImagesHtml(await chRes.text())
+                      .slice(0, 140)
+                      .map((u) => buildProxyImageUrl(u));
+                    if (mkPages.length > 0) {
+                      res.json({ pages: mkPages, source: 'mangakatana' });
+                      return;
+                    }
+                  }
+                }
+              }
+            }
+          } catch {
+            // continue to Komiku backup below
           }
         }
       } catch {
@@ -5736,8 +10392,10 @@ async function startServer() {
           const hits: any[] = Array.isArray(kj?.data) ? kj.data : [];
           const bestHit =
             hits
+              .filter((h) => !isDoujinshiOrFanworkItem({ title: String(h.title || '') }))
               .map((h) => ({ h, score: scoreTitleMatch(titleHint, String(h.title || '')) }))
-              .sort((a, b) => b.score - a.score)[0]?.h || hits[0];
+              .filter((x) => x.score >= 64)
+              .sort((a, b) => b.score - a.score)[0]?.h || null;
           if (bestHit?.slug) {
             const kd = await fetch(`${SANKA_API_BASE}/comic/comic/${encodeURIComponent(bestHit.slug)}`, {
               signal: AbortSignal.timeout(6500),
@@ -5874,7 +10532,10 @@ async function startServer() {
     res.json({ manga: linked });
   });
 
-  // Live Cross-Device & Smart TV Cast Room API (Anime & Manga sync)
+  // Real-Time 6-Digit Pairing Code & WebSocket TV Cast Ecosystem
+  const castService = registerCastService(app);
+
+  // Live Cross-Device & Smart TV Cast Room API (Legacy Anime & Manga room sync preserved)
   const castSessions = new Map<string, { expiresAt: number; state: CastSessionState }>();
 
   const pruneExpiredCasts = () => {
@@ -6328,6 +10989,9 @@ async function startServer() {
   httpServer.on('upgrade', (request, socket, head) => {
     try {
       const reqUrl = new URL(request.url || '/', `http://localhost:${PORT}`);
+      if (reqUrl.pathname === '/ws/cast') {
+        if (castService.handleUpgrade(request, socket, head)) return;
+      }
       if (reqUrl.pathname === '/ws/watch-party') {
         watchPartyWss.handleUpgrade(request, socket, head, (ws) => {
           watchPartyWss.emit('connection', ws, reqUrl);
@@ -6592,7 +11256,7 @@ async function startServer() {
         }
       }
 
-      // If AniList rate-limited (429) or returned empty, seamlessly fall back to Shikimori SFW Popular worldwide catalog!
+      // If AniList rate-limited (429) or returned empty, seamlessly fall back to Shikimori -> Jikan -> Built-in Seed Catalog!
       if (merged.length < 6) {
         const shikiFallback = await fetchShikimoriPopular(
           feedType === 'MANGA' ? 'mangas' : 'animes',
@@ -6600,6 +11264,18 @@ async function startServer() {
           24
         );
         for (const mapped of shikiFallback) {
+          if (isAdultMediaItem(mapped)) continue;
+          const key = mapped.title.toLowerCase();
+          if (!seenTitles.has(key)) {
+            seenTitles.add(key);
+            merged.push(mapped);
+          }
+        }
+      }
+
+      if (merged.length < 6) {
+        const jikanFallback = await fetchJikanTop(feedType === 'MANGA' ? 'manga' : 'anime', page);
+        for (const mapped of jikanFallback) {
           if (isAdultMediaItem(mapped)) continue;
           const key = mapped.title.toLowerCase();
           if (!seenTitles.has(key)) {
@@ -6636,9 +11312,28 @@ async function startServer() {
         }
       }
 
+      if (merged.length === 0 && page === 1) {
+        const seedPool =
+          feedType === 'MANGA'
+            ? SEED_MANGA_ITEMS
+            : [...SEED_ONGOING_ANIME, ...SEED_COMPLETED_ANIME];
+        for (const mapped of seedPool) {
+          const key = mapped.title.toLowerCase();
+          if (!seenTitles.has(key)) {
+            seenTitles.add(key);
+            merged.push(mapped);
+          }
+        }
+      }
+
       items = merged;
     } catch {
-      // keep resilient empty array with retryable page
+      if (page === 1) {
+        items =
+          feedType === 'MANGA'
+            ? SEED_MANGA_ITEMS
+            : [...SEED_ONGOING_ANIME, ...SEED_COMPLETED_ANIME];
+      }
     }
 
     res.json({
@@ -6657,12 +11352,17 @@ async function startServer() {
   const ADMIN_STATE_FILE = path.resolve(__dirname, '.soraka-admin-state.json');
 
   interface ManagedUserRecord {
+    uid?: string;
     email: string;
     displayName: string;
+    photoUrl?: string;
+    provider?: 'google' | 'email' | 'android_google' | 'local_email' | 'admin_added';
+    platform?: 'web' | 'mobile_web' | 'android_apk';
     tier: 'free' | 'vip' | 'ultimate';
     status: 'active' | 'whitelisted' | 'blocked' | 'banned';
     role: 'super_admin' | 'admin' | 'moderator' | 'staff' | 'member';
     lastSeenMs: number;
+    createdAtMs?: number;
     note?: string;
   }
 
@@ -6688,6 +11388,22 @@ async function startServer() {
     adConfig: AdNetworkConfig;
     adStats: AdStatsSummary;
     customizations: Record<string, UserCustomizationState>;
+    catalogOverrides: Record<string, AdminCatalogOverride>;
+    broadcastNotifications: Array<{
+      id: string;
+      title: string;
+      body: string;
+      category: 'broadcast' | 'live_release' | 'continue_watching' | 'trending_pick';
+      mediaId?: string;
+      mediaTitle?: string;
+      episodeNumber?: number;
+      chapterNumber?: number;
+      deepLink: string;
+      imageUrl?: string;
+      targetLang: 'all' | 'en' | 'bn';
+      createdAtMs: number;
+      createdBy: string;
+    }>;
   } = {
     users: {
       [SUPER_ADMIN_EMAIL]: {
@@ -6718,6 +11434,8 @@ async function startServer() {
       lastUpdatedMs: Date.now(),
     },
     customizations: {},
+    catalogOverrides: {},
+    broadcastNotifications: [],
   };
 
   try {
@@ -6745,6 +11463,26 @@ async function startServer() {
           adminStore.customizations[k] = sanitizeCustomizationState(v);
         }
       }
+      if (raw?.catalogOverrides && typeof raw.catalogOverrides === 'object') {
+        for (const [k, v] of Object.entries(raw.catalogOverrides)) {
+          const clean = sanitizeAdminCatalogOverride(v as Partial<AdminCatalogOverride>);
+          if (clean) adminStore.catalogOverrides[k] = clean;
+        }
+      }
+      if (Array.isArray(raw?.broadcastNotifications)) {
+        adminStore.broadcastNotifications = raw.broadcastNotifications
+          .slice(0, 40)
+          .filter(
+            (n: unknown): n is (typeof adminStore.broadcastNotifications)[number] =>
+              Boolean(
+                n &&
+                  typeof n === 'object' &&
+                  typeof (n as { id?: unknown }).id === 'string' &&
+                  typeof (n as { title?: unknown }).title === 'string' &&
+                  typeof (n as { body?: unknown }).body === 'string'
+              )
+          );
+      }
     }
   } catch {
     // Use initial store if unreadable
@@ -6758,24 +11496,77 @@ async function startServer() {
     }
   };
 
-  const ensureManagedUser = (rawEmail: string, displayName?: string): ManagedUserRecord | null => {
+  const normalizeServerProvider = (
+    raw?: unknown
+  ): ManagedUserRecord['provider'] | undefined => {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (
+      clean === 'google' ||
+      clean === 'email' ||
+      clean === 'android_google' ||
+      clean === 'local_email' ||
+      clean === 'admin_added'
+    ) {
+      return clean;
+    }
+    return undefined;
+  };
+
+  const normalizeServerPlatform = (
+    raw?: unknown
+  ): ManagedUserRecord['platform'] | undefined => {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (clean === 'web' || clean === 'mobile_web' || clean === 'android_apk') {
+      return clean;
+    }
+    return undefined;
+  };
+
+  const ensureManagedUser = (
+    rawEmail: string,
+    displayName?: string,
+    meta?: {
+      uid?: string;
+      photoUrl?: string;
+      provider?: ManagedUserRecord['provider'];
+      platform?: ManagedUserRecord['platform'];
+    }
+  ): ManagedUserRecord | null => {
     const email = String(rawEmail || '').trim().toLowerCase();
     if (!email || !email.includes('@')) return null;
     const isSuper = isServerSuperAdmin(email);
+    const now = Date.now();
     if (!adminStore.users[email]) {
       adminStore.users[email] = {
+        ...(meta?.uid ? { uid: String(meta.uid).slice(0, 128) } : {}),
         email,
-        displayName: String(displayName || email.split('@')[0]).slice(0, 60),
+        displayName: String(displayName || email.split('@')[0]).slice(0, 80),
+        ...(meta?.photoUrl ? { photoUrl: String(meta.photoUrl).slice(0, 500) } : {}),
+        ...(meta?.provider ? { provider: meta.provider } : {}),
+        ...(meta?.platform ? { platform: meta.platform } : {}),
         tier: isSuper ? 'ultimate' : 'free',
         status: isSuper ? 'whitelisted' : 'active',
         role: isSuper ? 'super_admin' : 'member',
-        lastSeenMs: Date.now(),
+        lastSeenMs: now,
+        createdAtMs: now,
       };
       persistAdminStore();
     } else {
-      adminStore.users[email].lastSeenMs = Date.now();
+      adminStore.users[email].lastSeenMs = now;
       if (displayName) {
-        adminStore.users[email].displayName = String(displayName).slice(0, 60);
+        adminStore.users[email].displayName = String(displayName).slice(0, 80);
+      }
+      if (meta?.uid && !adminStore.users[email].uid) {
+        adminStore.users[email].uid = String(meta.uid).slice(0, 128);
+      }
+      if (meta?.photoUrl) {
+        adminStore.users[email].photoUrl = String(meta.photoUrl).slice(0, 500);
+      }
+      if (meta?.provider) {
+        adminStore.users[email].provider = meta.provider;
+      }
+      if (meta?.platform) {
+        adminStore.users[email].platform = meta.platform;
       }
       if (isSuper) {
         adminStore.users[email].tier = 'ultimate';
@@ -6788,15 +11579,52 @@ async function startServer() {
     return adminStore.users[email];
   };
 
+  const SORAKA_PEER_URLS = [
+    'https://ais-pre-gjqjnr2cthboeumec65nxa-247232385673.asia-northeast1.run.app',
+    'https://ais-dev-gjqjnr2cthboeumec65nxa-247232385673.asia-northeast1.run.app',
+  ];
+
   app.post('/api/users/heartbeat', (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const displayName = req.body?.displayName ? String(req.body.displayName) : undefined;
-    const record = ensureManagedUser(email, displayName);
+    const record = ensureManagedUser(email, displayName, {
+      uid: req.body?.uid ? String(req.body.uid) : undefined,
+      photoUrl: req.body?.photoUrl ? String(req.body.photoUrl) : undefined,
+      provider: normalizeServerProvider(req.body?.provider),
+      platform: normalizeServerPlatform(req.body?.platform),
+    });
     if (!record) {
       res.status(400).json({ error: 'Valid email required' });
       return;
     }
     persistAdminStore();
+
+    // Best-effort peer mirror between shared (ais-pre) and dev preview (ais-dev) Cloud Run instances
+    const isPeerSync = String(req.headers['x-soraka-peer-sync'] || '') === '1';
+    const currentHost = String(req.headers.host || '').toLowerCase();
+    if (!isPeerSync && currentHost && !currentHost.startsWith('127.0.0.1') && !currentHost.startsWith('localhost')) {
+      const peerPayload = JSON.stringify({
+        uid: record.uid,
+        email: record.email,
+        displayName: record.displayName,
+        photoUrl: record.photoUrl,
+        provider: record.provider,
+        platform: record.platform,
+      });
+      for (const peerBase of SORAKA_PEER_URLS) {
+        if (peerBase.toLowerCase().includes(currentHost)) continue;
+        void fetch(`${peerBase}/api/users/heartbeat`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Soraka-Peer-Sync': '1',
+          },
+          body: peerPayload,
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => {});
+      }
+    }
+
     const latestPending = adminStore.payments.find(
       (p) => p.email === email && p.status === 'pending'
     ) || null;
@@ -6806,7 +11634,11 @@ async function startServer() {
   app.get('/api/user/status', (req, res) => {
     const email = String(req.query.email || '').trim().toLowerCase();
     const displayName = req.query.displayName ? String(req.query.displayName) : undefined;
-    const record = ensureManagedUser(email, displayName);
+    const record = ensureManagedUser(email, displayName, {
+      uid: req.query.uid ? String(req.query.uid) : undefined,
+      provider: normalizeServerProvider(req.query.provider),
+      platform: normalizeServerPlatform(req.query.platform),
+    });
     if (!record) {
       res.json({
         status: 'active',
@@ -6920,11 +11752,16 @@ async function startServer() {
     adminStore.adStats.totalUnlocks += 1;
     adminStore.adStats.lastUpdatedMs = Date.now();
 
+    const isMediaContentKey = itemKey.startsWith('ep:') || itemKey.startsWith('ch:');
     const existing = adminStore.customizations[userKey] || {
       ...DEFAULT_USER_CUSTOMIZATION_STATE,
     };
-    const nextCustomization = grantAdRewardUnlock(existing, itemKey);
-    adminStore.customizations[userKey] = nextCustomization;
+    const nextCustomization = isMediaContentKey
+      ? existing
+      : grantAdRewardUnlock(existing, itemKey);
+    if (!isMediaContentKey) {
+      adminStore.customizations[userKey] = nextCustomization;
+    }
     persistAdminStore();
 
     res.json({
@@ -6937,10 +11774,11 @@ async function startServer() {
   app.get('/api/customization', (req, res) => {
     const rawKey = String(req.query.userKey || req.query.email || 'guest').trim().toLowerCase().slice(0, 120);
     const userKey = rawKey || 'guest';
+    const hasStoredCustomization = Boolean(adminStore.customizations[userKey]);
     const stored = adminStore.customizations[userKey] || {
       ...DEFAULT_USER_CUSTOMIZATION_STATE,
     };
-    res.json({ customization: stored });
+    res.json({ customization: stored, hasStoredCustomization });
   });
 
   app.put('/api/customization', async (req, res) => {
@@ -6949,6 +11787,10 @@ async function startServer() {
     const userKey = rawKey || 'guest';
     const verifiedAdmin = await verifySuperAdminRequest(req.headers.authorization);
     const isAdmin = Boolean(verifiedAdmin && verifiedAdmin.email === userKey);
+    const managedUser = adminStore.users[userKey];
+    const isPaidAdFree = Boolean(
+      managedUser && (managedUser.tier === 'vip' || managedUser.tier === 'ultimate')
+    );
     const prev = adminStore.customizations[userKey] || {
       ...DEFAULT_USER_CUSTOMIZATION_STATE,
     };
@@ -6962,24 +11804,24 @@ async function startServer() {
       updatedAtMs: Date.now(),
     };
 
-    // Guard locked template/decoration/effect selection if user bypassed UI without watching ad
+    // Guard locked template/decoration/effect selection for Free users who bypassed UI without watching ad
     const tplKey = `tpl:${safeMerged.siteTheme.templateId}`;
     if (
       safeMerged.siteTheme.templateId !== 'custom' &&
-      !isCustomizationItemUnlocked(safeMerged, tplKey, isAdmin, adminStore.adConfig.vipSkipsAds)
+      !isCustomizationItemUnlocked(safeMerged, tplKey, isAdmin, isPaidAdFree)
     ) {
       safeMerged.siteTheme.templateId = prev.siteTheme.templateId;
     }
     const decKey = `dec:${safeMerged.discordProfile.avatarDecoration}`;
-    if (!isCustomizationItemUnlocked(safeMerged, decKey, isAdmin, adminStore.adConfig.vipSkipsAds)) {
+    if (!isCustomizationItemUnlocked(safeMerged, decKey, isAdmin, isPaidAdFree)) {
       safeMerged.discordProfile.avatarDecoration = prev.discordProfile.avatarDecoration;
     }
     const fxKey = `fx:${safeMerged.discordProfile.profileEffect}`;
-    if (!isCustomizationItemUnlocked(safeMerged, fxKey, isAdmin, adminStore.adConfig.vipSkipsAds)) {
+    if (!isCustomizationItemUnlocked(safeMerged, fxKey, isAdmin, isPaidAdFree)) {
       safeMerged.discordProfile.profileEffect = prev.discordProfile.profileEffect;
     }
     safeMerged.discordProfile.badges = safeMerged.discordProfile.badges.filter((b) =>
-      isCustomizationItemUnlocked(safeMerged, `badge:${b}`, isAdmin, adminStore.adConfig.vipSkipsAds)
+      isCustomizationItemUnlocked(safeMerged, `badge:${b}`, isAdmin, isPaidAdFree)
     );
     if (safeMerged.discordProfile.badges.length === 0) {
       safeMerged.discordProfile.badges = ['early-supporter'];
@@ -7051,7 +11893,7 @@ async function startServer() {
       serverTimeMs: now,
       payments: adminStore.payments,
       activeParties: watchPartyRooms.size,
-      activeCastSessions: castSessions.size,
+      activeCastSessions: castSessions.size + castService.getActiveSessionCount(),
       adConfig: adminStore.adConfig,
       adStats: adminStore.adStats,
     });
@@ -7159,6 +12001,290 @@ async function startServer() {
     res.json({ ok: true, payment, user: userRecord });
   });
 
+  // Unrestricted Admin Catalog Search (metadata only — no explicit piracy video scraping)
+  app.get('/api/admin/catalog/search', async (req, res) => {
+    const caller = await verifyConsoleAccessRequest(req.headers.authorization);
+    if (!caller) {
+      res.status(403).json({ error: 'Forbidden: Admin console access required' });
+      return;
+    }
+    const q = String(req.query.q || '').trim();
+    const kind = String(req.query.kind || 'all').toLowerCase();
+    const includeAdult = req.query.includeAdult !== '0' && req.query.includeAdult !== 'false';
+    if (!q) {
+      res.json({ q: '', items: [], overrides: adminStore.catalogOverrides });
+      return;
+    }
+
+    try {
+      const wantAnime = kind === 'all' || kind === 'anime';
+      const wantManga = kind === 'all' || kind === 'manga';
+      const [aniAll, shikiAnimes, shikiMangas, kitsuAnime, kitsuManga, mdItems] = await Promise.all([
+        withSearchTimeBudget(queryAniList(q, kind === 'anime', includeAdult), 5000, []),
+        wantAnime ? withSearchTimeBudget(queryShikimori(q, 'animes', includeAdult), 5000, []) : Promise.resolve([]),
+        wantManga ? withSearchTimeBudget(queryShikimori(q, 'mangas', includeAdult), 5000, []) : Promise.resolve([]),
+        wantAnime ? withSearchTimeBudget(queryKitsu(q, 'anime', includeAdult), 5000, []) : Promise.resolve([]),
+        wantManga ? withSearchTimeBudget(queryKitsu(q, 'manga', includeAdult), 5000, []) : Promise.resolve([]),
+        wantManga ? withSearchTimeBudget(queryMangaDex(q, includeAdult), 5000, []) : Promise.resolve([]),
+      ]);
+
+      const manualMatches = Object.values(adminStore.catalogOverrides)
+        .filter((ov) => ov.isManual && ov.title.toLowerCase().includes(q.toLowerCase()))
+        .map(buildMediaItemFromOverride);
+
+      const combined = [...manualMatches, ...aniAll, ...shikiAnimes, ...shikiMangas, ...kitsuAnime, ...kitsuManga, ...mdItems];
+      const seen = new Set<string>();
+      const out: MediaItem[] = [];
+      for (const item of combined) {
+        if (kind === 'anime' && !['Anime', 'Donghua', 'Movie'].includes(item.mediaType)) continue;
+        if (kind === 'manga' && !['Manga', 'Manhwa', 'Manhua', 'Comic'].includes(item.mediaType)) continue;
+        const key = `${item.mediaType}:${String(item.title || '').trim().toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(item);
+      }
+
+      const ql = q.toLowerCase();
+      out.sort((a, b) => {
+        const aExact = a.title.toLowerCase().startsWith(ql) ? 1 : 0;
+        const bExact = b.title.toLowerCase().startsWith(ql) ? 1 : 0;
+        if (bExact !== aExact) return bExact - aExact;
+        return (b.popularity || 0) - (a.popularity || 0);
+      });
+
+      res.json({
+        q,
+        includeAdult,
+        items: out.slice(0, 60),
+        overrides: adminStore.catalogOverrides,
+      });
+    } catch {
+      res.status(502).json({ error: 'Upstream catalog search temporarily unavailable' });
+    }
+  });
+
+  // Real-time Server-Sent Events (SSE) broadcast channel for instant live catalog sync
+  let catalogLiveVersion = 1;
+  const catalogLiveClients = new Set<express.Response>();
+
+  const broadcastCatalogEvent = (event: Omit<CatalogRealtimeEvent, 'version' | 'timestamp'>) => {
+    catalogLiveVersion += 1;
+    const payload: CatalogRealtimeEvent = {
+      ...event,
+      version: catalogLiveVersion,
+      timestamp: Date.now(),
+    };
+    const encoded = `event: catalog\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const client of catalogLiveClients) {
+      try {
+        client.write(encoded);
+      } catch {
+        catalogLiveClients.delete(client);
+      }
+    }
+  };
+
+  app.get('/api/catalog/overrides/public', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      version: catalogLiveVersion,
+      overrides: toPublicOverridesMap(adminStore.catalogOverrides),
+    });
+  });
+
+  app.get('/api/catalog/live', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') {
+      res.flushHeaders();
+    }
+
+    catalogLiveClients.add(res);
+
+    const initEvent: CatalogRealtimeEvent = {
+      type: 'catalog:init',
+      version: catalogLiveVersion,
+      timestamp: Date.now(),
+      overrides: toPublicOverridesMap(adminStore.catalogOverrides),
+    };
+    try {
+      res.write(`event: catalog\ndata: ${JSON.stringify(initEvent)}\n\n`);
+    } catch {
+      catalogLiveClients.delete(res);
+      return;
+    }
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        catalogLiveClients.delete(res);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      catalogLiveClients.delete(res);
+    });
+  });
+
+  app.get('/api/admin/catalog/overrides', async (req, res) => {
+    const caller = await verifyConsoleAccessRequest(req.headers.authorization);
+    if (!caller) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const list = Object.values(adminStore.catalogOverrides).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    res.json({ overrides: adminStore.catalogOverrides, list, version: catalogLiveVersion, liveClients: catalogLiveClients.size });
+  });
+
+  app.put('/api/admin/catalog/override', async (req, res) => {
+    const caller = await verifyConsoleAccessRequest(req.headers.authorization);
+    if (!caller || caller.role === 'staff') {
+      res.status(403).json({ error: 'Forbidden: Moderator or Admin access required' });
+      return;
+    }
+    const clean = sanitizeAdminCatalogOverride(req.body?.override || req.body, caller.email);
+    if (!clean) {
+      res.status(400).json({ error: 'Invalid catalog override payload (title required)' });
+      return;
+    }
+    adminStore.catalogOverrides[clean.mediaId] = clean;
+    persistAdminStore();
+    homeFeedCache = null;
+    matureHubCache.clear();
+    broadcastCatalogEvent({
+      type: 'catalog:override_updated',
+      override: toPublicCatalogOverride(clean),
+    });
+    res.json({
+      ok: true,
+      override: clean,
+      overrides: adminStore.catalogOverrides,
+      version: catalogLiveVersion,
+      liveClients: catalogLiveClients.size,
+    });
+  });
+
+  app.delete('/api/admin/catalog/override/:mediaId', async (req, res) => {
+    const caller = await verifyConsoleAccessRequest(req.headers.authorization);
+    if (!caller || caller.role === 'staff') {
+      res.status(403).json({ error: 'Forbidden: Moderator or Admin access required' });
+      return;
+    }
+    const mediaId = String(req.params.mediaId || '').trim();
+    if (!mediaId || !adminStore.catalogOverrides[mediaId]) {
+      res.status(404).json({ error: 'Override not found' });
+      return;
+    }
+    delete adminStore.catalogOverrides[mediaId];
+    persistAdminStore();
+    homeFeedCache = null;
+    matureHubCache.clear();
+    broadcastCatalogEvent({
+      type: 'catalog:override_removed',
+      mediaId,
+    });
+    res.json({
+      ok: true,
+      removedId: mediaId,
+      overrides: adminStore.catalogOverrides,
+      version: catalogLiveVersion,
+      liveClients: catalogLiveClients.size,
+    });
+  });
+
+  // Live Smart Notification Feed (polled by Web App & Android APK WorkManager when closed)
+  app.get('/api/notifications/feed', (req, res) => {
+    const lang = String(req.query.lang || 'all').trim().toLowerCase();
+    const list = adminStore.broadcastNotifications
+      .filter((n) => lang === 'all' || n.targetLang === 'all' || n.targetLang === lang)
+      .slice(0, 20);
+    res.setHeader('Cache-Control', 'no-cache');
+    res.json({
+      ok: true,
+      updatedAtMs: Date.now(),
+      broadcasts: list,
+      liveSuggestions: list.length === 0 ? [] : undefined,
+    });
+  });
+
+  app.post('/api/admin/notifications/broadcast', async (req, res) => {
+    const caller = await verifyConsoleAccessRequest(req.headers.authorization);
+    if (!caller || caller.role === 'staff') {
+      res.status(403).json({ error: 'Forbidden: Moderator or Admin access required' });
+      return;
+    }
+    const raw = req.body || {};
+    const title = String(raw.title || '').trim().slice(0, 90);
+    const body = String(raw.body || '').trim().slice(0, 220);
+    if (!title || !body) {
+      res.status(400).json({ error: 'Notification title and message body are required' });
+      return;
+    }
+    const allowedCats = new Set(['broadcast', 'live_release', 'continue_watching', 'trending_pick']);
+    const category = allowedCats.has(String(raw.category))
+      ? (String(raw.category) as 'broadcast' | 'live_release' | 'continue_watching' | 'trending_pick')
+      : 'broadcast';
+    const targetLang: 'all' | 'en' | 'bn' =
+      raw.targetLang === 'en' || raw.targetLang === 'bn' ? raw.targetLang : 'all';
+    const rawDeep = String(raw.deepLink || '').trim();
+    const mediaId = String(raw.mediaId || '').trim().slice(0, 120) || undefined;
+    const episodeNumber = Number.isFinite(Number(raw.episodeNumber)) && Number(raw.episodeNumber) > 0
+      ? Math.floor(Number(raw.episodeNumber))
+      : undefined;
+    const chapterNumber = Number.isFinite(Number(raw.chapterNumber)) && Number(raw.chapterNumber) > 0
+      ? Math.floor(Number(raw.chapterNumber))
+      : undefined;
+    const safeDeepLink =
+      rawDeep.startsWith('/') && !rawDeep.startsWith('//')
+        ? rawDeep.slice(0, 240)
+        : mediaId
+          ? `/?media=${encodeURIComponent(mediaId)}${episodeNumber ? `&ep=${episodeNumber}` : ''}${chapterNumber ? `&ch=${chapterNumber}` : ''}`
+          : '/';
+    const rawImg = String(raw.imageUrl || '').trim();
+    const imageUrl = /^https:\/\//i.test(rawImg) ? rawImg.slice(0, 500) : undefined;
+
+    const record = {
+      id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      title,
+      body,
+      category,
+      mediaId,
+      mediaTitle: String(raw.mediaTitle || '').trim().slice(0, 120) || undefined,
+      episodeNumber,
+      chapterNumber,
+      deepLink: safeDeepLink,
+      imageUrl,
+      targetLang,
+      createdAtMs: Date.now(),
+      createdBy: caller.email,
+    };
+    adminStore.broadcastNotifications = [record, ...adminStore.broadcastNotifications].slice(0, 40);
+    persistAdminStore();
+    res.json({ ok: true, notification: record, broadcasts: adminStore.broadcastNotifications });
+  });
+
+  app.delete('/api/admin/notifications/:id', async (req, res) => {
+    const caller = await verifyConsoleAccessRequest(req.headers.authorization);
+    if (!caller || caller.role === 'staff') {
+      res.status(403).json({ error: 'Forbidden: Moderator or Admin access required' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    const before = adminStore.broadcastNotifications.length;
+    adminStore.broadcastNotifications = adminStore.broadcastNotifications.filter((n) => n.id !== id);
+    if (adminStore.broadcastNotifications.length === before) {
+      res.status(404).json({ error: 'Broadcast notification not found' });
+      return;
+    }
+    persistAdminStore();
+    res.json({ ok: true, removedId: id, broadcasts: adminStore.broadcastNotifications });
+  });
+
   app.get('/api/apk-meta', (_req, res) => {
     try {
       const apkDir = path.resolve(__dirname, 'soraka.tv APK');
@@ -7168,14 +12294,23 @@ async function startServer() {
         return;
       }
       const config = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const externalApkUrl = String(process.env.SORAKA_APK_DOWNLOAD_URL || '').trim();
+      const hasExternalApk = /^https:\/\//i.test(externalApkUrl);
       const apkPath = path.join(apkDir, 'soraka.tv.apk');
-      const apkReady = fs.existsSync(apkPath);
-      const apkSizeBytes = apkReady ? fs.statSync(apkPath).size : 0;
+      const apkReady = hasExternalApk || fs.existsSync(apkPath);
+      const apkSizeBytes = !hasExternalApk && fs.existsSync(apkPath) ? fs.statSync(apkPath).size : 0;
+      const webappIndexPath = path.join(apkDir, 'app', 'src', 'main', 'assets', 'webapp', 'index.html');
+      const webappBundledAtMs = fs.existsSync(webappIndexPath) ? fs.statSync(webappIndexPath).mtimeMs : 0;
+      const prebuiltApkAtMs = fs.existsSync(apkPath) ? fs.statSync(apkPath).mtimeMs : 0;
       res.json({
         available: true,
         apkReady,
         apkSizeBytes,
-        apkDownloadUrl: '/api/download-apk',
+        apkDownloadUrl: hasExternalApk ? externalApkUrl : '/api/download-apk',
+        externalApkConfigured: hasExternalApk,
+        projectZipUrl: '/api/download-apk-project',
+        webappBundledAtMs,
+        prebuiltApkAtMs,
         config,
       });
     } catch {
@@ -7185,6 +12320,11 @@ async function startServer() {
 
   app.get('/api/download-apk', (_req, res) => {
     try {
+      const externalApkUrl = String(process.env.SORAKA_APK_DOWNLOAD_URL || '').trim();
+      if (/^https:\/\//i.test(externalApkUrl)) {
+        res.redirect(302, externalApkUrl);
+        return;
+      }
       const apkPath = path.resolve(__dirname, 'soraka.tv APK', 'soraka.tv.apk');
       if (!fs.existsSync(apkPath)) {
         res.status(404).json({ error: 'soraka.tv.apk binary is not built yet' });
@@ -7228,6 +12368,14 @@ async function startServer() {
     try {
       const title = String(req.query.title || '').trim();
       const query = String(req.query.q || '').trim();
+      const aliasesRaw = String(req.query.aliases || '').trim();
+      const aliases = aliasesRaw
+        ? aliasesRaw
+            .split('|')
+            .map((a) => a.trim())
+            .filter(Boolean)
+            .slice(0, 5)
+        : [];
       const seasonRaw = Number(req.query.season);
       const episodeRaw = Number(req.query.episode);
       const mediaType = String(req.query.mediaType || 'Anime').trim();
@@ -7249,6 +12397,7 @@ async function startServer() {
       const result = await searchOnlineSubtitles({
         title,
         query: query || undefined,
+        aliases,
         season: Number.isFinite(seasonRaw) && seasonRaw >= 1 ? seasonRaw : undefined,
         episode: Number.isFinite(episodeRaw) && episodeRaw >= 1 ? episodeRaw : 1,
         mediaType,
@@ -7262,20 +12411,30 @@ async function startServer() {
   });
 
   app.get('/api/subtitles/fetch', async (req, res) => {
+    const soft = String(req.query.soft || '') === '1';
     try {
       const url = String(req.query.url || '').trim();
       if (!url) {
+        if (soft) {
+          res.json({ ok: false, cues: [], error: 'Missing subtitle url' });
+          return;
+        }
         res.status(400).json({ error: 'Missing subtitle url' });
         return;
       }
       const parsed = await fetchAndParseOnlineSubtitle(url);
       res.json({
+        ok: true,
         cues: parsed.cues,
         cueCount: parsed.cues.length,
         format: parsed.format,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load subtitle track';
+      if (soft) {
+        res.json({ ok: false, cues: [], error: msg });
+        return;
+      }
       res.status(400).json({ error: msg });
     }
   });
@@ -7298,6 +12457,26 @@ async function startServer() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to translate subtitles';
       res.status(400).json({ error: msg });
+    }
+  });
+
+  // Multi-Language Synced Audio Track TTS Proxy (Bangla, Hindi, English, Japanese & 100+ languages)
+  app.get('/api/audio/tts', async (req, res) => {
+    try {
+      const text = String(req.query.text || '').trim();
+      const lang = String(req.query.lang || 'en').trim().toLowerCase();
+      if (!text) {
+        res.status(400).json({ error: 'Missing speech text' });
+        return;
+      }
+      const audioBuf = await synthesizeTtsAudioClip(text, lang);
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.setHeader('Content-Length', String(audioBuf.byteLength));
+      res.send(audioBuf);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'TTS synthesis unavailable';
+      res.status(502).json({ error: msg });
     }
   });
 

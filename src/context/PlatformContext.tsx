@@ -28,12 +28,17 @@ import {
   createMediaReview,
   deleteProgressBookmark,
   ensureUserDocuments,
+  fetchCloudAdConfig,
+  fetchCloudCustomization,
+  saveCloudCustomization,
+  subscribeOwnManagedUser,
   subscribePublicReviews,
   subscribeUserLibrary,
   subscribeUserProgress,
   subscribeUserProfile,
   updateUserPreferences,
   upsertLibraryEntry,
+  upsertManagedUserPresence,
   upsertProgressBookmark,
 } from '../services/firestoreService';
 import { WORLDWIDE_CATALOG } from '../data/catalog';
@@ -53,8 +58,20 @@ import type {
   WatchlistStatus,
 } from '../types/media';
 import { hasConsoleAccess, normalizeUserRole } from '../utils/rbac';
+import {
+  loadIncognitoMode,
+  loadMatureHubHidden,
+  saveIncognitoMode,
+  saveMatureHubHidden,
+  shouldPersistActivity,
+  shouldShowMatureNavLink,
+} from '../utils/matureHub';
 import { computePersonalizedRecommendations } from '../utils/recommendations';
-import { normalizeMediaId } from '../utils/validation';
+import {
+  detectClientPlatform,
+  normalizeMediaId,
+  type ManagedUserProvider,
+} from '../utils/validation';
 import { isVerifiedSuperAdmin } from '../data/subscriptions';
 import {
   clearAgeVerification18,
@@ -64,6 +81,13 @@ import {
   verifyBirthDate18,
   type AgeValidationResult,
 } from '../utils/ageVerification';
+import {
+  MAX_CUSTOM_AVATAR_URL_CHARS,
+  MAX_CUSTOM_BANNER_URL_CHARS,
+  STICKY_PROFILE_MEDIA_KEY,
+  fitProfileMediaToPayloadBudget,
+  sanitizeProfileMediaUrl,
+} from '../utils/profileMedia';
 import {
   createCustomCollection,
   removeCollectionById,
@@ -94,6 +118,12 @@ import {
 } from '../utils/familyProfiles';
 import type { TimedLine } from '../utils/episodeHelpers';
 import { normalizeCastCode } from '../utils/castSession';
+import {
+  normalizeNumericPairingCode,
+  type CastAudioTrack,
+  type CastSessionPublic,
+  type CastSubtitleTrack,
+} from '../utils/castProtocol';
 import { normalizePartyCode } from '../utils/watchParty';
 import {
   DEFAULT_AD_CONFIG,
@@ -101,17 +131,28 @@ import {
   type AdNetworkConfig,
   type CustomizationTemplate,
   type DiscordProfileConfig,
+  type SavedThemePreset,
   type SiteThemeConfig,
   type UserCustomizationState,
 } from '../data/customizationTemplates';
 import {
+  ACTIVE_DEVICE_CUSTOMIZATION_KEY,
   applyTemplateToCustomizationState,
   grantAdRewardUnlock,
+  hasCustomSiteThemePalette,
   isCustomizationItemUnlocked,
+  loadGoogleFontFamily,
+  mergeCustomizationStates,
   resolveEffectiveThemeCssVars,
   sanitizeAdNetworkConfig,
   sanitizeCustomizationState,
+  sanitizeSiteThemeConfig,
 } from '../utils/customization';
+import {
+  isAdFreeTier,
+  isMediaContentAdKey,
+  type AdGateContentKind,
+} from '../utils/adGate';
 
 export type AccountStatus = 'active' | 'whitelisted' | 'blocked' | 'banned';
 
@@ -133,16 +174,30 @@ export interface CastTargetPayload {
   mediaType: MediaItem['mediaType'];
   coverUrl: string;
   bannerUrl?: string;
+  episodeId?: string;
   episodeNumber?: number;
   episodeTitle?: string;
+  totalEpisodes?: number;
   chapterNumber?: number;
   chapterTitle?: string;
   pageNumber?: number;
   pageUrls?: string[];
   streamUrl?: string;
-  streamKind?: 'video' | 'iframe' | 'youtube' | 'cinema';
+  streamKind?: 'video' | 'hls' | 'dash' | 'iframe' | 'youtube' | 'cinema';
   youtubeVideoId?: string;
+  position?: number;
+  duration?: number;
   isPlaying?: boolean;
+  subtitleLang?: string | null;
+  audioTrackId?: string | null;
+  availableSubtitles?: CastSubtitleTrack[];
+  availableAudioTracks?: CastAudioTrack[];
+}
+
+export interface PairedCastConnection {
+  sessionId: string;
+  senderToken: string;
+  session: CastSessionPublic;
 }
 
 const LOCAL_STORAGE_KEY = 'soraka_tv_local_state_v1';
@@ -264,26 +319,48 @@ function saveFamilyProfilesState(uid: string, state: FamilyProfileStoreState): v
 }
 
 function loadCustomProfileAppearance(uid: string): CustomProfileAppearance {
-  try {
-    const raw = localStorage.getItem(`${CUSTOM_PROFILE_PREFIX}${uid}`);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return {
-        photoUrl: typeof parsed.photoUrl === 'string' ? parsed.photoUrl : undefined,
-        bannerUrl: typeof parsed.bannerUrl === 'string' ? parsed.bannerUrl : undefined,
-      };
+  const readKey = (key: string): CustomProfileAppearance | null => {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          photoUrl: typeof parsed.photoUrl === 'string' ? parsed.photoUrl : undefined,
+          bannerUrl: typeof parsed.bannerUrl === 'string' ? parsed.bannerUrl : undefined,
+        };
+      }
+    } catch {
+      // Ignore storage error
     }
-  } catch {
-    // Ignore storage error
-  }
-  return {};
+    return null;
+  };
+  const perUser = readKey(`${CUSTOM_PROFILE_PREFIX}${uid}`);
+  const sticky = readKey(STICKY_PROFILE_MEDIA_KEY);
+  const guest = readKey(`${CUSTOM_PROFILE_PREFIX}guest-viewer`);
+  return {
+    photoUrl:
+      perUser?.photoUrl !== undefined
+        ? perUser.photoUrl
+        : sticky?.photoUrl !== undefined
+          ? sticky.photoUrl
+          : guest?.photoUrl,
+    bannerUrl:
+      perUser?.bannerUrl !== undefined
+        ? perUser.bannerUrl
+        : sticky?.bannerUrl !== undefined
+          ? sticky.bannerUrl
+          : guest?.bannerUrl,
+  };
 }
 
 function saveCustomProfileAppearance(uid: string, patch: CustomProfileAppearance): void {
   try {
     const prev = loadCustomProfileAppearance(uid);
     const next: CustomProfileAppearance = { ...prev, ...patch };
-    localStorage.setItem(`${CUSTOM_PROFILE_PREFIX}${uid}`, JSON.stringify(next));
+    const serialized = JSON.stringify(next);
+    localStorage.setItem(`${CUSTOM_PROFILE_PREFIX}${uid}`, serialized);
+    localStorage.setItem(STICKY_PROFILE_MEDIA_KEY, serialized);
+    localStorage.setItem(`${CUSTOM_PROFILE_PREFIX}guest-viewer`, serialized);
   } catch {
     // Ignore storage quota errors
   }
@@ -320,33 +397,58 @@ function loadLocalState(): LocalPersistedState {
 
 const CUSTOMIZATION_STORAGE_PREFIX = 'soraka_customization_v1_';
 
-function loadCustomizationLocal(userKey: string): UserCustomizationState {
+function readCustomizationStorageKey(storageKey: string): UserCustomizationState | null {
   try {
-    const raw = localStorage.getItem(`${CUSTOMIZATION_STORAGE_PREFIX}${userKey}`);
+    const raw = localStorage.getItem(storageKey);
     if (raw) {
       return sanitizeCustomizationState(JSON.parse(raw));
     }
   } catch {
     // Ignore storage error
   }
-  return DEFAULT_USER_CUSTOMIZATION_STATE;
+  return null;
+}
+
+function loadStickyDeviceCustomization(): UserCustomizationState {
+  return (
+    readCustomizationStorageKey(ACTIVE_DEVICE_CUSTOMIZATION_KEY) ||
+    readCustomizationStorageKey(`${CUSTOMIZATION_STORAGE_PREFIX}guest`) ||
+    DEFAULT_USER_CUSTOMIZATION_STATE
+  );
+}
+
+function loadCustomizationLocal(userKey: string): UserCustomizationState {
+  const perUser = readCustomizationStorageKey(`${CUSTOMIZATION_STORAGE_PREFIX}${userKey}`);
+  const sticky = loadStickyDeviceCustomization();
+  if (perUser && perUser.updatedAtMs > 0) {
+    return mergeCustomizationStates(sticky, perUser, { preferRemoteWhenEqual: true });
+  }
+  if (perUser) {
+    return mergeCustomizationStates(sticky, perUser);
+  }
+  return sticky;
 }
 
 function saveCustomizationLocal(userKey: string, state: UserCustomizationState): void {
   try {
-    localStorage.setItem(`${CUSTOMIZATION_STORAGE_PREFIX}${userKey}`, JSON.stringify(state));
+    const clean = sanitizeCustomizationState(state);
+    const serialized = JSON.stringify(clean);
+    localStorage.setItem(`${CUSTOMIZATION_STORAGE_PREFIX}${userKey}`, serialized);
+    localStorage.setItem(ACTIVE_DEVICE_CUSTOMIZATION_KEY, serialized);
+    localStorage.setItem(`${CUSTOMIZATION_STORAGE_PREFIX}guest`, serialized);
   } catch {
     // Ignore quota errors
   }
 }
 
-export type StudioTabId = 'templates' | 'diy' | 'discord';
+export type StudioTabId = 'templates' | 'diy' | 'media' | 'discord';
 
 export interface RewardedAdPromptState {
   isOpen: boolean;
   itemKey: string;
   itemLabel: string;
   itemLabelBn?: string;
+  kind?: AdGateContentKind;
 }
 
 interface PlatformContextValue {
@@ -358,6 +460,11 @@ interface PlatformContextValue {
   ageVerified18: boolean;
   verifyAge18: (birthYear: number, birthMonth?: number, birthDay?: number) => AgeValidationResult;
   revokeAgeVerification18: () => void;
+  matureHubHidden: boolean;
+  setMatureHubHidden: (hidden: boolean) => void;
+  showMatureNavLink: boolean;
+  incognitoMode: boolean;
+  setIncognitoMode: (enabled: boolean) => void;
   authReady: boolean;
   authError: string | null;
   detectedDeviceGoogleEmail: string | null;
@@ -455,27 +562,36 @@ interface PlatformContextValue {
   pricingModalState: { isOpen: boolean; highlightTier: SubscriptionTier; blockedReason?: string };
   openPricingModal: (blockedReason?: string, highlightTier?: SubscriptionTier) => void;
   closePricingModal: () => void;
-  castModalState: { isOpen: boolean; target?: CastTargetPayload | null };
+  castModalState: { isOpen: boolean; target?: CastTargetPayload | null; initialPairCode?: string };
   activeCastCode: string | null;
   setActiveCastCode: (code: string | null) => void;
+  activePairedCast: PairedCastConnection | null;
+  setActivePairedCast: (conn: PairedCastConnection | null) => void;
   activeReceiverCode: string | null;
   tvDisplayMode: boolean;
-  openCastModal: (target?: CastTargetPayload | null) => void;
+  openCastModal: (target?: CastTargetPayload | null, initialPairCode?: string) => void;
   closeCastModal: () => void;
   enterCastReceiver: (code: string) => void;
   exitCastReceiver: () => void;
   enterTvWaitMode: () => void;
   exitTvWaitMode: () => void;
   customization: UserCustomizationState;
+  effectiveSiteTheme: SiteThemeConfig;
+  setPreviewSiteTheme: (theme: SiteThemeConfig | null) => void;
+  saveCustomThemePreset: (name: string, theme: SiteThemeConfig) => void;
+  deleteCustomThemePreset: (presetId: string) => void;
   adConfig: AdNetworkConfig;
   studioModalState: { isOpen: boolean; initialTab: StudioTabId };
   openCustomizationStudio: (initialTab?: StudioTabId) => void;
   closeCustomizationStudio: () => void;
   rewardedAdState: RewardedAdPromptState;
+  isAdFreeUser: boolean;
+  isContentAdUnlocked: (contentKey: string) => boolean;
   requestAdUnlock: (params: {
     itemKey: string;
     itemLabel: string;
     itemLabelBn?: string;
+    kind?: AdGateContentKind;
     onUnlocked?: (nextState: UserCustomizationState) => void;
   }) => void;
   completeRewardedAd: () => Promise<void>;
@@ -517,6 +633,8 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const user: User | SorakaAuthUser | null = firebaseUser || localSessionUser;
   const isSuperAdmin = useMemo(() => isVerifiedSuperAdmin(user), [user]);
   const [ageVerified18, setAgeVerified18] = useState<boolean>(() => isAgeVerified18());
+  const [matureHubHidden, setMatureHubHiddenState] = useState<boolean>(() => loadMatureHubHidden());
+  const [incognitoMode, setIncognitoModeState] = useState<boolean>(() => loadIncognitoMode());
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -544,6 +662,16 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const revokeAgeVerification18 = useCallback(() => {
     clearAgeVerification18();
     setAgeVerified18(false);
+  }, []);
+
+  const setMatureHubHidden = useCallback((hidden: boolean) => {
+    saveMatureHubHidden(hidden);
+    setMatureHubHiddenState(hidden);
+  }, []);
+
+  const setIncognitoMode = useCallback((enabled: boolean) => {
+    saveIncognitoMode(enabled);
+    setIncognitoModeState(enabled);
   }, []);
 
   const [localState, setLocalState] = useState<LocalPersistedState>(initialLocal);
@@ -581,8 +709,22 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const [castModalState, setCastModalState] = useState<{
     isOpen: boolean;
     target?: CastTargetPayload | null;
-  }>({ isOpen: false, target: null });
+    initialPairCode?: string;
+  }>(() => {
+    try {
+      const pairParam = normalizeNumericPairingCode(
+        new URLSearchParams(window.location.search).get('pair')
+      );
+      if (pairParam.length === 6) {
+        return { isOpen: true, target: null, initialPairCode: pairParam };
+      }
+    } catch {
+      // ignore
+    }
+    return { isOpen: false, target: null };
+  });
   const [activeCastCode, setActiveCastCode] = useState<string | null>(null);
+  const [activePairedCast, setActivePairedCast] = useState<PairedCastConnection | null>(null);
   const [activeReceiverCode, setActiveReceiverCode] = useState<string | null>(() => {
     try {
       const code = new URLSearchParams(window.location.search).get('cast');
@@ -595,7 +737,8 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const [tvDisplayMode, setTvDisplayMode] = useState<boolean>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
-      return params.get('tv') === '1';
+      const path = window.location.pathname.replace(/\/+$/, '');
+      return params.get('tv') === '1' || path === '/cast';
     } catch {
       return false;
     }
@@ -603,8 +746,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const [customAppearanceVersion, setCustomAppearanceVersion] = useState(0);
   const [accountStatus, setAccountStatus] = useState<AccountStatus>('active');
   const [customization, setCustomization] = useState<UserCustomizationState>(() =>
-    loadCustomizationLocal('guest')
+    loadStickyDeviceCustomization()
   );
+  const customizationRef = useRef<UserCustomizationState>(customization);
+  customizationRef.current = customization;
+  const persistCustomizationRef = useRef<((state: UserCustomizationState) => void) | null>(null);
+  const [previewSiteTheme, setPreviewSiteTheme] = useState<SiteThemeConfig | null>(null);
   const [adConfig, setAdConfig] = useState<AdNetworkConfig>(DEFAULT_AD_CONFIG);
   const [studioModalState, setStudioModalState] = useState<{
     isOpen: boolean;
@@ -614,7 +761,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     isOpen: false,
     itemKey: '',
     itemLabel: '',
+    kind: 'customization',
   });
+  const [sessionUnlockedAdKeys, setSessionUnlockedAdKeys] = useState<Set<string>>(() => new Set());
   const pendingAdUnlockCallbackRef = useRef<((nextState: UserCustomizationState) => void) | null>(null);
   const [serverTier, setServerTier] = useState<SubscriptionTier | null>(null);
   const [serverRole, setServerRole] = useState<UserRole>('member');
@@ -674,6 +823,11 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         setLocalSessionUser(null);
         clearLocalAuthSession(false);
         clearAutoLoginOptOut();
+        const isGoogle = Boolean(
+          fbUser.providerData?.some((p) => p?.providerId === 'google.com')
+        );
+        const provider: ManagedUserProvider = isGoogle ? 'google' : 'email';
+        const platform = detectClientPlatform();
         try {
           await ensureUserDocuments(
             fbUser.uid,
@@ -683,6 +837,21 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           );
         } catch (err) {
           console.error(err);
+        }
+        if (fbUser.email) {
+          try {
+            await upsertManagedUserPresence({
+              uid: fbUser.uid,
+              email: fbUser.email,
+              displayName: fbUser.displayName || fbUser.email.split('@')[0],
+              photoUrl: fbUser.photoURL || '',
+              provider,
+              platform,
+              isVerifiedSuperAdmin: Boolean(fbUser.emailVerified && isVerifiedSuperAdmin(fbUser)),
+            });
+          } catch (err) {
+            console.warn('Managed user presence sync skipped:', err);
+          }
         }
       }
     });
@@ -698,10 +867,15 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Google Identity Services (GIS) One Tap: automatically detects & signs in with the Google account
-  // already logged in on the user's phone/browser (Web & Chrome PWA).
+  // Prepare Google Identity Services (GIS) silently on top-level windows without triggering unsolicited FedCM prompts on cold boot.
   useEffect(() => {
     if (!authReady || firebaseUser || localSessionUser || isAutoLoginOptedOut()) return;
+    if (typeof window === 'undefined') return;
+    try {
+      if (window.self !== window.top) return;
+    } catch {
+      return;
+    }
     const clientId = String((firebaseConfig as any)?.oAuthClientId || '').trim();
     if (!clientId) return;
 
@@ -721,10 +895,10 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       try {
         gis.initialize({
           client_id: clientId,
-          auto_select: true,
-          cancel_on_tap_outside: false,
+          auto_select: false,
+          cancel_on_tap_outside: true,
           itp_support: true,
-          use_fedcm_for_prompt: true,
+          use_fedcm_for_prompt: false,
           callback: async (response: { credential?: string }) => {
             if (!response?.credential || cancelled) return;
             try {
@@ -736,7 +910,6 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
             }
           },
         });
-        gis.prompt();
       } catch {
         // Non-fatal if GIS is blocked by browser privacy extensions or offline mode
       }
@@ -747,6 +920,19 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
     };
   }, [authReady, firebaseUser, localSessionUser]);
+
+  const resolveActiveAuthProvider = useCallback((): ManagedUserProvider => {
+    if (firebaseUser) {
+      const isGoogle = Boolean(
+        firebaseUser.providerData?.some((p) => p?.providerId === 'google.com')
+      );
+      return isGoogle ? 'google' : 'email';
+    }
+    if (localSessionUser) {
+      return localSessionUser.providerId === 'google.com' ? 'android_google' : 'local_email';
+    }
+    return 'email';
+  }, [firebaseUser, localSessionUser]);
 
   const refreshUserStatus = useCallback(async () => {
     const email = user?.email?.trim().toLowerCase();
@@ -761,6 +947,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       const params = new URLSearchParams({
         email,
         displayName: user?.displayName || localState.profile.displayName || '',
+        uid: user?.uid || '',
+        provider: resolveActiveAuthProvider(),
+        platform: detectClientPlatform(),
       });
       const res = await fetch(`/api/user/status?${params.toString()}`);
       if (!res.ok) return;
@@ -783,7 +972,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // keep existing status on transient network error
     }
-  }, [user?.email, user?.displayName, localState.profile.displayName]);
+  }, [user?.email, user?.displayName, user?.uid, localState.profile.displayName, resolveActiveAuthProvider]);
 
   useEffect(() => {
     if (!authReady || !user) {
@@ -800,10 +989,17 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     let unsubProf: (() => void) | null = null;
     let unsubLib: (() => void) | null = null;
     let unsubProg: (() => void) | null = null;
+    let unsubManaged: (() => void) | null = null;
     if (firebaseUser) {
       unsubProf = subscribeUserProfile(firebaseUser.uid, (p) => setCloudProfile(p));
       unsubLib = subscribeUserLibrary(firebaseUser.uid, (l) => setCloudLibrary(l));
       unsubProg = subscribeUserProgress(firebaseUser.uid, (pr) => setCloudProgress(pr));
+      unsubManaged = subscribeOwnManagedUser(firebaseUser.uid, (record) => {
+        if (!record) return;
+        setAccountStatus(record.status);
+        setServerTier(record.tier);
+        setServerRole(normalizeUserRole(record.role));
+      });
     } else {
       setCloudProfile(null);
       setCloudLibrary({});
@@ -811,12 +1007,18 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (user.email) {
+      const provider = resolveActiveAuthProvider();
+      const platform = detectClientPlatform();
       fetch('/api/users/heartbeat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          uid: user.uid,
           email: user.email,
           displayName: user.displayName || localState.profile.displayName || 'Soraka Viewer',
+          photoUrl: user.photoURL || '',
+          provider,
+          platform,
         }),
       })
         .then((r) => (r.ok ? r.json() : null))
@@ -856,9 +1058,10 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       unsubProf?.();
       unsubLib?.();
       unsubProg?.();
+      unsubManaged?.();
       window.clearInterval(statusPoll);
     };
-  }, [authReady, user, firebaseUser, localState.profile.displayName, refreshUserStatus]);
+  }, [authReady, user, firebaseUser, localState.profile.displayName, refreshUserStatus, resolveActiveAuthProvider]);
 
   const activeProfile = useMemo(() => {
     void customAppearanceVersion;
@@ -875,12 +1078,33 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           : localState.profile;
     const uidKey = user ? user.uid : 'guest-viewer';
     const custom = loadCustomProfileAppearance(uidKey);
+    const cloudPhoto = customization.discordProfile?.customPhotoUrl;
+    const cloudBanner = customization.discordProfile?.customBannerUrl;
     return {
       ...base,
-      photoUrl: custom.photoUrl !== undefined ? custom.photoUrl : base.photoUrl,
-      bannerUrl: custom.bannerUrl !== undefined ? custom.bannerUrl : base.bannerUrl,
+      photoUrl:
+        cloudPhoto !== undefined && cloudPhoto !== ''
+          ? cloudPhoto
+          : custom.photoUrl !== undefined && custom.photoUrl !== ''
+            ? custom.photoUrl
+            : base.photoUrl,
+      bannerUrl:
+        cloudBanner !== undefined && cloudBanner !== ''
+          ? cloudBanner
+          : custom.bannerUrl !== undefined && custom.bannerUrl !== ''
+            ? custom.bannerUrl
+            : base.bannerUrl,
     };
-  }, [user, firebaseUser, localSessionUser, cloudProfile, localState.profile, customAppearanceVersion]);
+  }, [
+    user,
+    firebaseUser,
+    localSessionUser,
+    cloudProfile,
+    localState.profile,
+    customAppearanceVersion,
+    customization.discordProfile?.customPhotoUrl,
+    customization.discordProfile?.customBannerUrl,
+  ]);
 
   const activeUidKey = user ? user.uid : 'guest-viewer';
 
@@ -902,6 +1126,16 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const activeLibrary = firebaseUser ? cloudLibrary : localState.library;
   const activeProgress = firebaseUser ? cloudProgress : localState.progress;
 
+  const showMatureNavLink = useMemo(
+    () =>
+      shouldShowMatureNavLink({
+        isKidsMode: Boolean(activeFamilyProfile?.kidsSafe),
+        ageVerified18,
+        matureHubHidden,
+      }),
+    [activeFamilyProfile?.kidsSafe, ageVerified18, matureHubHidden]
+  );
+
   const stateRef = useRef({
     user,
     firebaseUser,
@@ -910,6 +1144,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     activeProgress,
     cloudLibrary,
     cloudProgress,
+    incognitoMode,
   });
   stateRef.current = {
     user,
@@ -919,6 +1154,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     activeProgress,
     cloudLibrary,
     cloudProgress,
+    incognitoMode,
   };
 
   const combinedReviews = useMemo(() => {
@@ -1118,14 +1354,27 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     async (email: string, pass: string, displayName: string) => {
       setAuthError(null);
       clearAutoLoginOptOut();
+      const trimmedEmail = email.trim();
+      const trimmedName = displayName.trim();
       try {
-        const cred = await createUserWithEmailAndPassword(auth, email.trim(), pass);
-        if (cred.user && displayName.trim()) {
+        const cred = await createUserWithEmailAndPassword(auth, trimmedEmail, pass);
+        if (cred.user && trimmedName) {
           try {
-            await updateProfile(cred.user, { displayName: displayName.trim() });
+            await updateProfile(cred.user, { displayName: trimmedName });
           } catch {
             // Profile update non-fatal
           }
+        }
+        if (cred.user && cred.user.email) {
+          void upsertManagedUserPresence({
+            uid: cred.user.uid,
+            email: cred.user.email,
+            displayName: trimmedName || cred.user.displayName || cred.user.email.split('@')[0],
+            photoUrl: cred.user.photoURL || '',
+            provider: 'email',
+            platform: detectClientPlatform(),
+            isVerifiedSuperAdmin: Boolean(cred.user.emailVerified && isVerifiedSuperAdmin(cred.user)),
+          }).catch(() => {});
         }
       } catch (err: any) {
         const code = String(err?.code || '');
@@ -1166,6 +1415,23 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const signOutUser = useCallback(async () => {
+    // Preserve active custom theme, presets, and studio tweaks on this device across logout
+    try {
+      const currentTheme = customizationRef.current;
+      if (currentTheme && (currentTheme.updatedAtMs > 0 || (currentTheme.savedPresets?.length || 0) > 0)) {
+        saveCustomizationLocal('guest', {
+          ...currentTheme,
+          updatedAtMs: currentTheme.updatedAtMs || Date.now(),
+        });
+      }
+      const curUid = stateRef.current.user?.uid || 'guest-viewer';
+      const curMedia = loadCustomProfileAppearance(curUid);
+      if (curMedia.photoUrl || curMedia.bannerUrl) {
+        saveCustomProfileAppearance('guest-viewer', curMedia);
+      }
+    } catch {
+      // Ignore storage snapshot error
+    }
     clearLocalAuthSession(true);
     setLocalSessionUser(null);
     try {
@@ -1202,6 +1468,30 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         ...(prefs.bannerUrl !== undefined ? { bannerUrl: prefs.bannerUrl } : {}),
       });
       setCustomAppearanceVersion((v) => v + 1);
+
+      const safeCloudAvatar =
+        prefs.photoUrl !== undefined
+          ? sanitizeProfileMediaUrl(prefs.photoUrl, MAX_CUSTOM_AVATAR_URL_CHARS)
+          : undefined;
+      const safeCloudBanner =
+        prefs.bannerUrl !== undefined
+          ? sanitizeProfileMediaUrl(prefs.bannerUrl, MAX_CUSTOM_BANNER_URL_CHARS)
+          : undefined;
+
+      if (safeCloudAvatar !== undefined || safeCloudBanner !== undefined) {
+        const prevCustom = customizationRef.current;
+        const nextCustom = fitProfileMediaToPayloadBudget({
+          ...prevCustom,
+          discordProfile: {
+            ...prevCustom.discordProfile,
+            ...(safeCloudAvatar !== undefined ? { customPhotoUrl: safeCloudAvatar } : {}),
+            ...(safeCloudBanner !== undefined ? { customBannerUrl: safeCloudBanner } : {}),
+          },
+          updatedAtMs: Date.now(),
+        });
+        setCustomization(nextCustom);
+        persistCustomizationRef.current?.(nextCustom);
+      }
     }
 
     if (curFirebaseUser) {
@@ -1225,7 +1515,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         firebaseUser: curFirebaseUser,
         activeLibrary: curLib,
         cloudLibrary: curCloudLib,
+        incognitoMode: curIncognito,
       } = stateRef.current;
+      if (!shouldPersistActivity({ incognitoMode: curIncognito })) return;
       const safeId = normalizeMediaId(item.id);
       const uid = curUser ? normalizeMediaId(curUser.uid) : 'guest-viewer';
       const existing = curLib[safeId] || {
@@ -1285,7 +1577,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         firebaseUser: curFirebaseUser,
         activeProgress: curProg,
         cloudProgress: curCloudProg,
+        incognitoMode: curIncognito,
       } = stateRef.current;
+      if (!shouldPersistActivity({ incognitoMode: curIncognito })) return;
       const safeId = normalizeMediaId(item.id);
       const uid = curUser ? normalizeMediaId(curUser.uid) : 'guest-viewer';
       const existing = curProg[safeId] || {
@@ -1646,12 +1940,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     setPricingModalState((prev) => ({ ...prev, isOpen: false }));
   }, []);
 
-  const openCastModal = useCallback((target?: CastTargetPayload | null) => {
-    setCastModalState({ isOpen: true, target: target ?? null });
+  const openCastModal = useCallback((target?: CastTargetPayload | null, initialPairCode?: string) => {
+    setCastModalState({ isOpen: true, target: target ?? null, initialPairCode });
   }, []);
 
   const closeCastModal = useCallback(() => {
-    setCastModalState((prev) => ({ ...prev, isOpen: false }));
+    setCastModalState((prev) => ({ ...prev, isOpen: false, initialPairCode: undefined }));
   }, []);
 
   const enterCastReceiver = useCallback((code: string) => {
@@ -1676,6 +1970,10 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         url.searchParams.delete('tv');
         changed = true;
       }
+      if (url.pathname.replace(/\/+$/, '') === '/cast') {
+        url.pathname = '/';
+        changed = true;
+      }
       if (changed) {
         window.history.replaceState({}, '', url.toString());
       }
@@ -1687,6 +1985,17 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const enterTvWaitMode = useCallback(() => {
     setTvDisplayMode(true);
     setCastModalState((prev) => ({ ...prev, isOpen: false }));
+    try {
+      const url = new URL(window.location.href);
+      if (url.pathname.replace(/\/+$/, '') !== '/cast') {
+        url.pathname = '/cast';
+        url.searchParams.delete('tv');
+        url.searchParams.delete('cast');
+        window.history.replaceState({}, '', url.toString());
+      }
+    } catch {
+      // Ignore history error
+    }
   }, []);
 
   const exitTvWaitMode = useCallback(() => {
@@ -1702,11 +2011,17 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
   const refreshAdConfig = useCallback(async () => {
     try {
-      const res = await fetch('/api/ads/config');
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data?.adConfig) {
-        setAdConfig(sanitizeAdNetworkConfig(data.adConfig));
+      const [cloudCfg, serverCfg] = await Promise.all([
+        fetchCloudAdConfig(),
+        fetch('/api/ads/config')
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => (d?.adConfig ? sanitizeAdNetworkConfig(d.adConfig) : null))
+          .catch(() => null),
+      ]);
+      if (cloudCfg) {
+        setAdConfig(cloudCfg);
+      } else if (serverCfg) {
+        setAdConfig(serverCfg);
       }
     } catch {
       // Keep cached adConfig
@@ -1717,53 +2032,105 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     void refreshAdConfig();
   }, [refreshAdConfig]);
 
-  // Load user's saved customization from localStorage & sync with server
+  // Load user's saved customization from device + server + Firestore without wiping on logout or errors
   useEffect(() => {
     const localStored = loadCustomizationLocal(customizationUserKey);
-    setCustomization(localStored);
+    setCustomization((prev) => mergeCustomizationStates(prev, localStored));
+
     let active = true;
-    void fetch(`/api/customization?userKey=${encodeURIComponent(customizationUserKey)}`)
+    const serverPromise = fetch(`/api/customization?userKey=${encodeURIComponent(customizationUserKey)}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (!active || !data?.customization) return;
-        const remote = sanitizeCustomizationState(data.customization);
-        setCustomization((prev) => {
-          const mergedUnlocked = Array.from(
-            new Set([...(prev.unlockedItems || []), ...(remote.unlockedItems || [])])
-          );
-          const pick =
-            (remote.updatedAtMs || 0) >= (prev.updatedAtMs || 0) ? remote : prev;
-          const nextState: UserCustomizationState = {
-            ...pick,
-            unlockedItems: mergedUnlocked,
-            adsWatchedCount: Math.max(prev.adsWatchedCount || 0, remote.adsWatchedCount || 0),
-          };
-          saveCustomizationLocal(customizationUserKey, nextState);
-          return nextState;
-        });
+        if (!data?.customization) return null;
+        if (data.hasStoredCustomization === false && !(Number(data.customization?.updatedAtMs) > 0)) {
+          return null;
+        }
+        const sanitized = sanitizeCustomizationState(data.customization);
+        return sanitized.updatedAtMs > 0 || (sanitized.savedPresets?.length || 0) > 0
+          ? sanitized
+          : null;
       })
-      .catch(() => {});
+      .catch(() => null);
+
+    const cloudPromise = firebaseUser?.uid
+      ? fetchCloudCustomization(firebaseUser.uid).catch(() => null)
+      : Promise.resolve(null);
+
+    void Promise.all([serverPromise, cloudPromise]).then(([serverRemote, cloudRemote]) => {
+      if (!active) return;
+      const mergedRemote = cloudRemote
+        ? mergeCustomizationStates(serverRemote || DEFAULT_USER_CUSTOMIZATION_STATE, cloudRemote, {
+            preferRemoteWhenEqual: true,
+          })
+        : serverRemote;
+      if (!mergedRemote) return;
+
+      setCustomization((prev) => {
+        const nextState = mergeCustomizationStates(prev, mergedRemote, {
+          preferRemoteWhenEqual: true,
+        });
+        saveCustomizationLocal(customizationUserKey, nextState);
+        const cloudPhoto = nextState.discordProfile?.customPhotoUrl;
+        const cloudBanner = nextState.discordProfile?.customBannerUrl;
+        if (cloudPhoto || cloudBanner) {
+          saveCustomProfileAppearance(customizationUserKey, {
+            ...(cloudPhoto ? { photoUrl: cloudPhoto } : {}),
+            ...(cloudBanner ? { bannerUrl: cloudBanner } : {}),
+          });
+          setCustomAppearanceVersion((v) => v + 1);
+        }
+        // Backfill Firestore cloud doc if signed in and local state was newer than cloud
+        if (
+          firebaseUser?.uid &&
+          nextState.updatedAtMs > (cloudRemote?.updatedAtMs || 0) &&
+          nextState.updatedAtMs > 0
+        ) {
+          void saveCloudCustomization(firebaseUser.uid, nextState);
+        }
+        return nextState;
+      });
+    });
+
     return () => {
       active = false;
     };
-  }, [customizationUserKey]);
+  }, [customizationUserKey, firebaseUser?.uid]);
 
-  // Reactively apply global CSS variables + surface/ambience attributes across the entire website
+  const effectiveSiteTheme = previewSiteTheme || customization.siteTheme;
+
+  // Reactively apply global CSS variables + whole-app theme engine attributes + dynamic Google Fonts
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const root = document.documentElement;
-    const vars = resolveEffectiveThemeCssVars(customization.siteTheme);
+    loadGoogleFontFamily(effectiveSiteTheme.fontDisplay);
+    loadGoogleFontFamily(effectiveSiteTheme.fontBody);
+    const vars = resolveEffectiveThemeCssVars(effectiveSiteTheme);
     for (const [prop, val] of Object.entries(vars)) {
       root.style.setProperty(prop, val);
     }
-    root.setAttribute('data-soraka-surface', customization.siteTheme.surfaceStyle);
-    root.setAttribute('data-soraka-ambience', customization.siteTheme.ambienceEffect);
-    root.setAttribute('data-soraka-radius', customization.siteTheme.radiusPreset);
-  }, [customization.siteTheme]);
+    const customActive =
+      effectiveSiteTheme.templateId !== 'soraka-obsidian' ||
+      hasCustomSiteThemePalette(effectiveSiteTheme);
+    root.setAttribute('data-soraka-custom-theme', customActive ? 'true' : 'false');
+    root.setAttribute('data-soraka-surface', effectiveSiteTheme.surfaceStyle);
+    root.setAttribute('data-soraka-ambience', effectiveSiteTheme.ambienceEffect);
+    root.setAttribute('data-soraka-radius', effectiveSiteTheme.radiusPreset);
+    root.setAttribute('data-soraka-font-scale', effectiveSiteTheme.fontScale || 'normal');
+    root.setAttribute('data-soraka-density', effectiveSiteTheme.cardDensity || 'cozy');
+    root.setAttribute('data-soraka-navbar', effectiveSiteTheme.navbarStyle || 'classic');
+    root.setAttribute('data-soraka-reduced-motion', effectiveSiteTheme.reduceMotion ? 'true' : 'false');
+  }, [effectiveSiteTheme]);
 
   const persistCustomizationState = useCallback(
     (nextState: UserCustomizationState) => {
-      saveCustomizationLocal(customizationUserKey, nextState);
+      const stampedState: UserCustomizationState = {
+        ...sanitizeCustomizationState(nextState),
+        updatedAtMs: Math.max(Date.now(), Number(nextState.updatedAtMs) || 0),
+      };
+      saveCustomizationLocal(customizationUserKey, stampedState);
+      if (firebaseUser?.uid) {
+        void saveCloudCustomization(firebaseUser.uid, stampedState);
+      }
       void (async () => {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         const token = await getFirebaseIdToken();
@@ -1775,12 +2142,38 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           headers,
           body: JSON.stringify({
             userKey: customizationUserKey,
-            customization: nextState,
+            customization: stampedState,
           }),
         });
       })().catch(() => {});
     },
-    [customizationUserKey, getFirebaseIdToken]
+    [customizationUserKey, firebaseUser?.uid, getFirebaseIdToken]
+  );
+  persistCustomizationRef.current = persistCustomizationState;
+
+  const effectiveTierForAds: SubscriptionTier = isSuperAdminAccount
+    ? 'ultimate'
+    : user
+      ? serverTier || 'free'
+      : 'free';
+
+  // VIP, Otaku Legend, and verified Super Admin are ALWAYS 100% ad-free everywhere
+  const isAdFreeUser = useMemo(
+    () => isAdFreeTier(effectiveTierForAds, isSuperAdminAccount ? user?.email : null),
+    [effectiveTierForAds, isSuperAdminAccount, user?.email]
+  );
+
+  // Clear per-session episode/chapter ad unlocks when switching accounts
+  useEffect(() => {
+    setSessionUnlockedAdKeys(new Set());
+  }, [customizationUserKey]);
+
+  const isContentAdUnlocked = useCallback(
+    (contentKey: string) => {
+      if (isAdFreeUser || !adConfig.enabled) return true;
+      return sessionUnlockedAdKeys.has(contentKey);
+    },
+    [adConfig.enabled, isAdFreeUser, sessionUnlockedAdKeys]
   );
 
   const isItemUnlocked = useCallback(
@@ -1789,9 +2182,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         customization,
         itemKey,
         isSuperAdminAccount,
-        adConfig.vipSkipsAds && serverTier !== 'free'
+        isAdFreeUser
       ),
-    [adConfig.vipSkipsAds, customization, isSuperAdminAccount, serverTier]
+    [customization, isAdFreeUser, isSuperAdminAccount]
   );
 
   const openCustomizationStudio = useCallback((initialTab: StudioTabId = 'templates') => {
@@ -1799,6 +2192,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const closeCustomizationStudio = useCallback(() => {
+    setPreviewSiteTheme(null);
     setStudioModalState((prev) => ({ ...prev, isOpen: false }));
   }, []);
 
@@ -1807,10 +2201,27 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       itemKey: string;
       itemLabel: string;
       itemLabelBn?: string;
+      kind?: AdGateContentKind;
       onUnlocked?: (nextState: UserCustomizationState) => void;
     }) => {
       pendingAdUnlockCallbackRef.current = params.onUnlocked || null;
-      if (!adConfig.enabled || isSuperAdminAccount || (adConfig.vipSkipsAds && serverTier !== 'free')) {
+      const isMediaItem = isMediaContentAdKey(params.itemKey);
+
+      if (
+        !adConfig.enabled ||
+        isAdFreeUser ||
+        (isMediaItem && sessionUnlockedAdKeys.has(params.itemKey))
+      ) {
+        if (isMediaItem) {
+          setSessionUnlockedAdKeys((prev) => {
+            const next = new Set(prev);
+            next.add(params.itemKey);
+            return next;
+          });
+          pendingAdUnlockCallbackRef.current?.(customization);
+          pendingAdUnlockCallbackRef.current = null;
+          return;
+        }
         const nextState = grantAdRewardUnlock(customization, params.itemKey);
         setCustomization(nextState);
         persistCustomizationState(nextState);
@@ -1818,19 +2229,40 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         pendingAdUnlockCallbackRef.current = null;
         return;
       }
+
       setRewardedAdState({
         isOpen: true,
         itemKey: params.itemKey,
         itemLabel: params.itemLabel,
         itemLabelBn: params.itemLabelBn,
+        kind: params.kind || (params.itemKey.startsWith('ep:') ? 'episode' : params.itemKey.startsWith('ch:') ? 'chapter' : 'customization'),
       });
     },
-    [adConfig.enabled, adConfig.vipSkipsAds, customization, isSuperAdminAccount, persistCustomizationState, serverTier]
+    [
+      adConfig.enabled,
+      customization,
+      isAdFreeUser,
+      persistCustomizationState,
+      sessionUnlockedAdKeys,
+    ]
   );
 
   const completeRewardedAd = useCallback(async () => {
     const { itemKey } = rewardedAdState;
-    let nextState = grantAdRewardUnlock(customization, itemKey);
+    const isMediaItem = isMediaContentAdKey(itemKey);
+
+    if (isMediaItem && itemKey) {
+      setSessionUnlockedAdKeys((prev) => {
+        const next = new Set(prev);
+        next.add(itemKey);
+        return next;
+      });
+    }
+
+    let nextState = isMediaItem
+      ? customization
+      : grantAdRewardUnlock(customization, itemKey);
+
     try {
       const res = await fetch('/api/ads/track-view', {
         method: 'POST',
@@ -1841,7 +2273,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           itemKey,
         }),
       });
-      if (res.ok) {
+      if (res.ok && !isMediaItem) {
         const data = await res.json();
         if (data?.customization) {
           const serverCust = sanitizeCustomizationState(data.customization);
@@ -1868,9 +2300,11 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       // Keep local granted unlock cleanly
     }
 
-    setCustomization(nextState);
-    persistCustomizationState(nextState);
-    setRewardedAdState({ isOpen: false, itemKey: '', itemLabel: '' });
+    if (!isMediaItem) {
+      setCustomization(nextState);
+      persistCustomizationState(nextState);
+    }
+    setRewardedAdState({ isOpen: false, itemKey: '', itemLabel: '', kind: 'customization' });
     const cb = pendingAdUnlockCallbackRef.current;
     pendingAdUnlockCallbackRef.current = null;
     cb?.(nextState);
@@ -1878,7 +2312,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
   const cancelRewardedAd = useCallback(() => {
     pendingAdUnlockCallbackRef.current = null;
-    setRewardedAdState({ isOpen: false, itemKey: '', itemLabel: '' });
+    setRewardedAdState({ isOpen: false, itemKey: '', itemLabel: '', kind: 'customization' });
   }, []);
 
   const applyCustomizationTemplate = useCallback(
@@ -1916,10 +2350,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   );
 
   const resetCustomizationToDefault = useCallback(() => {
+    setPreviewSiteTheme(null);
     setCustomization((prev) => {
       const next: UserCustomizationState = {
         ...DEFAULT_USER_CUSTOMIZATION_STATE,
         unlockedItems: prev.unlockedItems,
+        savedPresets: prev.savedPresets || [],
         adsWatchedCount: prev.adsWatchedCount,
         adCredits: prev.adCredits,
         updatedAtMs: Date.now(),
@@ -1928,6 +2364,46 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       return next;
     });
   }, [persistCustomizationState]);
+
+  const saveCustomThemePreset = useCallback(
+    (name: string, theme: SiteThemeConfig) => {
+      const cleanName = name.trim().slice(0, 48);
+      if (!cleanName) return;
+      const safeTheme = sanitizeSiteThemeConfig(theme);
+      setCustomization((prev) => {
+        const existing = prev.savedPresets || [];
+        const newPreset: SavedThemePreset = {
+          id: `preset_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          name: cleanName,
+          createdAtMs: Date.now(),
+          siteTheme: { ...safeTheme, templateId: 'custom' },
+        };
+        const next: UserCustomizationState = {
+          ...prev,
+          savedPresets: [newPreset, ...existing].slice(0, 16),
+          updatedAtMs: Date.now(),
+        };
+        persistCustomizationState(next);
+        return next;
+      });
+    },
+    [persistCustomizationState]
+  );
+
+  const deleteCustomThemePreset = useCallback(
+    (presetId: string) => {
+      setCustomization((prev) => {
+        const next: UserCustomizationState = {
+          ...prev,
+          savedPresets: (prev.savedPresets || []).filter((p) => p.id !== presetId),
+          updatedAtMs: Date.now(),
+        };
+        persistCustomizationState(next);
+        return next;
+      });
+    },
+    [persistCustomizationState]
+  );
 
   const contextValue = useMemo(
     () => ({
@@ -2010,6 +2486,8 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       castModalState,
       activeCastCode,
       setActiveCastCode,
+      activePairedCast,
+      setActivePairedCast,
       activeReceiverCode,
       tvDisplayMode,
       openCastModal,
@@ -2019,11 +2497,17 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       enterTvWaitMode,
       exitTvWaitMode,
       customization,
+      effectiveSiteTheme,
+      setPreviewSiteTheme,
+      saveCustomThemePreset,
+      deleteCustomThemePreset,
       adConfig,
       studioModalState,
       openCustomizationStudio,
       closeCustomizationStudio,
       rewardedAdState,
+      isAdFreeUser,
+      isContentAdUnlocked,
       requestAdUnlock,
       completeRewardedAd,
       cancelRewardedAd,
@@ -2044,6 +2528,11 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       ageVerified18,
       verifyAge18,
       revokeAgeVerification18,
+      matureHubHidden,
+      setMatureHubHidden,
+      showMatureNavLink,
+      incognitoMode,
+      setIncognitoMode,
     }),
     [
       user,
@@ -2054,6 +2543,11 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       ageVerified18,
       verifyAge18,
       revokeAgeVerification18,
+      matureHubHidden,
+      setMatureHubHidden,
+      showMatureNavLink,
+      incognitoMode,
+      setIncognitoMode,
       authReady,
       authError,
       detectedDeviceGoogleEmail,
@@ -2120,6 +2614,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       closePricingModal,
       castModalState,
       activeCastCode,
+      activePairedCast,
       activeReceiverCode,
       tvDisplayMode,
       openCastModal,
@@ -2129,11 +2624,16 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       enterTvWaitMode,
       exitTvWaitMode,
       customization,
+      effectiveSiteTheme,
+      saveCustomThemePreset,
+      deleteCustomThemePreset,
       adConfig,
       studioModalState,
       openCustomizationStudio,
       closeCustomizationStudio,
       rewardedAdState,
+      isAdFreeUser,
+      isContentAdUnlocked,
       requestAdUnlock,
       completeRewardedAd,
       cancelRewardedAd,

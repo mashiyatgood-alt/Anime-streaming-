@@ -3,10 +3,22 @@ import assert from 'node:assert/strict';
 import {
   BLUEPRINT_LIMITS,
   coerceMediaType,
+  emailToManagedUserId,
   isValidEntityId,
+  mergeManagedUsers,
   normalizeMediaId,
+  parseEcpmValue,
   validateReviewInput,
 } from './validation';
+import {
+  clampAdCountdownSeconds,
+  computeAdCountdownStep,
+  isAdFreeTier,
+  isMediaContentAdKey,
+  makeChapterAdKey,
+  makeEpisodeAdKey,
+  requiresPreRollAd,
+} from './adGate';
 import {
   calculateReadingProgressPercent,
   calculateVideoProgressPercent,
@@ -15,6 +27,18 @@ import {
   isReadableMediaType,
 } from './progress';
 import { filterAndRankMedia } from './search';
+import {
+  buildInstantSuggestions,
+  buildReaderEyeCareFilter,
+  clearRecentSearches,
+  createTimedSearchCache,
+  getAutoScrollPixelsPerFrame,
+  getRecentSearches,
+  pickSurpriseMedia,
+  recordRecentSearch,
+  removeRecentSearch,
+  withSearchTimeBudget,
+} from './searchExperience';
 import { computePersonalizedRecommendations } from './recommendations';
 import {
   getLanguageBcp47,
@@ -127,17 +151,42 @@ import {
 import { formatAuthGateReason, shouldShowAuthGate } from './authGuard';
 import {
   CUSTOMIZATION_TEMPLATES,
+  DEFAULT_SITE_THEME,
   DEFAULT_USER_CUSTOMIZATION_STATE,
+  UI_FONT_OPTIONS,
 } from '../data/customizationTemplates';
 import {
+  ACTIVE_DEVICE_CUSTOMIZATION_KEY,
   applyTemplateToCustomizationState,
   computeAdRevenueEstimateUsd,
+  exportThemeConfigJson,
+  generateRandomAnimeTheme,
   grantAdRewardUnlock,
+  hasCustomSiteThemePalette,
+  importThemeConfigJson,
   isCustomizationItemUnlocked,
+  mergeCustomizationStates,
   resolveEffectiveThemeCssVars,
   sanitizeAdNetworkConfig,
   sanitizeCustomizationState,
+  sanitizeWallpaperUrl,
 } from './customization';
+import {
+  buildAvailableAudioTracks,
+  detectDubMirrorsFromQualities,
+} from './audioTrackEngine';
+import {
+  filterSearchNoiseAndDoujinshi,
+  isUncensoredOrAdultReleaseTitle,
+  scoreCandidateAgainstVariants,
+} from './titleResolver';
+import {
+  buildAutomatedAnimeIntelligence,
+  CURATED_ANIME_INTELLIGENCE,
+  extractSeriesTitleFromHeadline,
+  findStrictMatchedArtwork,
+  parseAnnRssNewsXml,
+} from './animeIntelligence';
 import {
   isChapterAllowed,
   isEpisodeAllowed,
@@ -773,18 +822,18 @@ test('scheduleHelpers, notifications, and collections compute countdowns, alerts
   assert.equal(makeOfflineChapterKey('solo', 5), 'solo::ch-5');
 });
 
-test('authGuard traps unauthenticated visitors upon interaction or teaser timer and formats bilingual reasons', () => {
+test('authGuard allows free guest browsing without timer trap and triggers login modal on anime/movie/manga click', () => {
   // Logged-in user is never gated
   assert.equal(shouldShowAuthGate({ uid: 'usr-1' }, true, 10), false);
   assert.equal(shouldShowAuthGate({ uid: 'usr-1' }, false, 0), false);
 
-  // Unauthenticated user is gated immediately upon interaction
-  assert.equal(shouldShowAuthGate(null, true, 0), true);
+  // Unauthenticated guest browsing passively (scrolling, exploring, searching) is NEVER auto-trapped by timer
+  assert.equal(shouldShowAuthGate(null, false, 0), false);
+  assert.equal(shouldShowAuthGate(null, false, 4), false);
+  assert.equal(shouldShowAuthGate(null, false, 30), false);
 
-  // Unauthenticated user is gated after teaser countdown (>= 4s)
-  assert.equal(shouldShowAuthGate(null, false, 2), false);
-  assert.equal(shouldShowAuthGate(null, false, 4), true);
-  assert.equal(shouldShowAuthGate(null, false, 8), true);
+  // Unauthenticated guest IS prompted to sign in / create account when clicking an anime, movie, episode, or manga
+  assert.equal(shouldShowAuthGate(null, true, 0), true);
 
   // Bilingual reason text formatting
   const bnWatch = formatAuthGateReason('watch', 'Solo Leveling', 'bn', 12);
@@ -795,13 +844,24 @@ test('authGuard traps unauthenticated visitors upon interaction or teaser timer 
   const enWatch = formatAuthGateReason('watch', 'Solo Leveling', 'en', 12);
   assert.ok(enWatch.includes('Solo Leveling'));
   assert.ok(enWatch.includes('Episode 12'));
-  assert.ok(enWatch.includes('Sign in or sign up is required'));
+  assert.ok(enWatch.includes('Sign in or create an account'));
 
   const bnRead = formatAuthGateReason('read', 'Solo Leveling: Ragnarok', 'bn', 74);
   assert.ok(bnRead.includes('চ্যাপ্টার 74'));
 
-  const enSearch = formatAuthGateReason('search', undefined, 'en');
-  assert.ok(enSearch.includes('Sign in or sign up to search'));
+  const bnSelect = formatAuthGateReason('select', 'One Piece', 'bn');
+  assert.ok(bnSelect.includes('One Piece'));
+  assert.ok(bnSelect.includes('অ্যাকাউন্ট'));
+
+  // Regression guard: App.tsx no longer runs the 4.5s auto-trap timer and allows guest search + dismissible modal
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  const authSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AuthGateModal.tsx'),
+    'utf8'
+  );
+  assert.equal(appSrc.includes('4500'), false);
+  assert.equal(appSrc.includes('onClose={() => setAuthGateData({ open: false })}'), true);
+  assert.equal(authSrc.includes('Close sign in modal and keep browsing'), true);
 });
 
 test('subscriptions strictly gate full episodes and manga chapters behind paid tiers while keeping 3 clear plans', () => {
@@ -1510,6 +1570,43 @@ test('progressive artwork resolver handles Oujisama Romaji spelling, strips epis
     48
   );
   assert.equal(rejectedWrongOnly, null);
+
+  assert.equal(
+    isBlockedSourceImageUrl('https://shikimori.one/images/missing_original.jpg'),
+    true
+  );
+  const taiAriQueries = buildProgressiveTitleQueries(
+    'Tai-Ari deshita. Ojousama wa Kakutou Game nante Shinai'
+  );
+  assert.equal(taiAriQueries.includes('Tai-Ari deshita'), true);
+
+  const saijoLongMatch = pickBestArtworkCandidate(
+    'Saijo no Osewa',
+    [
+      {
+        id: 'saijo-1',
+        titles: [
+          'Saijo no Osewa: Takane no Hana-darake na Meimonkou de, Gakuin Ichi no Ojou-sama (Seikatsu Nouryoku Kaimu) wo Kage kara Osewa suru Koto ni Narimashita',
+        ],
+      },
+    ],
+    (c) => c.titles,
+    60
+  );
+  assert.equal(saijoLongMatch?.item.id, 'saijo-1');
+
+  const taiAriCompactMatch = pickBestArtworkCandidate(
+    'Tai-Ari deshita',
+    [
+      {
+        id: 'taiari-1',
+        titles: ['Taiari deshita.: Ojou-sama wa Kakutou Game nante Shinai'],
+      },
+    ],
+    (c) => c.titles,
+    60
+  );
+  assert.equal(taiAriCompactMatch?.item.id, 'taiari-1');
 });
 
 test('soraka.tv APK v2.1.1 supports bundled brand logo, native fullscreen VTT subtitles, MangaDex cover Referer proxy, doujinshi spam filtering, AniSkip exact intro/outro, universal alias expansion, broken Blogger iframe rejection, Oploverz Full-HD anime, WeebCentral/MangaDex English Full-HD manga, real brand splash logo, and 100+ language translation', () => {
@@ -1558,12 +1655,20 @@ test('soraka.tv APK v2.1.1 supports bundled brand logo, native fullscreen VTT su
   assert.equal(fs.existsSync(splashLogoAsset), true);
   assert.equal(activityMainXml.includes('@drawable/soraka_brand_logo'), true);
   assert.equal(activityMainXml.includes('android:text="S"'), false);
-  assert.equal(config.versionName, '2.1.1');
-  assert.equal(config.versionCode, 13);
-  assert.equal(buildGradle.includes('versionName = "2.1.1"'), true);
-  assert.equal(buildGradle.includes('versionCode = 13'), true);
+  assert.equal(config.versionName, '2.4.0');
+  assert.equal(config.versionCode, 19);
+  assert.equal(buildGradle.includes('versionName = "2.4.0"'), true);
+  assert.equal(buildGradle.includes('versionCode = 19'), true);
+  assert.equal(localServerSrc.includes('syncOtaAssetsFromLive'), true);
+  assert.equal(buildGradle.includes('androidx.work:work-runtime-ktx'), true);
+  assert.equal(fs.existsSync(path.join(apkDir, 'app/src/main/java/tv/soraka/app/SorakaNotificationWorker.kt')), true);
+  assert.equal(localServerSrc.includes('/api/notifications/'), true);
+  assert.equal(mainActivity.includes('onPermissionRequest'), true);
+  assert.equal(mainActivity.includes('enterNativePipMode'), true);
+  assert.equal(mainActivity.includes('scheduleSmartNotificationWorker'), true);
   assert.equal(netSecCfg.includes('127.0.0.1'), true);
   assert.equal(localServerSrc.includes('class SorakaLocalServer'), true);
+  assert.equal(localServerSrc.includes('Dual-server fanout'), true);
   assert.equal(localServerSrc.includes('expandTitleVariants'), true);
   assert.equal(localServerSrc.includes('isBloggerVideoEmbedUrl'), true);
   assert.equal(localServerSrc.includes('isMangaDex -> "https://mangadex.org/"'), true);
@@ -1576,6 +1681,8 @@ test('soraka.tv APK v2.1.1 supports bundled brand logo, native fullscreen VTT su
   assert.equal(localServerSrc.includes('/api/subtitles/search'), true);
   assert.equal(localServerSrc.includes('/api/subtitles/fetch'), true);
   assert.equal(localServerSrc.includes('/api/subtitles/translate'), true);
+  assert.equal(localServerSrc.includes('/api/stream/audio-tracks'), true);
+  assert.equal(localServerSrc.includes('hasStoredCustomization'), true);
   assert.equal(localServerSrc.includes('queryShikimori'), true);
   assert.equal(localServerSrc.includes('path.startsWith("/api/admin/")'), true);
   assert.equal(mainActivity.includes('launchStandaloneApp'), true);
@@ -1598,4 +1705,660 @@ test('soraka.tv APK v2.1.1 supports bundled brand logo, native fullscreen VTT su
   assert.equal(authModalSrc.includes('signInWithEmail'), true);
   assert.equal(authModalSrc.includes('signUpWithEmail'), true);
 });
+
+test('cross-device managed user sync deduplicates cloud + server users and eCPM input accepts decimal rates cleanly', () => {
+  // Deterministic Firestore-safe IDs
+  const idA = emailToManagedUserId('NewViewer+1@Gmail.com');
+  const idB = emailToManagedUserId('newviewer+1@gmail.com');
+  const idC = emailToManagedUserId('other@gmail.com');
+  assert.equal(idA, idB);
+  assert.notEqual(idA, idC);
+  assert.equal(isValidEntityId(idA), true);
+
+  // Merge deduplicates case-insensitively, preserves real UID & elevated moderation, and sorts newest first
+  const now = 2_000_000_000_000;
+  const merged = mergeManagedUsers(
+    [
+      {
+        uid: 'firebaseUid123',
+        email: 'NewUser@gmail.com',
+        displayName: 'Rafi Cloud',
+        provider: 'google',
+        platform: 'mobile_web',
+        tier: 'vip',
+        status: 'active',
+        role: 'member',
+        lastSeenMs: now - 10_000,
+      },
+      {
+        uid: 'firebaseUid456',
+        email: 'email.signup@example.com',
+        displayName: 'Tania',
+        provider: 'email',
+        platform: 'web',
+        tier: 'free',
+        status: 'active',
+        role: 'member',
+        lastSeenMs: now - 1_000,
+      },
+    ],
+    [
+      {
+        email: 'newuser@gmail.com',
+        displayName: 'Rafi APK',
+        provider: 'android_google',
+        platform: 'android_apk',
+        tier: 'free',
+        status: 'active',
+        role: 'member',
+        lastSeenMs: now - 2_000,
+      },
+      {
+        email: 'apk.only@gmail.com',
+        displayName: 'Apk User',
+        provider: 'android_google',
+        platform: 'android_apk',
+        tier: 'free',
+        status: 'active',
+        role: 'member',
+        lastSeenMs: now - 600_000,
+      },
+    ],
+    now
+  );
+
+  assert.equal(merged.length, 3);
+  // Newest first
+  assert.equal(merged[0].email, 'email.signup@example.com');
+  assert.equal(merged[0].isOnline, true);
+  // Deduplicated user keeps real Firebase UID + VIP tier + latest platform/displayName
+  assert.equal(merged[1].email, 'newuser@gmail.com');
+  assert.equal(merged[1].uid, 'firebaseUid123');
+  assert.equal(merged[1].tier, 'vip');
+  assert.equal(merged[1].platform, 'android_apk');
+  assert.equal(merged[1].source, 'both');
+  // Older offline server-only user preserved
+  assert.equal(merged[2].email, 'apk.only@gmail.com');
+  assert.equal(merged[2].isOnline, false);
+
+  // eCPM parsing & AdminDashboardView step="0.01" / min={0} guard
+  assert.equal(parseEcpmValue('4.5'), 4.5);
+  assert.equal(parseEcpmValue('4.75'), 4.75);
+  assert.equal(parseEcpmValue('0'), 0);
+  assert.equal(parseEcpmValue('150'), 100);
+  assert.equal(parseEcpmValue('bad', 4.5), 4.5);
+
+  const adminSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AdminDashboardView.tsx'),
+    'utf8'
+  );
+  assert.equal(adminSrc.includes('step="0.01"'), true);
+  assert.equal(adminSrc.includes('step="0.25"'), false);
+  assert.equal(adminSrc.includes('subscribeAllManagedUsers'), true);
+  assert.equal(adminSrc.includes('adConfigDirtyRef'), true);
+});
+
+test('unskippable episode & chapter ad gate enforces per-episode ads for free users and 100% ad-free access for VIP/Legend/Admin', () => {
+  // VIP, Otaku Legend, and Super Admin are ALWAYS 100% ad-free
+  assert.equal(isAdFreeTier('vip', 'user@example.com'), true);
+  assert.equal(isAdFreeTier('ultimate', 'user@example.com'), true);
+  assert.equal(isAdFreeTier('free', 'mashiyatcat@gmail.com'), true);
+  assert.equal(isAdFreeTier('free', 'mashiyatuse@gmail.com'), true);
+  assert.equal(isAdFreeTier('free', 'starter@example.com'), false);
+
+  // Per-episode & per-chapter isolation: unlocking Ep 1 NEVER unlocks Ep 2
+  const ep1Key = makeEpisodeAdKey('solo-leveling', 1);
+  const ep2Key = makeEpisodeAdKey('solo-leveling', 2);
+  const ch1Key = makeChapterAdKey('one-piece', 1);
+  const ch2Key = makeChapterAdKey('one-piece', 2);
+  assert.equal(ep1Key, 'ep:solo-leveling:1');
+  assert.equal(ep2Key, 'ep:solo-leveling:2');
+  assert.equal(isMediaContentAdKey(ep1Key), true);
+  assert.equal(isMediaContentAdKey(ch1Key), true);
+  assert.equal(isMediaContentAdKey('tpl:discord-nitro-prism'), false);
+
+  const sessionUnlocked = new Set<string>();
+  assert.equal(
+    requiresPreRollAd({
+      tier: 'free',
+      userEmail: 'starter@example.com',
+      adEnabled: true,
+      contentKey: ep1Key,
+      sessionUnlockedKeys: sessionUnlocked,
+    }),
+    true
+  );
+
+  // After watching complete unskippable ad for Episode 1: Ep 1 unlocked, Ep 2 STILL requires ad!
+  sessionUnlocked.add(ep1Key);
+  assert.equal(
+    requiresPreRollAd({
+      tier: 'free',
+      userEmail: 'starter@example.com',
+      adEnabled: true,
+      contentKey: ep1Key,
+      sessionUnlockedKeys: sessionUnlocked,
+    }),
+    false
+  );
+  assert.equal(
+    requiresPreRollAd({
+      tier: 'free',
+      userEmail: 'starter@example.com',
+      adEnabled: true,
+      contentKey: ep2Key,
+      sessionUnlockedKeys: sessionUnlocked,
+    }),
+    true
+  );
+
+  // Chapters follow the exact same per-chapter rule
+  assert.equal(
+    requiresPreRollAd({
+      tier: 'free',
+      userEmail: 'starter@example.com',
+      adEnabled: true,
+      contentKey: ch1Key,
+      sessionUnlockedKeys: sessionUnlocked,
+    }),
+    true
+  );
+  sessionUnlocked.add(ch1Key);
+  assert.equal(
+    requiresPreRollAd({
+      tier: 'free',
+      userEmail: 'starter@example.com',
+      adEnabled: true,
+      contentKey: ch2Key,
+      sessionUnlockedKeys: sessionUnlocked,
+    }),
+    true
+  );
+
+  // VIP & Otaku Legend NEVER require ads even with empty session set
+  assert.equal(
+    requiresPreRollAd({
+      tier: 'vip',
+      userEmail: 'vip@example.com',
+      adEnabled: true,
+      contentKey: ep2Key,
+      sessionUnlockedKeys: new Set(),
+    }),
+    false
+  );
+  assert.equal(
+    requiresPreRollAd({
+      tier: 'ultimate',
+      userEmail: 'legend@example.com',
+      adEnabled: true,
+      contentKey: ch2Key,
+      sessionUnlockedKeys: new Set(),
+    }),
+    false
+  );
+
+  // Unskippable countdown pauses when browser tab is hidden and never goes negative
+  assert.equal(computeAdCountdownStep(12, true), 11);
+  assert.equal(computeAdCountdownStep(12, false), 12);
+  assert.equal(computeAdCountdownStep(0, true), 0);
+  assert.equal(clampAdCountdownSeconds(2), 5);
+  assert.equal(clampAdCountdownSeconds(120), 45);
+  assert.equal(clampAdCountdownSeconds(15), 15);
+
+  // sanitizeAdNetworkConfig always enforces vipSkipsAds: true permanently
+  assert.equal(sanitizeAdNetworkConfig({ vipSkipsAds: false }).vipSkipsAds, true);
+
+  // grantAdRewardUnlock does not permanently pollute customization unlockedItems with ep:/ch: keys
+  const afterEpAd = grantAdRewardUnlock(DEFAULT_USER_CUSTOMIZATION_STATE, ep1Key);
+  assert.equal(afterEpAd.unlockedItems.includes(ep1Key), false);
+
+  // Admin panel no longer shows VIP-skip checkbox and UnskippableAdModal is mounted in App.tsx
+  const adminSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AdminDashboardView.tsx'),
+    'utf8'
+  );
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  const adModalSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/UnskippableAdModal.tsx'),
+    'utf8'
+  );
+  assert.equal(adminSrc.includes('Allow VIP / Legend Members to Skip Ads'), false);
+  assert.equal(adminSrc.includes('VIP & Otaku Legend Subscribers: Always 100% Ad-Free'), true);
+  assert.equal(appSrc.includes('<UnskippableAdModal />'), true);
+  assert.equal(adModalSrc.includes('data-testid="unskippable-ad-modal"'), true);
+  assert.equal(adModalSrc.includes('visibilitychange'), true);
+});
+
+test('zero-lag search experience: instant 1-char suggestions, recent search history, Surprise Me picker, TTL search cache, time-budget race, and reader eye-care/auto-scroll', async () => {
+  // 1. Recent search persistence, deduplication, removal & clear
+  const mem = new Map<string, string>();
+  const mockStore = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+    removeItem: (k: string) => {
+      mem.delete(k);
+    },
+  };
+  assert.deepEqual(getRecentSearches(mockStore), []);
+  recordRecentSearch('a', mockStore); // < 2 chars ignored
+  assert.deepEqual(getRecentSearches(mockStore), []);
+  recordRecentSearch('One Piece', mockStore);
+  recordRecentSearch('Naruto', mockStore);
+  recordRecentSearch('one piece', mockStore); // case-insensitive dedupe & promote to top
+  assert.deepEqual(getRecentSearches(mockStore), ['one piece', 'Naruto']);
+  removeRecentSearch('NARUTO', mockStore);
+  assert.deepEqual(getRecentSearches(mockStore), ['one piece']);
+  clearRecentSearches(mockStore);
+  assert.deepEqual(getRecentSearches(mockStore), []);
+
+  // 2. Instant suggestions work even on 1 character ("a" or "o") and never leak adult titles when SFW
+  const sampleCatalog: any[] = [
+    {
+      id: 'one-piece',
+      title: 'One Piece',
+      mediaType: 'Anime',
+      origin: 'Japanese',
+      rating: 9.7,
+      popularity: 995,
+      genres: ['Action', 'Adventure'],
+      isAdult: false,
+    },
+    {
+      id: 'aot',
+      title: 'Attack on Titan',
+      mediaType: 'Anime',
+      origin: 'Japanese',
+      rating: 9.8,
+      popularity: 990,
+      genres: ['Action', 'Drama'],
+      isAdult: false,
+    },
+    {
+      id: 'adult-a',
+      title: 'Adult Secret Anime',
+      mediaType: 'Anime',
+      origin: 'Japanese',
+      rating: 7.0,
+      popularity: 500,
+      genres: ['Hentai'],
+      isAdult: true,
+    },
+  ];
+
+  const oneCharHits = buildInstantSuggestions(sampleCatalog, 'a', { includeAdult: false });
+  assert.equal(oneCharHits.length, 1);
+  assert.equal(oneCharHits[0].id, 'aot');
+
+  const onePieceHits = buildInstantSuggestions(sampleCatalog, 'one', { includeAdult: false });
+  assert.equal(onePieceHits[0].id, 'one-piece');
+
+  // 3. Surprise Me picker respects SFW, genre, and exclusion
+  const pickedDrama = pickSurpriseMedia(sampleCatalog, {
+    genre: 'Drama',
+    randomFn: () => 0.1,
+  });
+  assert.equal(pickedDrama?.id, 'aot');
+
+  const pickedExcludingAot = pickSurpriseMedia(sampleCatalog, {
+    excludeId: 'aot',
+    randomFn: () => 0.1,
+  });
+  assert.equal(pickedExcludingAot?.id, 'one-piece');
+
+  // 4. Bounded TTL LRU search cache expires stale entries and evicts oldest
+  let fakeNow = 1000;
+  const cache = createTimedSearchCache<string>(2, 500, () => fakeNow);
+  cache.set('k1', 'v1');
+  cache.set('k2', 'v2');
+  assert.equal(cache.get('k1'), 'v1'); // k1 refreshed -> k2 is now oldest
+  cache.set('k3', 'v3'); // evicts k2
+  assert.equal(cache.get('k2'), null);
+  assert.equal(cache.get('k1'), 'v1');
+  fakeNow += 600;
+  assert.equal(cache.get('k1'), null); // expired
+
+  // 5. withSearchTimeBudget resolves fast promises immediately and bounds hanging scrapers
+  const fastVal = await withSearchTimeBudget(Promise.resolve(['One Piece']), 400, []);
+  assert.deepEqual(fastVal, ['One Piece']);
+  const hanging = new Promise<string[]>((resolve) => setTimeout(() => resolve(['Too Late']), 1200));
+  const start = Date.now();
+  const timedOutVal = await withSearchTimeBudget(hanging, 120, []);
+  const elapsed = Date.now() - start;
+  assert.deepEqual(timedOutVal, []);
+  assert.equal(elapsed < 500, true);
+
+  // 6. Reader eye-care filter & auto-scroll speed math
+  assert.equal(buildReaderEyeCareFilter(100, 'off'), 'brightness(100%)');
+  assert.equal(buildReaderEyeCareFilter(82, 'warm'), 'brightness(82%) sepia(22%) saturate(92%)');
+  assert.equal(buildReaderEyeCareFilter(68, 'sepia'), 'brightness(68%) sepia(46%) contrast(94%)');
+  assert.equal(getAutoScrollPixelsPerFrame(0), 0);
+  assert.equal(getAutoScrollPixelsPerFrame(2) > getAutoScrollPixelsPerFrame(1), true);
+  assert.equal(getAutoScrollPixelsPerFrame(3) > getAutoScrollPixelsPerFrame(2), true);
+
+  // 7. Regression guard: SearchExploreView browse effect no longer depends on raw `query` (fixes 1-char lag bug)
+  const searchViewSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/SearchExploreView.tsx'),
+    'utf8'
+  );
+  assert.equal(searchViewSrc.includes('InstantSearchBar'), true);
+  assert.equal(searchViewSrc.includes('hasSearchQuery'), true);
+  assert.equal(searchViewSrc.includes('useDeferredValue'), true);
+});
+
+test('whole-app theme engine supports 18 English/Bengali fonts, live wallpaper/blur/warmth CSS vars, random generator, JSON import/export, and portal modals', () => {
+  // 18 curated fonts including 3 Bengali typefaces
+  assert.equal(UI_FONT_OPTIONS.length, 18);
+  assert.equal(UI_FONT_OPTIONS.some((f) => f.id === 'Hind Siliguri'), true);
+  assert.equal(UI_FONT_OPTIONS.some((f) => f.id === 'Noto Sans Bengali'), true);
+  assert.equal(UI_FONT_OPTIONS.some((f) => f.id === 'Tiro Bangla'), true);
+  assert.equal(UI_FONT_OPTIONS.some((f) => f.id === 'Orbitron'), true);
+
+  // Default obsidian does not trigger custom palette override; any color or wallpaper edit activates it
+  assert.equal(hasCustomSiteThemePalette(DEFAULT_SITE_THEME), false);
+  assert.equal(
+    hasCustomSiteThemePalette({ ...DEFAULT_SITE_THEME, accentColor: '#10b981' }),
+    true
+  );
+  assert.equal(
+    hasCustomSiteThemePalette({
+      ...DEFAULT_SITE_THEME,
+      customWallpaperUrl: 'https://s4.anilist.co/file/anilistcdn/media/anime/banner/151807.jpg',
+    }),
+    true
+  );
+
+  // CSS vars resolve display + body font stacks, RGB tuples, glass blur, wallpaper blur/dim, and eye warmth
+  const customVars = resolveEffectiveThemeCssVars({
+    ...DEFAULT_SITE_THEME,
+    bgColor: '#030b08',
+    accentColor: '#10b981',
+    fontDisplay: 'Orbitron',
+    fontBody: 'Hind Siliguri',
+    glassBlur: 24,
+    wallpaperBlur: 10,
+    wallpaperDim: 60,
+    eyeComfortWarmth: 25,
+  });
+  assert.equal(customVars['--soraka-bg'], '#030b08');
+  assert.equal(customVars['--soraka-bg-rgb'], '3, 11, 8');
+  assert.equal(customVars['--soraka-accent-rgb'], '16, 185, 129');
+  assert.ok(customVars['--font-display'].includes('Orbitron'));
+  assert.ok(customVars['--font-sans'].includes('Hind Siliguri'));
+  assert.equal(customVars['--soraka-glass-blur'], '24px');
+  assert.equal(customVars['--soraka-wallpaper-blur'], '10px');
+  assert.equal(customVars['--soraka-wallpaper-dim'], '0.60');
+  assert.equal(customVars['--soraka-eye-warmth'], '0.25');
+
+  // Wallpaper URL sanitizer rejects dangerous protocols
+  assert.equal(sanitizeWallpaperUrl('javascript:alert(1)'), '');
+  assert.equal(
+    sanitizeWallpaperUrl('https://s4.anilist.co/banner.jpg'),
+    'https://s4.anilist.co/banner.jpg'
+  );
+
+  // Random anime theme generator + JSON export/import round-trip
+  const surprise = generateRandomAnimeTheme(DEFAULT_SITE_THEME);
+  assert.equal(surprise.templateId, 'custom');
+  assert.notEqual(surprise.accentColor, DEFAULT_SITE_THEME.accentColor);
+  const exported = exportThemeConfigJson(surprise);
+  const reimported = importThemeConfigJson(exported);
+  assert.ok(reimported);
+  assert.equal(reimported.accentColor, surprise.accentColor);
+  assert.equal(reimported.fontDisplay, surprise.fontDisplay);
+  assert.equal(importThemeConfigJson('not-valid-json'), null);
+
+  // Sanitizer clamps sliders and preserves savedPresets cleanly
+  const sanitized = sanitizeCustomizationState({
+    siteTheme: {
+      fontDisplay: 'Cinzel',
+      fontBody: 'Tiro Bangla',
+      ambienceEffect: 'embers',
+      glassBlur: 99,
+      wallpaperDim: 5,
+      eyeComfortWarmth: 80,
+      reduceMotion: true,
+    },
+    savedPresets: [
+      { id: 'p1', name: 'Gojo Cyan', siteTheme: { accentColor: '#06b6d4' } },
+      { id: '', name: 'Invalid', siteTheme: {} },
+    ],
+  });
+  assert.equal(sanitized.siteTheme.fontDisplay, 'Cinzel');
+  assert.equal(sanitized.siteTheme.fontBody, 'Tiro Bangla');
+  assert.equal(sanitized.siteTheme.ambienceEffect, 'embers');
+  assert.equal(sanitized.siteTheme.glassBlur, 32);
+  assert.equal(sanitized.siteTheme.wallpaperDim, 20);
+  assert.equal(sanitized.siteTheme.eyeComfortWarmth, 40);
+  assert.equal(sanitized.siteTheme.reduceMotion, true);
+  assert.equal(sanitized.savedPresets?.length, 1);
+
+  // Regression guards: whole-app CSS engine + portal modals + infinite media picker endpoints
+  const cssSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
+  const studioSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/CustomizationStudioModal.tsx'),
+    'utf8'
+  );
+  const libSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/LibraryProfileView.tsx'),
+    'utf8'
+  );
+  const pickerSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/InfiniteAnimeMediaPicker.tsx'),
+    'utf8'
+  );
+  assert.equal(cssSrc.includes('html[data-soraka-custom-theme="true"]'), true);
+  assert.equal(cssSrc.includes('.soraka-swatch-preserve'), true);
+  assert.equal(studioSrc.includes('createPortal(modalContent, document.body)'), true);
+  assert.equal(libSrc.includes('createPortal('), true);
+  assert.equal(pickerSrc.includes('/api/media/anime-avatars'), true);
+  assert.equal(pickerSrc.includes('/api/media/anime-banners'), true);
+});
+
+test('animeIntelligence strictly matches each article to its own series artwork and never assigns unrelated trending images', () => {
+  // Series title extraction from ANN headlines
+  assert.equal(
+    extractSeriesTitleFromHeadline('Solo Leveling Season 2 Anime Reveals New Key Visual'),
+    'Solo Leveling'
+  );
+  assert.equal(
+    extractSeriesTitleFromHeadline('One Piece Anime Announces Egghead Arc Special Broadcast'),
+    'One Piece'
+  );
+
+  const soloArtwork = 'https://s4.anilist.co/file/anilistcdn/media/anime/banner/151807-solo.jpg';
+  const onePieceArtwork = 'https://s4.anilist.co/file/anilistcdn/media/anime/banner/21-onepiece.jpg';
+
+  const mediaPool: MediaItem[] = [
+    {
+      ...SAMPLE_CATALOG[0],
+      id: 'one-piece-live',
+      title: 'One Piece',
+      coverUrl: onePieceArtwork,
+      bannerUrl: onePieceArtwork,
+    },
+  ];
+
+  // Strict matcher returns One Piece ONLY for One Piece, and null (NOT One Piece!) for Solo Leveling when Solo Leveling is absent
+  assert.equal(findStrictMatchedArtwork('One Piece', 'One Piece Theory', {}, mediaPool), onePieceArtwork);
+  assert.equal(findStrictMatchedArtwork('Solo Leveling', 'Solo Leveling Fact', {}, mediaPool), null);
+  assert.equal(
+    findStrictMatchedArtwork('Solo Leveling', 'Solo Leveling Fact', { 'solo leveling': soloArtwork }, mediaPool),
+    soloArtwork
+  );
+
+  // Curated Solo Leveling article MUST keep its own Solo Leveling artwork even when only One Piece is in trending pool
+  const rssXml = `<rss><channel><item><title>Solo Leveling Season 2 Anime Teaser Streams</title><link>https://www.animenewsnetwork.com/news/1</link><description>Sung Jinwoo returns in Season 2.</description><pubDate>Tue, 15 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>`;
+  const parsedRss = parseAnnRssNewsXml(rssXml, { 'solo leveling': soloArtwork });
+  assert.equal(parsedRss.length, 1);
+  assert.equal(parsedRss[0].linkedTitle, 'Solo Leveling');
+  assert.equal(parsedRss[0].imageUrl, soloArtwork);
+
+  const intel = buildAutomatedAnimeIntelligence(
+    mediaPool,
+    new Date('2026-12-16T00:00:00Z'),
+    {},
+    parsedRss
+  );
+
+  const soloCurated = intel.find((a) => a.category === 'facts' && a.linkedTitle === 'Solo Leveling');
+  const onePieceCurated = intel.find((a) => a.category === 'theories' && a.linkedTitle === 'One Piece');
+  assert.ok(soloCurated);
+  assert.ok(onePieceCurated);
+  assert.notEqual(soloCurated.imageUrl, onePieceArtwork);
+  assert.ok(soloCurated.imageUrl.includes('151807'));
+  assert.equal(CURATED_ANIME_INTELLIGENCE.length >= 9, true);
+
+  // Intel reader modal is also portal-mounted
+  const hubSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AnimeIntelligenceHub.tsx'),
+    'utf8'
+  );
+  assert.equal(hubSrc.includes('createPortal('), true);
+  assert.equal(hubSrc.includes('90 * 1000'), true);
+});
+
+test('logout-safe customization persistence preserves custom themes across empty defaults and device sync', () => {
+  // Empty/unset remote state MUST keep updatedAtMs = 0 (never stamped with Date.now())
+  const freshDefault = sanitizeCustomizationState({});
+  assert.equal(freshDefault.updatedAtMs, 0);
+  assert.equal(ACTIVE_DEVICE_CUSTOMIZATION_KEY, 'soraka_active_device_theme_v1');
+
+  const userSaved = sanitizeCustomizationState({
+    siteTheme: {
+      templateId: 'cyberpunk-edgerunners',
+      accentColor: '#ec4899',
+      bgColor: '#090314',
+      fontDisplay: 'Orbitron',
+    },
+    updatedAtMs: 1_700_000_123_456,
+  });
+
+  // Unstored server default returned after reload/logout must NEVER wipe user's customized theme
+  const afterLogoutOrReload = mergeCustomizationStates(userSaved, freshDefault);
+  assert.equal(afterLogoutOrReload.siteTheme.accentColor, '#ec4899');
+  assert.equal(afterLogoutOrReload.siteTheme.templateId, 'cyberpunk-edgerunners');
+  assert.equal(afterLogoutOrReload.updatedAtMs, 1_700_000_123_456);
+
+  // Newer cloud/device theme wins cleanly while preserving local unlockedItems union
+  const cloudNewer = sanitizeCustomizationState({
+    siteTheme: {
+      templateId: 'akatsuki-eclipse',
+      accentColor: '#ef4444',
+    },
+    unlockedItems: ['badge:cloud-sync'],
+    updatedAtMs: 1_800_000_000_000,
+  });
+  const synced = mergeCustomizationStates(
+    { ...userSaved, unlockedItems: ['badge:early-supporter'] },
+    cloudNewer,
+    { preferRemoteWhenEqual: true }
+  );
+  assert.equal(synced.siteTheme.accentColor, '#ef4444');
+  assert.equal(synced.siteTheme.templateId, 'akatsuki-eclipse');
+  assert.ok(synced.unlockedItems.includes('badge:early-supporter'));
+  assert.ok(synced.unlockedItems.includes('badge:cloud-sync'));
+
+  // Regression: PlatformContext saves device snapshot across sign-out and ignores unstored server defaults
+  const platformCtxSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/context/PlatformContext.tsx'),
+    'utf8'
+  );
+  assert.equal(platformCtxSrc.includes('ACTIVE_DEVICE_CUSTOMIZATION_KEY'), true);
+  assert.equal(platformCtxSrc.includes('fetchCloudCustomization'), true);
+  assert.equal(platformCtxSrc.includes('hasStoredCustomization'), true);
+});
+
+test('global audio track engine aggregates Studio Dubs, Unofficial Fan-Dubs, Multi-Audio, and Live Dubs', () => {
+  const sampleQualities = [
+    {
+      title: '720p HD',
+      serverList: [
+        { title: 'Hindi Official Dub', serverId: 's-hi' },
+        { title: 'Bangla Fan Dub v2', serverId: 's-bn-fan' },
+        { title: 'Dual Audio Español Mirror', serverId: 's-es' },
+        { title: 'Original Japanese', serverId: 's-jp' },
+      ],
+    },
+  ];
+  const detected = detectDubMirrorsFromQualities(sampleQualities, {
+    seriesTitle: 'Naruto [English Dub]',
+    provider: 'sanka',
+    includeTitleTaggedServers: true,
+  });
+
+  const hindiStudio = detected.find((t) => t.languageCode === 'hi');
+  const banglaFan = detected.find((t) => t.languageCode === 'bn');
+  const spanishMulti = detected.find((t) => t.languageCode === 'es');
+  const englishSeriesTag = detected.find((t) => t.languageCode === 'en');
+
+  assert.ok(hindiStudio);
+  assert.equal(hindiStudio.source, 'dub-mirror');
+  assert.equal(hindiStudio.originKind, 'official');
+
+  assert.ok(banglaFan);
+  assert.equal(banglaFan.source, 'fan-dub');
+  assert.equal(banglaFan.originKind, 'unofficial');
+
+  assert.ok(spanishMulti);
+  assert.equal(spanishMulti.originKind, 'multi');
+
+  assert.ok(englishSeriesTag);
+
+  const merged = buildAvailableAudioTracks({
+    qualities: sampleQualities,
+    externalDubTracks: detected,
+    hlsAudioTracks: [
+      { id: 0, name: 'Japanese DTS', lang: 'ja', default: true },
+      { id: 1, name: 'English Surround', lang: 'en', default: false },
+    ],
+  });
+  assert.ok(merged.some((t) => t.source === 'fan-dub' && t.languageCode === 'bn'));
+  assert.ok(merged.some((t) => t.source === 'dub-mirror' && t.languageCode === 'hi'));
+  assert.ok(merged.some((t) => t.source === 'hls-native'));
+  assert.ok(merged.some((t) => t.source === 'live-dub' && t.languageCode === 'bn'));
+});
+
+test('uncensored anime and manga priority unlocks official and unofficial uncensored releases when 18+ is active', () => {
+  assert.equal(isUncensoredOrAdultReleaseTitle('Overflow [Uncensored BD]'), true);
+  assert.equal(isUncensoredOrAdultReleaseTitle('Redo of Healer (AT-X Unrated)'), true);
+  assert.equal(isUncensoredOrAdultReleaseTitle('Spy x Family'), false);
+
+  const items: MediaItem[] = [
+    {
+      ...SAMPLE_CATALOG[0],
+      id: 'item-censored',
+      title: 'High School DxD (TV)',
+      genres: ['Action', 'Ecchi'],
+    },
+    {
+      ...SAMPLE_CATALOG[0],
+      id: 'item-doujin-uncensored',
+      title: 'High School DxD Uncensored Doujinshi',
+      genres: ['Doujinshi', 'Hentai'],
+    },
+  ];
+
+  // SFW default strips unsolicited doujinshi noise cleanly
+  const sfwResults = filterSearchNoiseAndDoujinshi(items, 'High School DxD', false, false);
+  assert.equal(sfwResults.some((i) => i.id === 'item-doujin-uncensored'), false);
+
+  // When 18+ is verified and adult/uncensored intent is active, all official & unofficial uncensored titles pass through
+  const unlockedResults = filterSearchNoiseAndDoujinshi(items, 'High School DxD uncensored', true, true);
+  assert.equal(unlockedResults.length, 2);
+
+  // Candidate scorer no longer penalizes uncensored/doujin releases down to 10 when includeAdult is true
+  const sfwScore = scoreCandidateAgainstVariants(['High School DxD'], ['High School DxD Doujinshi']);
+  const adultScore = scoreCandidateAgainstVariants(
+    ['High School DxD'],
+    ['High School DxD Doujinshi'],
+    { includeAdult: true }
+  );
+  assert.equal(sfwScore, 10);
+  assert.ok(adultScore > sfwScore && adultScore >= 40);
+});
+
+
+
 

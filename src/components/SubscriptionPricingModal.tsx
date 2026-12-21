@@ -203,7 +203,7 @@ export function SubscriptionPricingModal({
       role="dialog"
       aria-modal="true"
       aria-label="Subscription Pricing Plans"
-      className="fixed inset-0 z-[999999] bg-[#050508]/92 backdrop-blur-2xl flex items-start sm:items-center justify-center p-3 sm:p-5 overflow-y-auto animate-fade-in"
+      className="fixed inset-0 z-[999999] bg-[#050508]/94 backdrop-blur-sm flex items-start sm:items-center justify-center p-3 sm:p-5 overflow-y-auto animate-fade-in"
       onClick={onClose}
     >
       {/* Background Obsidian-Purple Aurora */}

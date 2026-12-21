@@ -163,7 +163,7 @@ export function SmartDropdown<T extends string | number = string>({
               maxHeight: `${placement.maxHeight}px`,
               zIndex: 9999,
             }}
-            className="max-h-[min(70vh,500px)] overflow-y-auto overscroll-contain rounded-2xl bg-[#0e0b18]/98 backdrop-blur-2xl border border-[#a855f7]/35 shadow-[0_20px_50px_rgba(0,0,0,0.75)] p-1.5 animate-fade-in"
+            className="max-h-[min(70vh,500px)] overflow-y-auto overscroll-contain rounded-2xl bg-[#0e0b18]/98 backdrop-blur-md border border-[#a855f7]/35 shadow-[0_20px_50px_rgba(0,0,0,0.75)] p-1.5 animate-fade-in"
           >
             {options.map((opt) => {
               const isSelected = opt.value === value;

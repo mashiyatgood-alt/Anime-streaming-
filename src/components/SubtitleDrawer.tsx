@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Captions,
   Check,
@@ -15,11 +16,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  SUBTITLE_FPS_PRESETS,
   parseSrtOrVttSubtitles,
   serializeCuesToSrt,
   type OnlineSubtitleTrack,
   type SubtitleCue,
   type SubtitleStylePrefs,
+  type SubtitleSyncDiagnostic,
 } from '../utils/subtitleEngine';
 import {
   POPULAR_TRANSLATE_LANGUAGES,
@@ -55,6 +58,15 @@ interface SubtitleDrawerProps {
   translatingLang: string | null;
   offsetSeconds: number;
   onOffsetChange: (nextOffset: number) => void;
+  speedFactor?: number;
+  onSpeedFactorChange?: (nextSpeed: number) => void;
+  syncDiagnostic?: SubtitleSyncDiagnostic | null;
+  onTryNextTrack?: () => void;
+  isIframeMode?: boolean;
+  iframeClockSec?: number;
+  iframeClockRunning?: boolean;
+  onToggleIframeClock?: () => void;
+  onResetIframeClock?: (seconds?: number) => void;
   prefs: SubtitleStylePrefs;
   onUpdatePrefs: (patch: Partial<SubtitleStylePrefs>) => void;
   onSearch: (query: string, season: number, episode: number) => void;
@@ -86,6 +98,15 @@ export function SubtitleDrawer({
   translatingLang,
   offsetSeconds,
   onOffsetChange,
+  speedFactor = 1.0,
+  onSpeedFactorChange,
+  syncDiagnostic,
+  onTryNextTrack,
+  isIframeMode = false,
+  iframeClockSec = 0,
+  iframeClockRunning = false,
+  onToggleIframeClock,
+  onResetIframeClock,
   prefs,
   onUpdatePrefs,
   onSearch,
@@ -167,7 +188,7 @@ export function SubtitleDrawer({
 
   const handleDownloadActiveSrt = () => {
     if (activeCues.length === 0) return;
-    const srtText = serializeCuesToSrt(activeCues, offsetSeconds);
+    const srtText = serializeCuesToSrt(activeCues, offsetSeconds, speedFactor);
     const blob = new Blob([srtText], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -185,9 +206,9 @@ export function SubtitleDrawer({
 
   const formattedOffset = `${offsetSeconds > 0 ? '+' : ''}${offsetSeconds.toFixed(1)}s`;
 
-  return (
+  const drawerContent = (
     <div
-      className={`${containerMode === 'absolute' ? 'absolute' : 'fixed'} inset-0 z-[70] flex justify-end bg-black/70 backdrop-blur-sm animate-fade-in`}
+      className={`${containerMode === 'absolute' ? 'absolute' : 'fixed'} inset-0 z-[95] flex justify-end bg-black/70 backdrop-blur-sm animate-fade-in`}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -673,6 +694,36 @@ export function SubtitleDrawer({
           ) : (
             /* Sync & Appearance Tab */
             <div className="space-y-4">
+              {/* Automatic Sync Diagnostic Banner */}
+              {syncDiagnostic && syncDiagnostic.status !== 'ok' && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-amber-500/10 border border-amber-400/40 p-3 space-y-2 text-xs text-amber-100"
+                >
+                  <p className="font-semibold leading-relaxed">{syncDiagnostic.message}</p>
+                  <div className="flex flex-wrap gap-2">
+                    {syncDiagnostic.suggestedSpeedFactor && onSpeedFactorChange && (
+                      <button
+                        type="button"
+                        onClick={() => onSpeedFactorChange(syncDiagnostic.suggestedSpeedFactor!)}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-500 text-black font-bold text-[11px] hover:bg-amber-400"
+                      >
+                        Auto-Fit FPS
+                      </button>
+                    )}
+                    {onTryNextTrack && (
+                      <button
+                        type="button"
+                        onClick={onTryNextTrack}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold text-[11px]"
+                      >
+                        Try Next Subtitle
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Timing Sync */}
               <div className="rounded-xl bg-[#130e20] border border-white/[0.08] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -682,30 +733,116 @@ export function SubtitleDrawer({
                   </span>
                   <button
                     type="button"
-                    onClick={() => onOffsetChange(0)}
+                    onClick={() => {
+                      onOffsetChange(0);
+                      onSpeedFactorChange?.(1.0);
+                    }}
                     className="text-[11px] font-mono-nums font-bold px-2 py-0.5 rounded bg-[#a855f7]/20 text-[#f0abfc] hover:bg-[#a855f7]/35"
-                    title="Click to reset timing offset to 0.0s"
+                    title="Click to reset timing offset & FPS speed"
                   >
-                    {formattedOffset} {offsetSeconds !== 0 ? '· Reset' : ''}
+                    {formattedOffset}
+                    {Math.abs(speedFactor - 1.0) > 0.002 ? ` · ${speedFactor.toFixed(3)}×` : ''}
+                    {offsetSeconds !== 0 || Math.abs(speedFactor - 1.0) > 0.002 ? ' · Reset' : ''}
                   </button>
                 </div>
                 <p className="text-[11px] text-[#9BA1AE]">
-                  Use negative (-) if subtitles appear late, or positive (+) if they appear early.
+                  Tap negative (-) if subtitles appear late after voice, or positive (+) if they appear too early. Saved automatically for this series.
                 </p>
-                <div className="grid grid-cols-5 gap-1.5">
-                  {[-1.0, -0.5, -0.1, 0.1, 0.5].map((delta) => (
+                <div className="grid grid-cols-6 gap-1.5">
+                  {[-5.0, -2.0, -0.5, 0.5, 2.0, 5.0].map((delta) => (
                     <button
                       key={delta}
                       type="button"
                       onClick={() =>
                         onOffsetChange(Math.round((offsetSeconds + delta) * 10) / 10)
                       }
-                      className="py-2 rounded-lg bg-[#1b142e] hover:bg-[#2a1f47] text-xs font-mono-nums font-semibold text-white border border-white/10"
+                      className="py-2 rounded-lg bg-[#1b142e] hover:bg-[#2a1f47] text-[11px] font-mono-nums font-semibold text-white border border-white/10"
                     >
                       {delta > 0 ? `+${delta}s` : `${delta}s`}
                     </button>
                   ))}
                 </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[-0.2, -0.1, 0.1, 0.2].map((delta) => (
+                    <button
+                      key={delta}
+                      type="button"
+                      onClick={() =>
+                        onOffsetChange(Math.round((offsetSeconds + delta) * 10) / 10)
+                      }
+                      className="py-1.5 rounded-lg bg-[#161026] hover:bg-[#241a3d] text-[11px] font-mono-nums text-[#CBD0DA] border border-white/[0.06]"
+                    >
+                      {delta > 0 ? `+${delta}s` : `${delta}s`}
+                    </button>
+                  ))}
+                </div>
+
+                {/* FPS Drift Correction */}
+                {onSpeedFactorChange && (
+                  <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                    <span className="block text-[11px] font-semibold text-[#e9d5ff]">
+                      FPS / Speed Drift Fix (if sync drifts over time)
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {SUBTITLE_FPS_PRESETS.map((preset) => {
+                        const active = Math.abs(speedFactor - preset.speedFactor) < 0.002;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => onSpeedFactorChange(preset.speedFactor)}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-semibold border transition-colors ${
+                              active
+                                ? 'bg-[#a855f7] text-white border-[#c084fc]'
+                                : 'bg-[#1b142e] text-[#CBD0DA] border-white/10 hover:text-white'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Manual Clock Control for Embed/Iframe Players */}
+                {isIframeMode && onToggleIframeClock && (
+                  <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-[#e9d5ff]">Embed Mirror Clock</span>
+                      <span className="font-mono-nums text-[#f0abfc]">
+                        {Math.floor(iframeClockSec / 60)}:{String(Math.floor(iframeClockSec % 60)).padStart(2, '0')}
+                        {iframeClockRunning ? ' · Running' : ' · Paused'}
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-[#9BA1AE]">
+                      Embed players hide their internal playback time. Pause/Sync when the player finishes loading or skips an ad.
+                    </p>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={onToggleIframeClock}
+                        className="py-1.5 rounded-lg bg-[#a855f7]/25 hover:bg-[#a855f7]/40 border border-[#a855f7]/45 text-[11px] font-bold text-white"
+                      >
+                        {iframeClockRunning ? 'Pause Clock' : 'Resume Clock'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onResetIframeClock?.(0)}
+                        className="py-1.5 rounded-lg bg-[#1b142e] hover:bg-[#2a1f47] border border-white/10 text-[11px] font-semibold text-[#CBD0DA]"
+                      >
+                        Restart 0:00
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onResetIframeClock?.(Math.max(0, iframeClockSec - 10))}
+                        className="py-1.5 rounded-lg bg-[#1b142e] hover:bg-[#2a1f47] border border-white/10 text-[11px] font-semibold text-[#CBD0DA]"
+                      >
+                        -10s
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Font Size */}
@@ -856,4 +993,9 @@ export function SubtitleDrawer({
       </div>
     </div>
   );
+
+  if (containerMode === 'fixed' && typeof document !== 'undefined') {
+    return createPortal(drawerContent, document.body);
+  }
+  return drawerContent;
 }

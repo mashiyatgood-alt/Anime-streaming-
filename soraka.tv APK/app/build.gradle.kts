@@ -19,8 +19,8 @@ android {
         applicationId = "tv.soraka.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 13
-        versionName = "2.1.1"
+        versionCode = 19
+        versionName = "2.4.0"
 
         buildConfigField("String", "SORAKA_LIVE_URL", "\"$liveSyncUrl\"")
         buildConfigField("String", "SORAKA_FALLBACK_URL", "\"$fallbackSyncUrl\"")
@@ -71,5 +71,6 @@ dependencies {
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("androidx.browser:browser:1.8.0")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("com.google.android.material:material:1.12.0")
 }

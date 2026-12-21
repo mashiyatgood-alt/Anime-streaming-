@@ -8,6 +8,7 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.zip.GZIPInputStream
@@ -75,6 +76,7 @@ class SorakaLocalServer(
 
     fun start(): Int {
         if (running.get()) return port
+        hydratePersistedCaches()
         val socket = try {
             ServerSocket(port, 64, InetAddress.getByName("127.0.0.1"))
         } catch (_: Exception) {
@@ -238,11 +240,111 @@ class SorakaLocalServer(
         writeJson(out, 404, """{"error":"Asset not found"}""")
     }
 
+    private fun otaDir(): File = File(context.filesDir, "webapp_ota")
+
     private fun readAssetBytes(assetPath: String): ByteArray? {
+        val rel = assetPath.removePrefix("webapp/").trimStart('/')
+        if (rel.isNotEmpty() && !rel.contains("..")) {
+            val otaFile = File(otaDir(), rel)
+            if (otaFile.exists() && otaFile.isFile) {
+                val data = runCatching { otaFile.readBytes() }.getOrNull()
+                if (data != null && data.isNotEmpty()) return data
+            }
+        }
         return try {
             context.assets.open(assetPath).use { it.readBytes() }
         } catch (_: Exception) {
             null
+        }
+    }
+
+    @Volatile
+    private var otaSyncInProgress = false
+
+    fun syncOtaAssetsFromLive(extraBases: List<String> = emptyList()): Boolean {
+        if (otaSyncInProgress) return false
+        otaSyncInProgress = true
+        try {
+            val bases = (extraBases + getLiveSyncBases())
+                .map { it.trim().trimEnd('/') }
+                .filter { it.startsWith("http") }
+                .distinct()
+            for (base in bases) {
+                val htmlBytes = downloadLiveBytes("$base/index.html", 8000) ?: continue
+                val html = String(htmlBytes, StandardCharsets.UTF_8)
+                if (!html.contains("id=\"root\"") && !html.contains("id='root'")) continue
+
+                val existingIndex = File(otaDir(), "index.html")
+                if (existingIndex.exists() && runCatching { existingIndex.readBytes().contentEquals(htmlBytes) }.getOrDefault(false)) {
+                    prefs.edit().putLong("ota_synced_at_ms", System.currentTimeMillis()).apply()
+                    return true
+                }
+
+                val assetRefs = LinkedHashSet<String>()
+                val attrRegex = Regex("""(?:src|href)=["'](/[^"'?#\s]+)["']""", RegexOption.IGNORE_CASE)
+                attrRegex.findAll(html).forEach { match ->
+                    val ref = match.groupValues[1].trimStart('/')
+                    if (ref.isNotEmpty() && !ref.contains("..") && (ref.startsWith("assets/") || ref.endsWith(".webmanifest") || ref.endsWith(".png") || ref.endsWith(".svg") || ref.endsWith(".js") || ref.endsWith(".css"))) {
+                        assetRefs.add(ref)
+                    }
+                }
+                assetRefs.add("manifest.webmanifest")
+
+                val staging = File(context.filesDir, "webapp_ota_staging")
+                runCatching { staging.deleteRecursively() }
+                staging.mkdirs()
+                File(staging, "index.html").writeBytes(htmlBytes)
+
+                var criticalMissing = false
+                for (rel in assetRefs) {
+                    val data = downloadLiveBytes("$base/$rel", 10000)
+                    if (data != null && data.isNotEmpty()) {
+                        val dest = File(staging, rel)
+                        dest.parentFile?.mkdirs()
+                        dest.writeBytes(data)
+                    } else if (rel.startsWith("assets/") && (rel.endsWith(".js") || rel.endsWith(".css"))) {
+                        criticalMissing = true
+                        break
+                    }
+                }
+
+                if (!criticalMissing) {
+                    val target = otaDir()
+                    runCatching { target.deleteRecursively() }
+                    if (staging.renameTo(target)) {
+                        prefs.edit().putLong("ota_synced_at_ms", System.currentTimeMillis()).apply()
+                        return true
+                    }
+                } else {
+                    runCatching { staging.deleteRecursively() }
+                }
+            }
+            return false
+        } finally {
+            otaSyncInProgress = false
+        }
+    }
+
+    private fun downloadLiveBytes(urlStr: String, timeoutMs: Int): ByteArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = true
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("User-Agent", "SorakaTV-Android-OTA/${BuildConfig.VERSION_NAME}")
+            }
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.use { it.readBytes() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -273,10 +375,12 @@ class SorakaLocalServer(
 
         when {
             path == "/api/health" -> {
-                writeJson(out, 200, """{"ok":true,"mode":"android-standalone","port":$port}""")
+                val otaSyncedAt = prefs.getLong("ota_synced_at_ms", 0L)
+                writeJson(out, 200, """{"ok":true,"mode":"android-standalone","port":$port,"otaSyncedAtMs":$otaSyncedAt}""")
             }
 
             path == "/api/apk-meta" -> {
+                val otaSyncedAt = prefs.getLong("ota_synced_at_ms", 0L)
                 val cfg = JSONObject().apply {
                     put("appName", "soraka.tv")
                     put("applicationId", "tv.soraka.app")
@@ -288,6 +392,7 @@ class SorakaLocalServer(
                     put("apkReady", true)
                     put("apkSizeBytes", 0)
                     put("apkDownloadUrl", "/api/download-apk")
+                    put("otaSyncedAtMs", otaSyncedAt)
                     put("config", cfg)
                 }
                 writeJson(out, 200, res.toString())
@@ -314,30 +419,54 @@ class SorakaLocalServer(
 
             path == "/api/customization" && req.method == "GET" -> {
                 val userKey = (q["userKey"] ?: q["email"] ?: "guest").trim().lowercase(Locale.US).ifEmpty { "guest" }
-                writeJson(out, 200, JSONObject().put("customization", loadCustomization(userKey)).toString())
+                val hasStored = prefs.contains("cust_$userKey")
+                writeJson(
+                    out,
+                    200,
+                    JSONObject()
+                        .put("customization", loadCustomization(userKey))
+                        .put("hasStoredCustomization", hasStored)
+                        .toString()
+                )
             }
 
             path == "/api/customization" && req.method == "PUT" -> {
                 val userKey = bodyJson.optString("userKey", bodyJson.optString("email", "guest")).trim().lowercase(Locale.US).ifEmpty { "guest" }
                 val incoming = bodyJson.optJSONObject("customization") ?: loadCustomization(userKey)
                 saveCustomization(userKey, incoming)
-                writeJson(out, 200, JSONObject().put("customization", incoming).toString())
+                writeJson(
+                    out,
+                    200,
+                    JSONObject()
+                        .put("customization", incoming)
+                        .put("hasStoredCustomization", true)
+                        .toString()
+                )
             }
 
-            path.startsWith("/api/admin/") -> {
+            path.startsWith("/api/admin/") || path.startsWith("/api/mature-hub") || path.startsWith("/api/notifications/") -> {
                 relayToLiveServer(req, out)
             }
 
             path == "/api/user/status" -> {
                 val email = (q["email"] ?: "").trim().lowercase(Locale.US)
+                val displayName = (q["displayName"] ?: "").trim()
+                val uid = (q["uid"] ?: "").trim()
+                val provider = (q["provider"] ?: "").trim()
+                val platform = (q["platform"] ?: "android_apk").trim().ifEmpty { "android_apk" }
                 val isSuper = isSuperAdminEmail(email)
                 var handled = false
+                val queryBuilder = StringBuilder("email=${encodeUrl(email)}&platform=${encodeUrl(platform)}")
+                if (displayName.isNotEmpty()) queryBuilder.append("&displayName=${encodeUrl(displayName)}")
+                if (uid.isNotEmpty()) queryBuilder.append("&uid=${encodeUrl(uid)}")
+                if (provider.isNotEmpty()) queryBuilder.append("&provider=${encodeUrl(provider)}")
+                val qs = queryBuilder.toString()
                 for (liveBase in getLiveSyncBases()) {
                     try {
-                        val targetUrl = URL("$liveBase/api/user/status?email=${encodeUrl(email)}")
+                        val targetUrl = URL("$liveBase/api/user/status?$qs")
                         val conn = targetUrl.openConnection() as HttpURLConnection
-                        conn.connectTimeout = 2500
-                        conn.readTimeout = 3500
+                        conn.connectTimeout = 5000
+                        conn.readTimeout = 7000
                         if (conn.responseCode in 200..299) {
                             val bytes = conn.inputStream.use { it.readBytes() }
                             writeResponse(out, 200, "application/json; charset=utf-8", bytes)
@@ -363,31 +492,63 @@ class SorakaLocalServer(
                 val email = bodyJson.optString("email", "").trim().lowercase(Locale.US)
                 val displayName = bodyJson.optString("displayName", "Soraka Viewer")
                 val isSuper = isSuperAdminEmail(email)
+                val enrichedJson = JSONObject(bodyJson.toString()).apply {
+                    if (optString("platform", "").isBlank()) {
+                        put("platform", "android_apk")
+                    }
+                }
+                val payloadBytes = enrichedJson.toString().toByteArray(Charsets.UTF_8)
+                val bases = getLiveSyncBases()
                 var handled = false
-                for (liveBase in getLiveSyncBases()) {
+                var respondedBase: String? = null
+                for (liveBase in bases) {
                     try {
                         val targetUrl = URL("$liveBase/api/users/heartbeat")
                         val conn = targetUrl.openConnection() as HttpURLConnection
                         conn.requestMethod = "POST"
-                        conn.connectTimeout = 2500
-                        conn.readTimeout = 3500
+                        conn.connectTimeout = 6000
+                        conn.readTimeout = 8000
                         conn.setRequestProperty("Content-Type", "application/json")
                         conn.doOutput = true
-                        conn.outputStream.use { it.write(req.body) }
+                        conn.outputStream.use { it.write(payloadBytes) }
                         if (conn.responseCode in 200..299) {
                             val bytes = conn.inputStream.use { it.readBytes() }
                             writeResponse(out, 200, "application/json; charset=utf-8", bytes)
                             handled = true
+                            respondedBase = liveBase
                             break
                         }
                     } catch (_: Exception) {
                         // try next live sync base
                     }
                 }
+                // Dual-server fanout: mirror heartbeat to any remaining live sync servers asynchronously
+                val remainingBases = bases.filter { it != respondedBase }
+                if (remainingBases.isNotEmpty() && email.contains("@")) {
+                    Thread {
+                        for (extraBase in remainingBases) {
+                            try {
+                                val targetUrl = URL("$extraBase/api/users/heartbeat")
+                                val conn = targetUrl.openConnection() as HttpURLConnection
+                                conn.requestMethod = "POST"
+                                conn.connectTimeout = 6000
+                                conn.readTimeout = 8000
+                                conn.setRequestProperty("Content-Type", "application/json")
+                                conn.doOutput = true
+                                conn.outputStream.use { it.write(payloadBytes) }
+                                conn.responseCode
+                                conn.disconnect()
+                            } catch (_: Exception) {
+                                // Best-effort secondary sync
+                            }
+                        }
+                    }.start()
+                }
                 if (!handled) {
                     val u = JSONObject().apply {
                         put("email", email)
                         put("displayName", displayName)
+                        put("platform", "android_apk")
                         put("tier", if (isSuper) "ultimate" else "free")
                         put("status", if (isSuper) "whitelisted" else "active")
                         put("role", if (isSuper) "super_admin" else "member")
@@ -459,8 +620,21 @@ class SorakaLocalServer(
                     return
                 }
                 val payload = buildHomeFeed()
-                homeFeedCache = CacheEntry(System.currentTimeMillis() + 15 * 60_000L, payload)
-                writeJson(out, 200, payload)
+                val parsed = runCatching { JSONObject(payload) }.getOrNull()
+                val hasItems = parsed != null && (
+                    (parsed.optJSONArray("ongoing")?.length() ?: 0) > 0 ||
+                    (parsed.optJSONArray("completed")?.length() ?: 0) > 0 ||
+                    (parsed.optJSONArray("trending")?.length() ?: 0) > 0 ||
+                    (parsed.optJSONArray("manga")?.length() ?: 0) > 0
+                )
+                val finalPayload = if (hasItems) {
+                    homeFeedCache = CacheEntry(System.currentTimeMillis() + 15 * 60_000L, payload)
+                    persistJsonCache("cache_home_feed", payload)
+                    payload
+                } else {
+                    cached?.value ?: prefs.getString("cache_home_feed", null) ?: payload
+                }
+                writeJson(out, 200, finalPayload)
             }
 
             path == "/api/manga-feed" -> {
@@ -471,8 +645,21 @@ class SorakaLocalServer(
                     return
                 }
                 val payload = buildMangaFeed()
-                mangaFeedCache = CacheEntry(System.currentTimeMillis() + 15 * 60_000L, payload)
-                writeJson(out, 200, payload)
+                val parsed = runCatching { JSONObject(payload) }.getOrNull()
+                val hasItems = parsed != null && (
+                    (parsed.optJSONArray("trending")?.length() ?: 0) > 0 ||
+                    (parsed.optJSONArray("latestReleases")?.length() ?: 0) > 0 ||
+                    (parsed.optJSONArray("manhwa")?.length() ?: 0) > 0 ||
+                    (parsed.optJSONArray("manga")?.length() ?: 0) > 0
+                )
+                val finalPayload = if (hasItems) {
+                    mangaFeedCache = CacheEntry(System.currentTimeMillis() + 15 * 60_000L, payload)
+                    persistJsonCache("cache_manga_feed", payload)
+                    payload
+                } else {
+                    cached?.value ?: prefs.getString("cache_manga_feed", null) ?: payload
+                }
+                writeJson(out, 200, finalPayload)
             }
 
             path == "/api/schedule" -> {
@@ -483,8 +670,16 @@ class SorakaLocalServer(
                     return
                 }
                 val payload = buildScheduleFeed()
-                scheduleCache = CacheEntry(System.currentTimeMillis() + 15 * 60_000L, payload)
-                writeJson(out, 200, payload)
+                val parsed = runCatching { JSONObject(payload) }.getOrNull()
+                val hasEntries = (parsed?.optJSONArray("entries")?.length() ?: 0) > 0
+                val finalPayload = if (hasEntries) {
+                    scheduleCache = CacheEntry(System.currentTimeMillis() + 15 * 60_000L, payload)
+                    persistJsonCache("cache_schedule_feed", payload)
+                    payload
+                } else {
+                    cached?.value ?: prefs.getString("cache_schedule_feed", null) ?: payload
+                }
+                writeJson(out, 200, finalPayload)
             }
 
             path == "/api/news-pulse" -> {
@@ -529,12 +724,20 @@ class SorakaLocalServer(
 
             path == "/api/resolve-anime" -> {
                 val title = (q["title"] ?: "").trim()
-                val item = resolveAnimeByTitle(title)
+                val includeAdult = q["includeAdult"] == "1" || q["includeAdult"] == "true"
+                val item = resolveAnimeByTitle(title, includeAdult)
                 if (item != null) {
                     writeJson(out, 200, JSONObject().put("item", item).toString())
                 } else {
                     writeJson(out, 200, """{"item":null}""")
                 }
+            }
+
+            path == "/api/stream/audio-tracks" -> {
+                val title = (q["title"] ?: "").trim()
+                val ep = ((q["ep"] ?: q["episode"])?.toIntOrNull() ?: 1).coerceAtLeast(1)
+                val mediaType = q["mediaType"] ?: "Anime"
+                writeJson(out, 200, resolveGlobalAudioTracksJson(title, ep, mediaType))
             }
 
             path == "/api/stream/episode" || path.startsWith("/api/sanka/episode/") -> {
@@ -553,7 +756,8 @@ class SorakaLocalServer(
                 val title = (q["title"] ?: "").trim()
                 val ep = ((q["ep"] ?: q["episode"])?.toIntOrNull() ?: 1).coerceAtLeast(1)
                 val mediaType = q["mediaType"] ?: "Anime"
-                writeJson(out, 200, resolveStreamByTitle(title, ep, mediaType))
+                val includeAdult = q["includeAdult"] == "1" || q["includeAdult"] == "true"
+                writeJson(out, 200, resolveStreamByTitle(title, ep, mediaType, includeAdult))
             }
 
             path == "/api/stream/server" || path.startsWith("/api/sanka/server/") -> {
@@ -675,24 +879,37 @@ class SorakaLocalServer(
         } else {
             emptyList()
         }
+        val jikanPopularAnime = if (ani.trending.length() == 0 && shikiPopularAnime.isEmpty()) {
+            fetchJikanTop("anime", 1)
+        } else {
+            emptyList()
+        }
+        val animeBackupPool = if (shikiPopularAnime.isNotEmpty()) shikiPopularAnime else jikanPopularAnime
+
         val shikiPopularManga = if (ani.manga.length() == 0) {
             fetchShikimoriPopular("mangas", 12)
         } else {
             emptyList()
         }
+        val jikanPopularManga = if (ani.manga.length() == 0 && shikiPopularManga.isEmpty()) {
+            fetchJikanTop("manga", 1)
+        } else {
+            emptyList()
+        }
+        val mangaBackupPool = if (shikiPopularManga.isNotEmpty()) shikiPopularManga else jikanPopularManga
 
         val ongoing = when {
             sanka.first.length() > 0 -> sanka.first
             ani.ongoingFallback.length() > 0 -> ani.ongoingFallback
-            else -> JSONArray().apply { shikiPopularAnime.take(12).forEach { put(it) } }
+            else -> JSONArray().apply { animeBackupPool.take(12).forEach { put(it) } }
         }
         val completed = when {
             sanka.second.length() > 0 -> sanka.second
             ani.completedFallback.length() > 0 -> ani.completedFallback
-            else -> JSONArray().apply { shikiPopularAnime.drop(4).take(12).forEach { put(it) } }
+            else -> JSONArray().apply { animeBackupPool.drop(4).take(12).ifEmpty { animeBackupPool.take(12) }.forEach { put(it) } }
         }
         val trending = if (ani.trending.length() > 0) ani.trending else JSONArray().apply {
-            val pool = if (shikiPopularAnime.isNotEmpty()) shikiPopularAnime.take(5) else {
+            val pool = if (animeBackupPool.isNotEmpty()) animeBackupPool.take(5) else {
                 (0 until min(5, ongoing.length())).map { JSONObject(ongoing.getJSONObject(it).toString()) }
             }
             pool.forEachIndexed { idx, rawItem ->
@@ -703,7 +920,7 @@ class SorakaLocalServer(
         }
         val manga = when {
             ani.manga.length() > 0 -> ani.manga
-            shikiPopularManga.isNotEmpty() -> JSONArray().apply { shikiPopularManga.forEach { put(it) } }
+            mangaBackupPool.isNotEmpty() -> JSONArray().apply { mangaBackupPool.take(12).forEach { put(it) } }
             else -> queryMangaDex("solo", false)
         }
 
@@ -711,6 +928,7 @@ class SorakaLocalServer(
         if (sanka.first.length() > 0 || sanka.second.length() > 0) sources.put("Sanka Vollerei / Otakudesu Live")
         if (ani.trending.length() > 0 || ani.manga.length() > 0) sources.put("AniList Worldwide")
         if (shikiPopularAnime.isNotEmpty() || shikiPopularManga.isNotEmpty()) sources.put("Shikimori / MAL Global Index")
+        if (jikanPopularAnime.isNotEmpty() || jikanPopularManga.isNotEmpty()) sources.put("Jikan / MAL Global Index")
         if (sources.length() == 0) sources.put("soraka.tv Local Engine")
 
         return JSONObject().apply {
@@ -877,24 +1095,53 @@ class SorakaLocalServer(
             return out
         }
 
-        val trending = mapSection("trendingHero")
-        val manhwa = mapSection("manhwa")
-        val manga = mapSection("manga")
-        val manhua = mapSection("manhua")
-        val comics = queryMangaDexGlobalComics()
+        var trending = mapSection("trendingHero")
+        var manhwa = mapSection("manhwa")
+        var manga = mapSection("manga")
+        var manhua = mapSection("manhua")
+        var comics = queryMangaDexGlobalComics()
+
+        if (trending.length() == 0 || (manhwa.length() == 0 && manga.length() == 0 && manhua.length() == 0)) {
+            val backupPool = ArrayList<JSONObject>()
+            backupPool.addAll(fetchShikimoriPopular("mangas", 24))
+            if (backupPool.isEmpty()) {
+                backupPool.addAll(fetchJikanTop("manga", 1))
+            }
+            if (backupPool.isNotEmpty()) {
+                if (trending.length() == 0) {
+                    trending = JSONArray().apply { backupPool.take(6).forEach { put(it) } }
+                }
+                if (manga.length() == 0) {
+                    val jp = backupPool.filter { it.optString("mediaType").equals("Manga", true) }.ifEmpty { backupPool }
+                    manga = JSONArray().apply { jp.take(12).forEach { put(it) } }
+                }
+                if (manhwa.length() == 0) {
+                    val kr = backupPool.filter { it.optString("mediaType").equals("Manhwa", true) }.ifEmpty { backupPool.drop(2) }
+                    manhwa = JSONArray().apply { kr.take(12).forEach { put(it) } }
+                }
+                if (manhua.length() == 0) {
+                    val cn = backupPool.filter { it.optString("mediaType").equals("Manhua", true) }.ifEmpty { backupPool.drop(4) }
+                    manhua = JSONArray().apply { cn.take(12).forEach { put(it) } }
+                }
+                if (comics.length() == 0) {
+                    comics = JSONArray().apply { backupPool.takeLast(min(8, backupPool.size)).forEach { put(it) } }
+                }
+            }
+        }
+
         val latest = JSONArray()
         for (i in 0 until min(6, manhwa.length())) latest.put(manhwa.getJSONObject(i))
         for (i in 0 until min(6, manga.length())) latest.put(manga.getJSONObject(i))
 
         return JSONObject().apply {
-            put("trending", trending)
-            put("latestReleases", if (latest.length() > 0) latest else trending)
-            put("manhwa", manhwa)
-            put("manga", manga)
-            put("manhua", manhua)
-            put("comics", comics)
+            put("trending", filterSfwJsonArray(trending))
+            put("latestReleases", filterSfwJsonArray(if (latest.length() > 0) latest else trending))
+            put("manhwa", filterSfwJsonArray(manhwa))
+            put("manga", filterSfwJsonArray(manga))
+            put("manhua", filterSfwJsonArray(manhua))
+            put("comics", filterSfwJsonArray(comics))
             put("updatedAt", isoNow())
-            put("sources", JSONArray().put("AniList Manga Index").put("MangaDex Worldwide"))
+            put("sources", JSONArray().put("AniList Manga Index").put("Shikimori / Jikan Global").put("MangaDex Worldwide"))
         }.toString()
     }
 
@@ -1035,8 +1282,14 @@ class SorakaLocalServer(
         if (items.length() == 0) {
             val shikiKind = if (aniType == "MANGA") "mangas" else "animes"
             val shikiFallback = fetchShikimoriPopular(shikiKind, 20, page)
-            shikiFallback.forEach { items.put(it) }
-            hasMore = shikiFallback.size >= 18
+            if (shikiFallback.isNotEmpty()) {
+                shikiFallback.forEach { items.put(it) }
+                hasMore = shikiFallback.size >= 18
+            } else {
+                val jikanFallback = fetchJikanTop(if (aniType == "MANGA") "manga" else "anime", page)
+                jikanFallback.forEach { items.put(it) }
+                hasMore = jikanFallback.size >= 15
+            }
         }
 
         return JSONObject().apply {
@@ -1209,7 +1462,7 @@ class SorakaLocalServer(
                 }
             }
             val isDoujinNoise = hasDoujinGenre || doujinTitleRegex.containsMatchIn(itemTitle) || explicitParodyRegex.containsMatchIn(itemTitle)
-            if (isDoujinNoise && !userWantsDoujin) {
+            if (isDoujinNoise && !userWantsDoujin && !(includeAdult && adultIntent)) {
                 val exactMatch = titleMatchScore >= 96
                 if (!exactMatch || !adultIntent) continue
             }
@@ -1606,22 +1859,31 @@ class SorakaLocalServer(
         return best
     }
 
-    private fun resolveAnimeByTitle(title: String): JSONObject? {
+    private val uncensoredBonusRegex = Regex("""\b(uncensored|no[\s-]*sensor|unrated|at-?x|bd[\s-]*rip|bd|blu-?ray)\b""", RegexOption.IGNORE_CASE)
+
+    private fun resolveAnimeByTitle(title: String, includeAdult: Boolean = false): JSONObject? {
         if (title.isBlank()) return null
-        val variants = resolveOfficialTitleVariants(title, "ANIME")
+        val baseVariants = resolveOfficialTitleVariants(title, "ANIME")
+        val variants = if (includeAdult) {
+            listOf("${cleanSankaTitle(title)} uncensored") + baseVariants
+        } else {
+            baseVariants
+        }
         // 1. Try Oploverz Full-HD first across all canonical Romaji/English variants
         var bestOpSlug = ""
         var bestOpScore = 0
-        for (qTitle in variants.take(5)) {
+        for (qTitle in variants.take(6)) {
             val opList = searchOploverz(qTitle)
             for (item in opList) {
-                val sc = scoreAgainstVariants(variants, item.optString("title"))
+                val candTitle = item.optString("title")
+                val uncensoredBonus = if (includeAdult && uncensoredBonusRegex.containsMatchIn(candTitle)) 25 else 0
+                val sc = scoreAgainstVariants(variants, candTitle) + uncensoredBonus
                 if (sc > bestOpScore) {
                     bestOpScore = sc
                     bestOpSlug = item.optString("sankaAnimeId")
                 }
             }
-            if (bestOpScore >= 85) break
+            if (bestOpScore >= 100) break
         }
         if (bestOpScore >= 58 && bestOpSlug.isNotEmpty()) {
             fetchOploverzDetail(bestOpSlug)?.let { return it }
@@ -1629,20 +1891,22 @@ class SorakaLocalServer(
         // 2. Fallback to Sanka / Otakudesu across all variants
         var bestId = ""
         var bestScore = 0
-        for (qTitle in variants.take(5)) {
+        for (qTitle in variants.take(6)) {
             val sankaRaw = httpGetString("$sankaBase/anime/search/${encodeUrl(qTitle)}", 5000)
             val list = runCatching { JSONObject(sankaRaw ?: "{}").optJSONObject("data")?.optJSONArray("animeList") }.getOrNull()
             if (list != null && list.length() > 0) {
                 for (i in 0 until list.length()) {
                     val e = list.optJSONObject(i) ?: continue
-                    val sc = scoreAgainstVariants(variants, cleanSankaTitle(e.optString("title")))
+                    val rawTitle = e.optString("title")
+                    val uncensoredBonus = if (includeAdult && uncensoredBonusRegex.containsMatchIn(rawTitle)) 25 else 0
+                    val sc = scoreAgainstVariants(variants, cleanSankaTitle(rawTitle)) + uncensoredBonus
                     if (sc > bestScore) {
                         bestScore = sc
                         bestId = e.optString("animeId")
                     }
                 }
             }
-            if (bestScore >= 85) break
+            if (bestScore >= 100) break
         }
         if (bestScore >= 58 && bestId.isNotEmpty()) {
             return fetchSankaDetail("otakudesu", bestId)
@@ -1720,10 +1984,10 @@ class SorakaLocalServer(
         return res
     }
 
-    private fun resolveStreamByTitle(title: String, epNum: Int, mediaType: String): String {
+    private fun resolveStreamByTitle(title: String, epNum: Int, mediaType: String, includeAdult: Boolean = false): String {
         val empty = """{"found":false,"defaultStreamingUrl":"","streamEmbeddable":false,"qualities":[]}"""
         if (title.isBlank()) return empty
-        val detail = resolveAnimeByTitle(title) ?: return empty
+        val detail = resolveAnimeByTitle(title, includeAdult) ?: return empty
         val eps = detail.optJSONArray("episodes") ?: return empty
         for (i in 0 until eps.length()) {
             val e = eps.optJSONObject(i) ?: continue
@@ -1742,6 +2006,26 @@ class SorakaLocalServer(
             }
         }
         return empty
+    }
+
+    private fun resolveGlobalAudioTracksJson(title: String, epNum: Int, mediaType: String): String {
+        val dubTracks = JSONArray()
+        if (title.isBlank()) return JSONObject().put("dubTracks", dubTracks).toString()
+        val clean = cleanSankaTitle(title)
+        for (liveBase in getLiveSyncBases()) {
+            val liveRaw = httpGetString(
+                "$liveBase/api/stream/audio-tracks?title=${encodeUrl(clean)}&ep=$epNum&mediaType=${encodeUrl(mediaType)}",
+                5500
+            )
+            if (!liveRaw.isNullOrBlank()) {
+                val parsed = runCatching { JSONObject(liveRaw) }.getOrNull()
+                val arr = parsed?.optJSONArray("dubTracks") ?: parsed?.optJSONArray("tracks")
+                if (arr != null && arr.length() > 0) {
+                    return JSONObject().put("dubTracks", arr).toString()
+                }
+            }
+        }
+        return JSONObject().put("dubTracks", dubTracks).toString()
     }
 
     private fun resolveSankaServerUrlRaw(serverId: String, provider: String): String {
@@ -1986,14 +2270,107 @@ class SorakaLocalServer(
         return out
     }
 
+    private fun fetchComickChapters(id: String, titleHint: String): JSONArray {
+        var slug = if (id.startsWith("ck-")) id.removePrefix("ck-").replace(Regex("[^a-zA-Z0-9_-]"), "") else ""
+        if (slug.isEmpty() && titleHint.isNotBlank()) {
+            val variants = resolveOfficialTitleVariants(titleHint, "MANGA")
+            var bestScore = 0
+            for (qTitle in variants.take(3)) {
+                val raw = httpGetString("https://comick.live/api/search?q=${encodeUrl(qTitle)}&limit=10", 4500) ?: continue
+                val rows = runCatching {
+                    val obj = JSONObject(raw)
+                    obj.optJSONArray("data")
+                }.getOrElse { runCatching { JSONArray(raw) }.getOrNull() } ?: continue
+                for (i in 0 until rows.length()) {
+                    val r = rows.optJSONObject(i) ?: continue
+                    val rTitle = r.optString("title")
+                    val rSlug = r.optString("slug")
+                    if (rTitle.isBlank() || rSlug.isBlank()) continue
+                    val sc = scoreAgainstVariants(variants, rTitle)
+                    if (sc > bestScore && sc >= 62) {
+                        bestScore = sc
+                        slug = rSlug
+                    }
+                }
+                if (bestScore >= 85) break
+            }
+        }
+        if (slug.isEmpty()) return JSONArray()
+        val chRaw = httpGetString("https://comick.live/api/comics/${encodeUrl(slug)}/chapter-list?lang=en&limit=400", 6000)
+            ?: return JSONArray()
+        val rawArr = runCatching {
+            val obj = JSONObject(chRaw)
+            obj.optJSONArray("data") ?: obj.optJSONArray("chapters")
+        }.getOrElse { runCatching { JSONArray(chRaw) }.getOrNull() } ?: return JSONArray()
+
+        val list = ArrayList<Pair<Double, JSONObject>>()
+        val seen = HashSet<Double>()
+        for (i in 0 until rawArr.length()) {
+            val ch = rawArr.optJSONObject(i) ?: continue
+            val hid = ch.optString("hid")
+            val chStr = ch.optString("chap", "${i + 1}")
+            val chNum = chStr.toDoubleOrNull() ?: continue
+            if (hid.isBlank() || !seen.add(chNum)) continue
+            val chTitle = ch.optString("title", "").let { if (it.isNotBlank()) "Chapter $chStr: $it" else "Chapter $chStr" }
+            list.add(chNum to JSONObject().apply {
+                put("id", "ck-$slug-ck-$chNum")
+                put("number", chNum)
+                put("title", chTitle)
+                put("pageCount", max(1, ch.optInt("images_count", 22)))
+                put("language", "English (ComicK HD)")
+                put("releasedAt", ch.optString("created_at", "2026-01-01").take(10))
+                put("externalChapterId", "ck:$slug:$hid:$chStr")
+            })
+        }
+        val out = JSONArray()
+        list.sortedBy { it.first }.forEach { out.put(it.second) }
+        return out
+    }
+
+    private fun fetchComickPages(ckSlug: String, ckHid: String, ckChap: String): JSONArray {
+        val pages = JSONArray()
+        if (ckSlug.isBlank() || ckHid.isBlank()) return pages
+        val readerUrl = "https://comick.live/comic/${encodeUrl(ckSlug)}/${encodeUrl(ckHid)}-chapter-${encodeUrl(ckChap)}-en"
+        val html = httpGetString(readerUrl, 6500) ?: return pages
+        val scriptMatch = Regex("""<script\b[^>]*id=['"]?chapter-data['"]?[^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE).find(html)
+        val arrJson: JSONArray? = scriptMatch?.groupValues?.getOrNull(1)?.let { body ->
+            runCatching {
+                val obj = JSONObject(body)
+                obj.optJSONArray("images") ?: obj.optJSONObject("chapter")?.optJSONArray("images")
+            }.getOrNull()
+        } ?: Regex(""""images"\s*:\s*(\[\s*\{[\s\S]*?\}\s*\])""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)?.let { arrStr ->
+            runCatching { JSONArray(arrStr.replace("\\/", "/")) }.getOrNull()
+        }
+        if (arrJson != null) {
+            for (i in 0 until min(140, arrJson.length())) {
+                val entry = arrJson.opt(i)
+                val imgUrl = when (entry) {
+                    is String -> entry
+                    is JSONObject -> entry.optString("url").ifEmpty {
+                        entry.optString("b2key").let { k -> if (k.isNotEmpty()) "https://meo.comick.pictures/$k" else "" }
+                    }
+                    else -> ""
+                }.replace("\\/", "/").trim()
+                if (imgUrl.startsWith("http")) {
+                    pages.put("/api/manga/image?url=${encodeUrl(imgUrl)}")
+                }
+            }
+        }
+        return pages
+    }
+
     private fun fetchMangaChapters(id: String, titleHint: String, requestedSource: String, includeAdult: Boolean = false): String {
         val wcChapters = if (requestedSource == "auto" || requestedSource == "weebcentral") {
             fetchWeebCentralChapters(id, titleHint)
         } else JSONArray()
 
+        val ckChapters = if (requestedSource == "auto" || requestedSource == "comick") {
+            fetchComickChapters(id, titleHint)
+        } else JSONArray()
+
         val mdChapters = JSONArray()
         var mdId = if (id.startsWith("md-")) id.removePrefix("md-") else ""
-        if (mdId.isEmpty() && titleHint.isNotEmpty() && (requestedSource == "mangadex" || wcChapters.length() == 0)) {
+        if (mdId.isEmpty() && titleHint.isNotEmpty() && (requestedSource == "mangadex" || (wcChapters.length() == 0 && ckChapters.length() == 0))) {
             val ratingParams = if (includeAdult) {
                 "contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic"
             } else {
@@ -2013,7 +2390,7 @@ class SorakaLocalServer(
             }
         }
 
-        if (mdId.isNotEmpty() && requestedSource != "komiku" && (requestedSource == "mangadex" || wcChapters.length() == 0)) {
+        if (mdId.isNotEmpty() && requestedSource != "komiku" && (requestedSource == "mangadex" || (wcChapters.length() == 0 && ckChapters.length() == 0))) {
             val feedRaw = httpGetString(
                 "https://api.mangadex.org/manga/${encodeUrl(mdId)}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=100",
                 5000
@@ -2041,16 +2418,24 @@ class SorakaLocalServer(
             }
         }
 
-        val chosen = if (requestedSource == "mangadex" && mdChapters.length() > 0) mdChapters
-        else if (wcChapters.length() > 0) wcChapters
-        else mdChapters
-        val activeSource = if (chosen === wcChapters && wcChapters.length() > 0) "weebcentral"
-        else if (mdChapters.length() > 0) "mangadex"
-        else "unavailable"
+        val chosen = when {
+            requestedSource == "comick" && ckChapters.length() > 0 -> ckChapters
+            requestedSource == "mangadex" && mdChapters.length() > 0 -> mdChapters
+            wcChapters.length() > 0 -> wcChapters
+            ckChapters.length() > 0 -> ckChapters
+            else -> mdChapters
+        }
+        val activeSource = when {
+            chosen === wcChapters && wcChapters.length() > 0 -> "weebcentral"
+            chosen === ckChapters && ckChapters.length() > 0 -> "comick"
+            mdChapters.length() > 0 -> "mangadex"
+            else -> "unavailable"
+        }
 
         val avail = JSONArray()
-            .put(JSONObject().put("id", "weebcentral").put("label", "English (WeebCentral HD)").put("available", wcChapters.length() > 0))
-            .put(JSONObject().put("id", "mangadex").put("label", "English (MangaDex HD)").put("available", mdChapters.length() > 0))
+            .put(JSONObject().put("id", "weebcentral").put("label", "English HD (WeebCentral)").put("available", wcChapters.length() > 0))
+            .put(JSONObject().put("id", "comick").put("label", "English HD (ComicK)").put("available", ckChapters.length() > 0))
+            .put(JSONObject().put("id", "mangadex").put("label", "English Original HD (MangaDex)").put("available", mdChapters.length() > 0))
 
         return JSONObject().apply {
             put("chapters", chosen)
@@ -2059,36 +2444,48 @@ class SorakaLocalServer(
         }.toString()
     }
 
+    private fun fetchWeebCentralPages(wcChIdRaw: String): JSONArray {
+        val pages = JSONArray()
+        val wcChId = wcChIdRaw.replace(Regex("[^a-zA-Z0-9_-]"), "")
+        if (wcChId.isEmpty()) return pages
+        val html = httpGetString(
+            "https://weebcentral.com/chapters/${encodeUrl(wcChId)}/images?is_prev=False&current_page=1&reading_style=long_strip",
+            7000
+        ) ?: return pages
+        val imgRegex = Regex("""<img[^>]+src=["'](https?://[^"']+\.(?:png|jpe?g|webp)(?:\?[^"']*)?)["']""", RegexOption.IGNORE_CASE)
+        for (m in imgRegex.findAll(html)) {
+            val u = m.groupValues[1]
+            if (u.contains("/static/", true) || u.contains("brand", true) || u.contains("logo", true)) continue
+            pages.put("/api/manga/image?url=${encodeUrl(u)}")
+            if (pages.length() >= 140) break
+        }
+        return pages
+    }
+
     private fun fetchMangaChapterPages(externalChapterId: String, titleHint: String, chNum: Int): String {
         if (externalChapterId.startsWith("wc:")) {
-            val wcChId = externalChapterId.removePrefix("wc:").replace(Regex("[^a-zA-Z0-9_-]"), "")
-            if (wcChId.isNotEmpty()) {
-                val html = httpGetString(
-                    "https://weebcentral.com/chapters/${encodeUrl(wcChId)}/images?is_prev=False&current_page=1&reading_style=long_strip",
-                    7000
-                )
-                if (!html.isNullOrEmpty()) {
-                    val pages = JSONArray()
-                    val imgRegex = Regex("""<img[^>]+src=["'](https?://[^"']+\.(?:png|jpe?g|webp)(?:\?[^"']*)?)["']""", RegexOption.IGNORE_CASE)
-                    for (m in imgRegex.findAll(html)) {
-                        val u = m.groupValues[1]
-                        if (u.contains("/static/", true) || u.contains("brand", true) || u.contains("logo", true)) continue
-                        pages.put("/api/manga/image?url=${encodeUrl(u)}")
-                        if (pages.length() >= 140) break
-                    }
-                    if (pages.length() > 0) {
-                        return JSONObject().put("pages", pages).put("source", "weebcentral").toString()
-                    }
-                }
+            val pages = fetchWeebCentralPages(externalChapterId.removePrefix("wc:"))
+            if (pages.length() > 0) {
+                return JSONObject().put("pages", pages).put("source", "weebcentral").toString()
             }
         }
-        if (externalChapterId.isNotEmpty() && !externalChapterId.startsWith("komiku:") && !externalChapterId.startsWith("wc:")) {
+        if (externalChapterId.startsWith("ck:")) {
+            val parts = externalChapterId.split(":")
+            val ckSlug = parts.getOrNull(1).orEmpty()
+            val ckHid = parts.getOrNull(2).orEmpty()
+            val ckChap = parts.getOrNull(3)?.ifBlank { null } ?: chNum.toString()
+            val pages = fetchComickPages(ckSlug, ckHid, ckChap)
+            if (pages.length() > 0) {
+                return JSONObject().put("pages", pages).put("source", "comick").toString()
+            }
+        }
+        if (externalChapterId.isNotEmpty() && !externalChapterId.startsWith("komiku:") && !externalChapterId.startsWith("wc:") && !externalChapterId.startsWith("ck:")) {
             val raw = httpGetString("https://api.mangadex.org/at-home/server/$externalChapterId", 5500)
             val json = runCatching { JSONObject(raw ?: "{}") }.getOrNull()
             val base = json?.optString("baseUrl").orEmpty()
             val ch = json?.optJSONObject("chapter")
             val hash = ch?.optString("hash").orEmpty()
-            // CRITICAL: Always use ORIGINAL uncompressed Full-HD `/data/` pages first!
+            // CRITICAL: Always load ORIGINAL uncompressed Full-HD `/data/` pages first!
             val fullHdFiles = ch?.optJSONArray("data")
             val fallbackFiles = ch?.optJSONArray("dataSaver")
             val useFullHd = fullHdFiles != null && fullHdFiles.length() > 0
@@ -2101,6 +2498,50 @@ class SorakaLocalServer(
                     pages.put("/api/manga/image?url=${encodeUrl("$base/$qualitySegment/$hash/$f")}")
                 }
                 return JSONObject().put("pages", pages).put("source", "mangadex").toString()
+            }
+        }
+        // Dynamic mirror recovery by title + chapter number across WeebCentral & ComicK
+        if (titleHint.isNotBlank()) {
+            val wcList = fetchWeebCentralChapters("", titleHint)
+            var matchedWcId = ""
+            for (i in 0 until wcList.length()) {
+                val c = wcList.optJSONObject(i) ?: continue
+                if (c.optDouble("number", -1.0).toInt() == chNum) {
+                    matchedWcId = c.optString("externalChapterId").removePrefix("wc:")
+                    break
+                }
+            }
+            if (matchedWcId.isEmpty() && wcList.length() > 0) {
+                val idx = (chNum - 1).coerceIn(0, wcList.length() - 1)
+                matchedWcId = wcList.optJSONObject(idx)?.optString("externalChapterId").orEmpty().removePrefix("wc:")
+            }
+            if (matchedWcId.isNotEmpty()) {
+                val wcPages = fetchWeebCentralPages(matchedWcId)
+                if (wcPages.length() > 0) {
+                    return JSONObject().put("pages", wcPages).put("source", "weebcentral").toString()
+                }
+            }
+
+            val ckList = fetchComickChapters("", titleHint)
+            var matchedCk: JSONObject? = null
+            for (i in 0 until ckList.length()) {
+                val c = ckList.optJSONObject(i) ?: continue
+                if (c.optDouble("number", -1.0).toInt() == chNum) {
+                    matchedCk = c
+                    break
+                }
+            }
+            if (matchedCk == null && ckList.length() > 0) {
+                val idx = (chNum - 1).coerceIn(0, ckList.length() - 1)
+                matchedCk = ckList.optJSONObject(idx)
+            }
+            val ext = matchedCk?.optString("externalChapterId").orEmpty()
+            if (ext.startsWith("ck:")) {
+                val parts = ext.split(":")
+                val ckPages = fetchComickPages(parts.getOrNull(1).orEmpty(), parts.getOrNull(2).orEmpty(), parts.getOrNull(3).orEmpty())
+                if (ckPages.length() > 0) {
+                    return JSONObject().put("pages", ckPages).put("source", "comick").toString()
+                }
             }
         }
         return JSONObject().put("pages", JSONArray()).put("source", "unavailable").toString()
@@ -2364,6 +2805,86 @@ class SorakaLocalServer(
             }
         }
         return bestPoster
+    }
+
+    private fun hydratePersistedCaches() {
+        val now = System.currentTimeMillis()
+        prefs.getString("cache_home_feed", null)?.takeIf { it.length > 20 }?.let {
+            homeFeedCache = CacheEntry(now + 10 * 60_000L, it)
+        }
+        prefs.getString("cache_manga_feed", null)?.takeIf { it.length > 20 }?.let {
+            mangaFeedCache = CacheEntry(now + 10 * 60_000L, it)
+        }
+        prefs.getString("cache_schedule_feed", null)?.takeIf { it.length > 20 }?.let {
+            scheduleCache = CacheEntry(now + 10 * 60_000L, it)
+        }
+    }
+
+    private fun persistJsonCache(key: String, payload: String) {
+        runCatching { prefs.edit().putString(key, payload).apply() }
+    }
+
+    private fun fetchJikanTop(kind: String, page: Int = 1): List<JSONObject> {
+        val safePage = page.coerceIn(1, 50)
+        val raw = httpGetString("https://api.jikan.moe/v4/top/$kind?page=$safePage&limit=20&sfw=true", 5000)
+            ?: return emptyList()
+        val list = runCatching { JSONObject(raw).optJSONArray("data") }.getOrNull() ?: return emptyList()
+        val isManga = kind == "manga"
+        val out = ArrayList<JSONObject>()
+        for (i in 0 until list.length()) {
+            val e = list.optJSONObject(i) ?: continue
+            val title = e.optString("title_english").ifEmpty { e.optString("title", "Untitled") }.trim()
+            val rawType = e.optString("type", "").lowercase(Locale.US)
+            val mediaType = when {
+                isManga && rawType.contains("manhwa") -> "Manhwa"
+                isManga && rawType.contains("manhua") -> "Manhua"
+                isManga -> "Manga"
+                rawType == "movie" -> "Movie"
+                else -> "Anime"
+            }
+            val origin = when (mediaType) {
+                "Manhwa" -> "Korean"
+                "Manhua" -> "Chinese"
+                else -> "Japanese"
+            }
+            val imgs = e.optJSONObject("images")
+            val cover = imgs?.optJSONObject("webp")?.optString("large_image_url").orEmpty()
+                .ifEmpty { imgs?.optJSONObject("jpg")?.optString("large_image_url").orEmpty() }
+            val genres = JSONArray()
+            val gArr = e.optJSONArray("genres")
+            if (gArr != null) {
+                for (gi in 0 until min(5, gArr.length())) {
+                    val gName = gArr.optJSONObject(gi)?.optString("name").orEmpty()
+                    if (gName.isNotEmpty()) genres.put(gName)
+                }
+            }
+            if (genres.length() == 0) genres.put(mediaType)
+            out.add(JSONObject().apply {
+                put("id", "jikan-${if (isManga) "m" else "a"}-${e.optInt("mal_id", i)}")
+                put("title", title)
+                put("mediaType", mediaType)
+                put("origin", origin)
+                put("year", e.optInt("year", 2024).let { if (it > 0) it else 2024 })
+                put("status", if (e.optBoolean("airing") || e.optBoolean("publishing")) "Ongoing" else "Completed")
+                put("studioOrAuthor", "MAL Worldwide")
+                put("rating", e.optDouble("score", 8.4).let { if (it > 0) it else 8.4 })
+                put("ratingCount", max(100, e.optInt("scored_by", 1000)))
+                put("popularity", max(500, e.optInt("members", 5000)))
+                put("genres", genres)
+                put("synopsis", e.optString("synopsis", "$title on soraka.tv").take(420))
+                put("coverUrl", cover)
+                put("bannerUrl", cover)
+                put("audioLanguages", if (isManga) JSONArray() else JSONArray().put("Japanese").put("English"))
+                put("subtitleLanguages", JSONArray().put("English").put("Bangla"))
+                put("resolutions", if (isManga) JSONArray() else JSONArray().put("Auto").put("1080p").put("720p"))
+                put("episodeCount", if (isManga) 0 else max(1, e.optInt("episodes", 12)))
+                put("chapterCount", if (isManga) max(1, e.optInt("chapters", 36)) else 0)
+                put("sourceLabel", "Jikan / MAL Global")
+                put("isAdult", false)
+                put("contentRating", "safe")
+            })
+        }
+        return out
     }
 
     private fun fetchShikimoriPopular(kind: String, limit: Int, page: Int = 1): List<JSONObject> {
@@ -2939,12 +3460,24 @@ class SorakaLocalServer(
     private fun httpGetString(targetUrl: String, timeoutMs: Int): String? {
         var conn: HttpURLConnection? = null
         return try {
+            val low = targetUrl.lowercase(Locale.US)
             conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "soraka-tv/1.2 Android")
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                )
                 setRequestProperty("Accept", "application/json, text/html, */*")
+                if (low.contains("mangadex.org")) {
+                    setRequestProperty("Origin", "https://mangadex.org")
+                    setRequestProperty("Referer", "https://mangadex.org/")
+                } else if (low.contains("comick.live")) {
+                    setRequestProperty("Referer", "https://comick.live/")
+                } else if (low.contains("weebcentral.com")) {
+                    setRequestProperty("Referer", "https://weebcentral.com/")
+                }
             }
             if (conn.responseCode !in 200..299) return null
             conn.inputStream.bufferedReader().readText()
@@ -3480,7 +4013,7 @@ class SorakaLocalServer(
             put("adCredits", 0)
             put("adsWatchedCount", 0)
             put("unlockedItems", JSONArray().put("badge:early-supporter"))
-            put("updatedAtMs", System.currentTimeMillis())
+            put("updatedAtMs", 0L)
         }
     }
 

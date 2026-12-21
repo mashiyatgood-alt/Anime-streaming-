@@ -1,4 +1,3 @@
-import { SAMPLE_SUBTITLE_LINES } from '../data/catalog.ts';
 import type { Episode, MediaItem } from '../types/media.ts';
 
 export interface TimedLine {
@@ -302,3 +301,37 @@ export function buildEpisodeSubtitleLines(
     { start: 350, end: 1800, text: `${item.title} — Episode ${episode.number} continuing live on soraka.tv.` },
   ];
 }
+
+export function collectUntriedMirrors(
+  qualities: Array<{ title: string; serverList: Array<{ title: string; serverId: string }> }>,
+  activeServerLabel: string,
+  failedServerIds: ReadonlySet<string>
+): Array<MirrorMatchResult & { label: string }> {
+  const result: Array<MirrorMatchResult & { label: string }> = [];
+  for (const q of qualities || []) {
+    for (const srv of q.serverList || []) {
+      const serverTitle = String(srv.title || '').trim();
+      const label = `${q.title} · ${serverTitle}`;
+      if (!srv.serverId || label === activeServerLabel || failedServerIds.has(srv.serverId)) {
+        continue;
+      }
+      result.push({
+        quality: q.title,
+        serverTitle,
+        serverId: srv.serverId,
+        label,
+      });
+    }
+  }
+  return result;
+}
+
+export function buildExcludeProviderParam(failedProviders: Iterable<string>): string {
+  const normalized = new Set<string>();
+  for (const raw of failedProviders) {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (clean) normalized.add(clean);
+  }
+  return Array.from(normalized).join(',');
+}
+

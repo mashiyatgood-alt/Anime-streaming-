@@ -1,18 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
   Captions,
+  EyeOff,
   Gauge,
+  Headphones,
   Maximize,
   Minimize,
   Pause,
+  PictureInPicture2,
   Play,
   RotateCcw,
   RotateCw,
   SkipForward,
+  Sun,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { formatDuration } from '../utils/progress';
+import { brightnessToOverlayOpacity, clampSwipeBrightness } from '../utils/playerEnhancements';
 
 interface SorakaVideoOverlayControlsProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -30,12 +36,19 @@ interface SorakaVideoOverlayControlsProps {
   activeSubtitleLabel?: string | null;
   onOpenSubtitles: () => void;
   onToggleSubtitles: () => void;
+  activeAudioLabel?: string | null;
+  isCustomAudioActive?: boolean;
+  onOpenAudioTracks?: () => void;
   hasNextEpisode: boolean;
   onNextEpisode?: () => void;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
   onSeekTo: (nextTime: number) => void;
   onHudVisibilityChange?: (visible: boolean) => void;
+  hardsubMaskEnabled?: boolean;
+  onToggleHardsubMask?: () => void;
+  onOpenMoments?: () => void;
+  momentCount?: number;
 }
 
 const SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2];
@@ -55,12 +68,19 @@ export function SorakaVideoOverlayControls({
   activeSubtitleLabel,
   onOpenSubtitles,
   onToggleSubtitles,
+  activeAudioLabel,
+  isCustomAudioActive = false,
+  onOpenAudioTracks,
   hasNextEpisode,
   onNextEpisode,
   isFullscreen,
   onToggleFullscreen,
   onSeekTo,
   onHudVisibilityChange,
+  hardsubMaskEnabled = false,
+  onToggleHardsubMask,
+  onOpenMoments,
+  momentCount = 0,
 }: SorakaVideoOverlayControlsProps) {
   const [hudVisible, setHudVisible] = useState(true);
   const [muted, setMuted] = useState(false);
@@ -70,12 +90,25 @@ export function SorakaVideoOverlayControls({
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [hoverPct, setHoverPct] = useState(0);
   const [skipRipple, setSkipRipple] = useState<{ side: 'left' | 'right'; delta: number; seq: number } | null>(null);
+  const [pipSupported, setPipSupported] = useState(false);
+  const [isPipActive, setIsPipActive] = useState(false);
+  const [swipeBrightness, setSwipeBrightness] = useState(1);
+  const [gestureHud, setGestureHud] = useState<{ type: 'volume' | 'brightness'; pct: number } | null>(null);
 
   const hideTimerRef = useRef<number | null>(null);
   const lastTapRef = useRef<{ time: number; side: 'left' | 'center' | 'right' }>({ time: 0, side: 'center' });
   const singleTapTimerRef = useRef<number | null>(null);
   const progressBarRef = useRef<HTMLDivElement | null>(null);
   const rippleTimerRef = useRef<number | null>(null);
+  const gestureTimerRef = useRef<number | null>(null);
+  const touchSwipeRef = useRef<{
+    active: boolean;
+    locked: boolean;
+    side: 'brightness' | 'volume';
+    startX: number;
+    startY: number;
+    startValue: number;
+  } | null>(null);
 
   const clearHideTimer = useCallback(() => {
     if (hideTimerRef.current) {
@@ -124,6 +157,41 @@ export function SorakaVideoOverlayControls({
     v.addEventListener('volumechange', sync);
     return () => v.removeEventListener('volumechange', sync);
   }, [videoRef]);
+
+  // Detect & sync Picture-in-Picture support/state
+  useEffect(() => {
+    const v = videoRef.current;
+    const supported =
+      typeof document !== 'undefined' &&
+      Boolean(document.pictureInPictureEnabled) &&
+      Boolean(v && typeof v.requestPictureInPicture === 'function');
+    setPipSupported(supported);
+    if (!v || !supported) return;
+    const onEnter = () => setIsPipActive(true);
+    const onLeave = () => setIsPipActive(false);
+    v.addEventListener('enterpictureinpicture', onEnter);
+    v.addEventListener('leavepictureinpicture', onLeave);
+    setIsPipActive(document.pictureInPictureElement === v);
+    return () => {
+      v.removeEventListener('enterpictureinpicture', onEnter);
+      v.removeEventListener('leavepictureinpicture', onLeave);
+    };
+  }, [videoRef]);
+
+  const togglePictureInPicture = useCallback(async () => {
+    const v = videoRef.current;
+    if (!v || !document.pictureInPictureEnabled) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else {
+        await v.requestPictureInPicture();
+      }
+    } catch {
+      // browser may reject if stream not ready or blocked
+    }
+    revealHud();
+  }, [videoRef, revealHud]);
 
   const togglePlayPause = useCallback(() => {
     const v = videoRef.current;
@@ -204,11 +272,14 @@ export function SorakaVideoOverlayControls({
       } else if (e.key.toLowerCase() === 'c') {
         e.preventDefault();
         onToggleSubtitles();
+      } else if (e.key.toLowerCase() === 'p' && pipSupported) {
+        e.preventDefault();
+        void togglePictureInPicture();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [togglePlayPause, skipBy, toggleMute, onToggleFullscreen, onToggleSubtitles]);
+  }, [togglePlayPause, skipBy, toggleMute, onToggleFullscreen, onToggleSubtitles, pipSupported, togglePictureInPicture]);
 
   // Scrub bar calculation
   const computeTimeFromClientX = useCallback(
@@ -291,9 +362,67 @@ export function SorakaVideoOverlayControls({
     }, 240);
   };
 
+  // Touch-only vertical swipe gestures (left: brightness veil, right: volume)
+  const handleStageTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    if ((e.target as HTMLElement).closest('button, input, [data-soraka-control="true"]')) return;
+    const t = e.touches[0];
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = (t.clientX - rect.left) / Math.max(1, rect.width);
+    const side: 'brightness' | 'volume' = relX < 0.5 ? 'brightness' : 'volume';
+    const v = videoRef.current;
+    touchSwipeRef.current = {
+      active: true,
+      locked: false,
+      side,
+      startX: t.clientX,
+      startY: t.clientY,
+      startValue: side === 'brightness' ? swipeBrightness : v ? (v.muted ? 0 : v.volume) : volume,
+    };
+  };
+
+  const handleStageTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const state = touchSwipeRef.current;
+    if (!state || !state.active || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - state.startX;
+    const dy = state.startY - t.clientY; // positive when swiping up
+    if (!state.locked) {
+      if (Math.abs(dy) < 16 || Math.abs(dy) < Math.abs(dx) * 1.4) return;
+      state.locked = true;
+    }
+    const delta = dy / 180;
+    if (state.side === 'brightness') {
+      const next = clampSwipeBrightness(state.startValue + delta * 0.65);
+      setSwipeBrightness(next);
+      setGestureHud({ type: 'brightness', pct: Math.round(((next - 0.35) / 0.65) * 100) });
+    } else {
+      const nextVol = Math.max(0, Math.min(1, state.startValue + delta));
+      handleVolumeChange(nextVol);
+      setGestureHud({ type: 'volume', pct: Math.round(nextVol * 100) });
+    }
+    if (gestureTimerRef.current) window.clearTimeout(gestureTimerRef.current);
+  };
+
+  const handleStageTouchEnd = () => {
+    if (!touchSwipeRef.current) return;
+    touchSwipeRef.current = null;
+    if (gestureTimerRef.current) window.clearTimeout(gestureTimerRef.current);
+    gestureTimerRef.current = window.setTimeout(() => setGestureHud(null), 650);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (gestureTimerRef.current) window.clearTimeout(gestureTimerRef.current);
+      if (rippleTimerRef.current) window.clearTimeout(rippleTimerRef.current);
+      if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
+    };
+  }, []);
+
   const safeDuration = duration > 0 ? duration : Math.max(currentTime, 1);
   const playedPct = Math.min(100, Math.max(0, (currentTime / safeDuration) * 100));
   const bufferedPct = Math.min(100, Math.max(playedPct, (bufferedEnd / safeDuration) * 100));
+  const brightnessVeilOpacity = brightnessToOverlayOpacity(swipeBrightness);
 
   return (
     <div
@@ -305,9 +434,44 @@ export function SorakaVideoOverlayControls({
           setHudVisible(false);
         }
       }}
+      onTouchStart={handleStageTouchStart}
+      onTouchMove={handleStageTouchMove}
+      onTouchEnd={handleStageTouchEnd}
+      onTouchCancel={handleStageTouchEnd}
       onClick={handleStageClick}
       className="absolute inset-0 z-25 select-none flex flex-col justify-between"
     >
+      {/* Pure GPU opacity brightness veil (left-side vertical swipe) */}
+      {brightnessVeilOpacity > 0.005 && (
+        <div
+          aria-hidden="true"
+          style={{ opacity: brightnessVeilOpacity }}
+          className="pointer-events-none absolute inset-0 bg-black z-0"
+        />
+      )}
+
+      {/* Touch Swipe Gesture HUD Pill (Volume / Brightness) */}
+      {gestureHud && (
+        <div
+          aria-live="polite"
+          className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-30 flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-[#0e0b16]/90 border border-white/20 text-white shadow-xl"
+        >
+          {gestureHud.type === 'brightness' ? (
+            <Sun className="w-4 h-4 text-amber-300" aria-hidden="true" />
+          ) : gestureHud.pct === 0 ? (
+            <VolumeX className="w-4 h-4 text-[#f0abfc]" aria-hidden="true" />
+          ) : (
+            <Volume2 className="w-4 h-4 text-[#f0abfc]" aria-hidden="true" />
+          )}
+          <div className="w-20 h-1.5 rounded-full bg-white/20 overflow-hidden">
+            <div
+              style={{ width: `${Math.max(0, Math.min(100, gestureHud.pct))}%` }}
+              className="h-full bg-gradient-to-r from-[#d946ef] to-[#a855f7] rounded-full"
+            />
+          </div>
+          <span className="text-xs font-mono font-bold w-8 text-right">{gestureHud.pct}%</span>
+        </div>
+      )}
       {/* Animated Double-Tap / Skip 10s Feedback Ripple */}
       {skipRipple && (
         <div
@@ -536,6 +700,26 @@ export function SorakaVideoOverlayControls({
 
           {/* Right Cluster */}
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            {/* Audio Track Quick Button (works inside Fullscreen alongside CC!) */}
+            {onOpenAudioTracks && (
+              <button
+                type="button"
+                onClick={onOpenAudioTracks}
+                aria-label="Open audio tracks and dubbing"
+                title="Audio Tracks (Bangla, Hindi, English, Original)"
+                className={`px-2 py-1.5 rounded-lg text-[11px] font-bold border flex items-center gap-1 transition-colors ${
+                  isCustomAudioActive
+                    ? 'bg-[#a855f7]/35 border-[#d946ef]/70 text-[#f5d0fe]'
+                    : 'bg-white/10 hover:bg-white/20 border-white/15 text-white'
+                }`}
+              >
+                <Headphones className="w-3.5 h-3.5 text-[#f0abfc]" aria-hidden="true" />
+                <span className="max-w-[72px] truncate">
+                  {isCustomAudioActive && activeAudioLabel ? activeAudioLabel : 'Audio'}
+                </span>
+              </button>
+            )}
+
             {/* CC Subtitles Quick Button (works inside Fullscreen!) */}
             <button
               type="button"
@@ -587,6 +771,64 @@ export function SorakaVideoOverlayControls({
                 </div>
               )}
             </div>
+
+            {/* Hardsub Cover Mask Toggle (Cleanly masks burned-in foreign subs behind CC) */}
+            {onToggleHardsubMask && (
+              <button
+                type="button"
+                data-testid="hardsub-mask-btn"
+                onClick={onToggleHardsubMask}
+                aria-label={hardsubMaskEnabled ? 'Hide hardsub cover bar' : 'Cover burned-in subtitles'}
+                title={hardsubMaskEnabled ? 'Hardsub Cover ON (Click to turn off)' : 'Cover burned-in subtitles with dark shade'}
+                className={`p-1.5 sm:px-2 sm:py-1.5 rounded-lg text-[11px] font-bold border flex items-center gap-1 transition-colors ${
+                  hardsubMaskEnabled
+                    ? 'bg-[#d946ef]/30 border-[#d946ef]/70 text-[#f5d0fe]'
+                    : 'bg-white/10 hover:bg-white/20 border-white/15 text-white'
+                }`}
+              >
+                <EyeOff className="w-3.5 h-3.5 text-[#f0abfc]" aria-hidden="true" />
+                <span className="hidden md:inline">Mask</span>
+              </button>
+            )}
+
+            {/* Moment Clips / Timestamp Bookmark Trigger */}
+            {onOpenMoments && (
+              <button
+                type="button"
+                data-testid="open-moments-btn"
+                onClick={onOpenMoments}
+                aria-label="Open saved moment clips"
+                title="Save & jump to favorite timestamps"
+                className={`relative p-1.5 sm:px-2 sm:py-1.5 rounded-lg text-[11px] font-bold border flex items-center gap-1 transition-colors ${
+                  momentCount > 0
+                    ? 'bg-[#a855f7]/25 border-[#a855f7]/60 text-[#f5d0fe]'
+                    : 'bg-white/10 hover:bg-white/20 border-white/15 text-white'
+                }`}
+              >
+                <BookmarkPlus className="w-3.5 h-3.5 text-[#f0abfc]" aria-hidden="true" />
+                {momentCount > 0 && (
+                  <span className="font-mono text-[10px] leading-none">{momentCount}</span>
+                )}
+              </button>
+            )}
+
+            {/* Picture-in-Picture Toggle (Hidden gracefully if unsupported) */}
+            {pipSupported && (
+              <button
+                type="button"
+                data-testid="pip-toggle-btn"
+                onClick={() => void togglePictureInPicture()}
+                aria-label={isPipActive ? 'Exit Picture-in-Picture' : 'Enter Picture-in-Picture'}
+                title={isPipActive ? 'Exit PiP (P)' : 'Picture-in-Picture (P)'}
+                className={`p-1.5 rounded-lg border transition-colors hidden sm:flex items-center justify-center ${
+                  isPipActive
+                    ? 'bg-[#a855f7]/40 border-[#d946ef]/70 text-[#f5d0fe]'
+                    : 'bg-white/10 hover:bg-white/20 border-white/15 text-white'
+                }`}
+              >
+                <PictureInPicture2 className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
 
             {/* Custom Fullscreen Button (Fullscreens the ENTIRE stage WITH subtitles!) */}
             <button

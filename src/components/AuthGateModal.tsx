@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   Sparkles,
   Tv,
   UserPlus,
+  X,
 } from 'lucide-react';
 import { usePlatform } from '../context/PlatformContext';
 import { useI18n } from '../context/I18nContext';
@@ -20,9 +21,16 @@ interface AuthGateModalProps {
   reason?: string;
   targetTitle?: string;
   onOpenPricing?: () => void;
+  onClose?: () => void;
 }
 
-export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: AuthGateModalProps) {
+export function AuthGateModal({
+  isOpen,
+  reason,
+  targetTitle,
+  onOpenPricing,
+  onClose,
+}: AuthGateModalProps) {
   const {
     user,
     authError,
@@ -42,6 +50,17 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
   const [displayName, setDisplayName] = useState('');
   const [loading, setLoading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !onClose) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen || Boolean(user)) return null;
 
@@ -108,10 +127,13 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Mandatory Sign In Gate"
-      className="fixed inset-0 z-[99999] bg-[#050508]/95 backdrop-blur-2xl flex items-start sm:items-center justify-center p-3 sm:p-5 overflow-y-auto animate-fade-in"
-      // Trapped modal: clicking outside or pressing Escape does nothing. User cannot leave without auth.
-      onClick={(e) => e.stopPropagation()}
+      aria-label="Sign In or Create Account"
+      className="fixed inset-0 z-[99999] bg-[#050508]/94 backdrop-blur-sm flex items-start sm:items-center justify-center p-3 sm:p-5 overflow-y-auto animate-fade-in"
+      onClick={(e) => {
+        if (onClose && e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
     >
       {/* Background Animated Purple Nebula Aura */}
       <div
@@ -123,7 +145,20 @@ export function AuthGateModal({ isOpen, reason, targetTitle, onOpenPricing }: Au
         <div className="absolute top-10 right-10 w-72 h-72 rounded-full bg-[#d946ef]/15 blur-[100px]" />
       </div>
 
-      <div className="relative w-full max-w-md my-auto rounded-3xl bg-[#0e0b16]/98 border border-[#a855f7]/40 p-5 sm:p-7 shadow-[0_25px_80px_rgba(0,0,0,0.95)] space-y-5 text-center">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="relative w-full max-w-md my-auto rounded-3xl bg-[#0e0b16]/98 border border-[#a855f7]/40 p-5 sm:p-7 shadow-[0_25px_80px_rgba(0,0,0,0.95)] space-y-5 text-center"
+      >
+        {onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={isBn ? 'বন্ধ করে ব্রাউজ চালিয়ে যান' : 'Close sign in modal and keep browsing'}
+            className="absolute top-4 right-4 w-9 h-9 rounded-xl bg-white/[0.06] hover:bg-white/[0.14] text-[#CBD0DA] hover:text-white border border-white/[0.1] flex items-center justify-center transition-colors"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        )}
         {/* Brand & Glowing Badge Header */}
         <div className="space-y-2.5">
           <div className="flex justify-center">

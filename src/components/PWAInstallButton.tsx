@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   CheckCircle2,
   Download,
+  FileArchive,
   Smartphone,
   Sparkles,
   X,
@@ -15,7 +16,10 @@ interface ApkMetaInfo {
   apkReady?: boolean;
   apkSizeBytes?: number;
   apkDownloadUrl?: string;
-  fileCount: number;
+  externalApkConfigured?: boolean;
+  projectZipUrl?: string;
+  webappBundledAtMs?: number;
+  prebuiltApkAtMs?: number;
   config?: {
     appName?: string;
     applicationId?: string;
@@ -36,6 +40,7 @@ export function PWAInstallButton({
   const [showHub, setShowHub] = useState(false);
   const [apkMeta, setApkMeta] = useState<ApkMetaInfo | null>(null);
   const [downloadingApk, setDownloadingApk] = useState(false);
+  const [downloadingProjectZip, setDownloadingProjectZip] = useState(false);
 
   useEffect(() => {
     if (!showHub || apkMeta) return;
@@ -53,6 +58,15 @@ export function PWAInstallButton({
     };
   }, [showHub, apkMeta]);
 
+  useEffect(() => {
+    if (!showHub) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowHub(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showHub]);
+
   const handleDownloadApkBinary = async () => {
     if (downloadingApk) return;
     setDownloadingApk(true);
@@ -65,6 +79,21 @@ export function PWAInstallButton({
       link.remove();
     } finally {
       window.setTimeout(() => setDownloadingApk(false), 1200);
+    }
+  };
+
+  const handleDownloadApkProjectZip = async () => {
+    if (downloadingProjectZip) return;
+    setDownloadingProjectZip(true);
+    try {
+      const link = document.createElement('a');
+      link.href = apkMeta?.projectZipUrl || '/api/download-apk-project';
+      link.download = 'soraka.tv-APK-project.zip';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } finally {
+      window.setTimeout(() => setDownloadingProjectZip(false), 1200);
     }
   };
 
@@ -82,8 +111,8 @@ export function PWAInstallButton({
       : isIOS
         ? 'Install iOS'
         : locale === 'bn'
-          ? 'APK ডাউনলোড'
-          : 'Download APK');
+          ? 'APK ও অ্যাপ'
+          : 'App & APK');
 
   return (
     <>
@@ -117,7 +146,7 @@ export function PWAInstallButton({
             onClick={() => setShowHub(false)}
           >
             <div
-              className="w-[calc(100vw-2rem)] max-w-lg rounded-3xl bg-[#0e0b16] border border-[#a855f7]/45 p-5 sm:p-6 shadow-[0_24px_80px_rgba(0,0,0,0.92)] space-y-5 my-auto"
+              className="w-[calc(100vw-2rem)] max-w-lg rounded-3xl bg-[#0e0b16] border border-[#a855f7]/45 p-5 sm:p-6 shadow-[0_24px_80px_rgba(0,0,0,0.92)] space-y-4 my-auto"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-start justify-between gap-3">
@@ -128,13 +157,13 @@ export function PWAInstallButton({
                   <div>
                     <h3 className="font-display text-lg font-extrabold text-white">
                       {locale === 'bn'
-                        ? 'soraka.tv Android APK ও মোবাইল অ্যাপ'
-                        : 'soraka.tv Android APK & Mobile App'}
+                        ? 'soraka.tv মোবাইল অ্যাপ ও Android APK'
+                        : 'soraka.tv Mobile App & Android APK'}
                     </h3>
                     <p className="text-xs text-[#c084fc]">
                       {locale === 'bn'
-                        ? 'ফোনে সরাসরি .apk ডাউনলোড ও ইনস্টল করুন · অটো লাইভ সিঙ্ক'
-                        : 'Direct installable .apk for Android · Live web-to-app OTA sync'}
+                        ? 'লাইভ ওয়েব-টু-অ্যাপ OTA সিঙ্ক · সরাসরি .apk ও PWA'
+                        : 'Live web-to-app OTA sync · Direct .apk & Instant PWA'}
                     </p>
                   </div>
                 </div>
@@ -148,94 +177,124 @@ export function PWAInstallButton({
                 </button>
               </div>
 
-              {/* Option 1: Direct Installable soraka.tv.apk Download */}
-              <div className="rounded-2xl bg-[#141022] border border-[#d946ef]/45 p-4 space-y-3 shadow-[0_0_28px_rgba(217,70,239,0.14)]">
+              {/* Option 1: Instant Live Standalone App (PWA) - Always Latest */}
+              <div className="rounded-2xl bg-[#141022] border border-[#d946ef]/45 p-4 space-y-2.5 shadow-[0_0_28px_rgba(217,70,239,0.14)]">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold uppercase tracking-wider text-[#f0abfc] flex items-center gap-1.5">
                     <Sparkles className="w-3.5 h-3.5 text-[#d946ef]" />
                     <span>
                       {locale === 'bn'
-                        ? 'সরাসরি Android অ্যাপ ফাইল (.apk)'
-                        : 'Direct Android Installer (.apk)'}
+                        ? 'ইনস্ট্যান্ট লাইভ অ্যাপ (১০০% আপডেটেড)'
+                        : 'Instant Live App (PWA · Always Latest)'}
                     </span>
                   </span>
-                  <span className="text-[11px] font-mono-nums text-[#c084fc] shrink-0">
-                    {apkMeta?.config?.versionName ? `v${apkMeta.config.versionName}` : 'v1.0.0'}
-                    {apkSizeMbLabel ? ` · ${apkSizeMbLabel}` : ''}
-                  </span>
-                </div>
-
-                <p className="text-xs text-[#CBD0DA] leading-relaxed">
-                  {locale === 'bn'
-                    ? 'এক ক্লিকেই আপনার ফোনে soraka.tv.apk ডাউনলোড করে ইনস্টল করুন। অফলাইন সেভ শুধুমাত্র আপনার ফোনের স্টোরেজেই থাকবে এবং ওয়েবসাইটের সব আপডেট অ্যাপেও চলবে।'
-                    : 'Download and install soraka.tv.apk directly on your Android phone. All site updates sync automatically inside the app, and offline saves stay strictly on your device.'}
-                </p>
-
-                <button
-                  type="button"
-                  disabled={downloadingApk || apkMeta?.apkReady === false}
-                  onClick={() => void handleDownloadApkBinary()}
-                  className="soraka-btn-primary w-full py-3 px-4 rounded-xl text-xs sm:text-sm font-bold text-white flex items-center justify-center gap-2 min-h-[44px] disabled:opacity-50"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>
-                    {downloadingApk
-                      ? locale === 'bn'
-                        ? 'APK ডাউনলোড হচ্ছে...'
-                        : 'Starting APK Download...'
-                      : locale === 'bn'
-                        ? `soraka.tv.apk ডাউনলোড করুন${apkSizeMbLabel ? ` (${apkSizeMbLabel})` : ''}`
-                        : `Download soraka.tv.apk${apkSizeMbLabel ? ` (${apkSizeMbLabel})` : ''}`}
-                  </span>
-                </button>
-              </div>
-
-              {/* Option 2: Instant Browser WebAPK / iOS Add to Home Screen */}
-              <div className="rounded-2xl bg-[#120d20] border border-[#a855f7]/30 p-4 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold uppercase tracking-wider text-[#c084fc]">
-                    {locale === 'bn'
-                      ? 'ইনস্ট্যান্ট ব্রাউজার অ্যাপ (PWA)'
-                      : 'Instant Standalone App (PWA)'}
-                  </span>
                   {isInstalled && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#c084fc]">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-300">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       Installed
                     </span>
                   )}
                 </div>
 
+                <p className="text-xs text-[#CBD0DA] leading-relaxed">
+                  {locale === 'bn'
+                    ? 'ফোনের হোমস্ক্রিনে ইনস্টল করলে প্রতি মুহূর্তে ওয়েবসাইটের সব নতুন আপডেট (বাফারিং ফিক্স, লেআউট, পুশ অ্যালার্ট, সার্চ) সাথে সাথেই চালু থাকবে।'
+                    : 'Install directly to your home screen for the exact latest live build with instant updates, push alerts, and zero manual reinstalls.'}
+                </p>
+
                 {isInstallable && !isInstalled ? (
                   <button
                     type="button"
                     onClick={() => void install()}
-                    className="w-full py-2.5 rounded-xl bg-[#1b142c] hover:bg-[#271d3f] border border-[#a855f7]/45 text-xs sm:text-sm font-bold text-white flex items-center justify-center gap-2 min-h-[40px]"
+                    className="soraka-btn-primary w-full py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold text-white flex items-center justify-center gap-2 min-h-[42px]"
                   >
-                    <Download className="w-4 h-4 text-[#d946ef]" />
+                    <Download className="w-4 h-4" />
                     <span>
                       {locale === 'bn'
-                        ? 'ব্রাউজার থেকে ইনস্টল করুন'
-                        : 'Install via Browser'}
+                        ? 'এখনই ফোনে ইনস্টল করুন (PWA)'
+                        : 'Install Live App Now (PWA)'}
                     </span>
                   </button>
                 ) : isIOS ? (
-                  <p className="text-xs text-[#CBD0DA] leading-relaxed">
+                  <p className="text-xs text-[#e9d5ff] bg-white/[0.04] rounded-xl px-3 py-2">
                     {locale === 'bn'
                       ? 'Safari-তে Share আইকনে ট্যাপ করে "Add to Home Screen" সিলেক্ট করুন।'
                       : 'Tap Share in Safari and choose "Add to Home Screen" for standalone theater mode.'}
                   </p>
                 ) : (
-                  <p className="text-xs text-[#CBD0DA] leading-relaxed">
+                  <p className="text-xs text-[#e9d5ff] bg-white/[0.04] rounded-xl px-3 py-2">
                     {isInstalled
                       ? locale === 'bn'
-                        ? 'soraka.tv ইতিমধ্যেই ইনস্টল করা আছে।'
+                        ? 'soraka.tv ইতিমধ্যেই লাইভ অ্যাপ হিসেবে ইনস্টল করা আছে।'
                         : 'soraka.tv is running as an installed app synced live with the latest platform.'
                       : locale === 'bn'
-                        ? 'Chrome মেনু (⋮) থেকে "Install App" চাপলে সরাসরি ওয়েব-অ্যাপ ইনস্টল হবে।'
-                        : 'Open Chrome menu (⋮) → "Install App" for an instant desktop or mobile web app.'}
+                        ? 'Chrome মেনু (⋮) → "Install App" / "Add to Home screen" চাপলে লাইভ অ্যাপ ইনস্টল হবে।'
+                        : 'Open Chrome menu (⋮) → "Install App" / "Add to Home screen" for the instant live app.'}
                   </p>
                 )}
+              </div>
+
+              {/* Option 2: Direct Installable soraka.tv.apk + Updated v2.4.0 Project Bundle */}
+              <div className="rounded-2xl bg-[#120d20] border border-[#a855f7]/30 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-[#c084fc]">
+                    {locale === 'bn'
+                      ? 'সরাসরি Android ইনস্টলার (.apk)'
+                      : 'Direct Android Installer (.apk)'}
+                  </span>
+                  <span className="text-[11px] font-mono-nums text-[#c084fc] shrink-0">
+                    {apkMeta?.config?.versionName ? `Project v${apkMeta.config.versionName}` : 'v2.4.0'}
+                    {apkSizeMbLabel ? ` · ${apkSizeMbLabel}` : ''}
+                  </span>
+                </div>
+
+                {!apkMeta?.externalApkConfigured && (
+                  <p className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-400/25 rounded-xl px-3 py-2 leading-relaxed">
+                    {locale === 'bn'
+                      ? 'সার্ভারের ভেতরে Android SDK না থাকায় নিচের ডিরেক্ট .apk ফাইলটি পূর্বের প্রি-বিল্ট ভার্সন; নতুন লাইভ OTA সিঙ্কসহ সর্বশেষ v2.4.0 APK পেতে আপডেটেড প্রজেক্ট .zip নামিয়ে Android Studio বা GitHub Action থেকে বিল্ড করতে পারেন।'
+                      : 'Because this cloud runtime has no Android SDK, the bundled .apk is the earlier prebuilt binary. To compile the new v2.4.0 APK with Live OTA Web Sync, download the updated project zip below.'}
+                  </p>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    data-testid="direct-download-apk-btn"
+                    disabled={downloadingApk || apkMeta?.apkReady === false}
+                    onClick={() => void handleDownloadApkBinary()}
+                    className="w-full py-2.5 px-3.5 rounded-xl bg-[#1d1533] hover:bg-[#291e47] border border-[#a855f7]/45 text-xs font-bold text-white flex items-center justify-center gap-2 min-h-[42px] disabled:opacity-50 transition-colors"
+                  >
+                    <Download className="w-4 h-4 text-[#d946ef] shrink-0" />
+                    <span className="truncate">
+                      {downloadingApk
+                        ? locale === 'bn'
+                          ? 'ডাউনলোড হচ্ছে...'
+                          : 'Downloading...'
+                        : locale === 'bn'
+                          ? `soraka.tv.apk${apkSizeMbLabel ? ` (${apkSizeMbLabel})` : ''}`
+                          : `Download .apk${apkSizeMbLabel ? ` (${apkSizeMbLabel})` : ''}`}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="download-apk-project-zip-btn"
+                    disabled={downloadingProjectZip}
+                    onClick={() => void handleDownloadApkProjectZip()}
+                    className="w-full py-2.5 px-3.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-xs font-bold text-[#e9d5ff] flex items-center justify-center gap-2 min-h-[42px] disabled:opacity-50 transition-colors"
+                  >
+                    <FileArchive className="w-4 h-4 text-[#c084fc] shrink-0" />
+                    <span className="truncate">
+                      {downloadingProjectZip
+                        ? locale === 'bn'
+                          ? 'প্যাকেজ হচ্ছে...'
+                          : 'Packaging...'
+                        : locale === 'bn'
+                          ? 'আপডেটেড প্রজেক্ট (.zip)'
+                          : 'Latest APK Source (.zip)'}
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>,

@@ -97,14 +97,27 @@ export function expandTitleVariants(
   return ordered.slice(0, 10);
 }
 
+export function isUncensoredOrAdultReleaseTitle(title: string): boolean {
+  return /\b(uncensored|no[\s-]*sensor|unrated|at-?x|bd[\s-]*rip|bd|blu-?ray)\b/i.test(
+    String(title || '')
+  );
+}
+
 /**
  * Computes the best title match score comparing a candidate title (and optional candidate aliases)
  * against ALL expanded title variants of the requested series.
  */
 export function scoreCandidateAgainstVariants(
   queryVariants: string[],
-  candidateTitles: string[]
+  candidateTitles: string[],
+  opts?: { includeAdult?: boolean }
 ): number {
+  const queryWantsDoujin = queryVariants.some((qv) =>
+    /\b(doujinshi|doujin|dojinshi|fanbook|fanwork|parody|uncensored|no[\s-]*sensor)\b/i.test(qv)
+  );
+  if (!opts?.includeAdult && !queryWantsDoujin && candidateTitles.some((ct) => isDoujinshiOrFanworkItem({ title: ct }))) {
+    return 10;
+  }
   let best = 0;
   for (const qv of queryVariants) {
     if (!qv || qv.length < 2) continue;
@@ -118,6 +131,16 @@ export function scoreCandidateAgainstVariants(
         if (baseCand.length >= 3) {
           const s2 = scoreTitleMatch(qv, baseCand);
           if (s2 > best) best = s2;
+        }
+      }
+      if (opts?.includeAdult) {
+        const ctAdultCleaned = ct
+          .replace(/\(?\b(doujinshi|doujin|dojinshi|uncensored|no[\s-]*sensor|unrated)\b\)?/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (ctAdultCleaned.length >= 3 && ctAdultCleaned !== ct) {
+          const s3 = Math.min(82, scoreTitleMatch(qv, ctAdultCleaned));
+          if (s3 > best) best = s3;
         }
       }
     }
@@ -266,10 +289,10 @@ export function parseMangaKatanaChapterImagesHtml(html: string): string[] {
 }
 
 const DOUJIN_TITLE_RE =
-  /\(\s*doujinshi\s*\)|\bdoujinshi\b|\bdojinshi\b|\bfan[\s-]*colored\b|\bfan[\s-]*comic\b|\botp\s+cut\s+scene\b|\bsex\s+hypnosis\b|\bspy\s*x\s*sex\b/i;
+  /\(\s*doujinshi\s*\)|\bdoujinshi\b|\bdojinshi\b|\bunofficial\s+fanbook\b|\bfanbook\b|\bfan[\s-]*colored\b|\bfan[\s-]*comic\b|\bfan[\s-]*made\b|\botp\s+cut\s+scene\b|\bsex\s+hypnosis\b|\bspy\s*x\s*sex\b/i;
 
 const EXPLICIT_PARODY_RE =
-  /\b(sex\s+hypnosis|spy\s*x\s*sex|anya\s*x\s*|yor\s*x\s*|xxx|hentai\s+parody|r-?18\s+doujin)\b/i;
+  /\b(sex\s+hypnosis|spy\s*x\s*sex|unofficial\s+fanbook|hentai\s+parody|r-?18\s+doujin)\b/i;
 
 /**
  * Detects fan-made Doujinshi / parody spam entries (primarily from MangaDex)
@@ -307,7 +330,19 @@ export function filterSearchNoiseAndDoujinshi<
   adultIntent: boolean
 ): T[] {
   const qLower = String(query || '').trim().toLowerCase();
-  const explicitlyWantsDoujin = /\b(doujinshi|doujin|fanwork|parody)\b/i.test(qLower);
+  const explicitlyWantsUncensoredOrDoujin =
+    /\b(doujinshi|doujin|fanwork|parody|uncensored|no[\s-]*sensor|unrated|18\+|hentai|erotica|pornhwa|smut|r18|r-18)\b/i.test(
+      qLower
+    );
+
+  // When 18+ mode is unlocked and user has adult/uncensored intent, allow ALL matching official & unofficial uncensored works
+  if (includeAdult && (adultIntent || explicitlyWantsUncensoredOrDoujin)) {
+    return items.filter((it) => {
+      if (explicitlyWantsUncensoredOrDoujin || it.isAdult) return true;
+      if (isUncensoredOrAdultReleaseTitle(it.title)) return true;
+      return scoreTitleMatch(query, it.title) >= 65;
+    });
+  }
 
   // Check if there are official SFW strong matches for this query (e.g. "SPY x FAMILY")
   const hasStrongOfficialSfwMatch = items.some((it) => {
@@ -318,7 +353,7 @@ export function filterSearchNoiseAndDoujinshi<
 
   return items.filter((it) => {
     const isDoujin = isDoujinshiOrFanworkItem(it);
-    if (isDoujin && !explicitlyWantsDoujin) {
+    if (isDoujin && !explicitlyWantsUncensoredOrDoujin) {
       return false;
     }
     // If the user is searching a mainstream SFW franchise like "SPY x FAMILY" (not an adult intent query),

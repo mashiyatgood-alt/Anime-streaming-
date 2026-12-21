@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Ban,
@@ -13,6 +13,7 @@ import {
   Search,
   Server,
   Shield,
+  ShieldAlert,
   ShieldCheck,
   UserCheck,
   UserPlus,
@@ -20,12 +21,13 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
+import { AdminContentControlPanel } from './AdminContentControlPanel';
 import {
   DEFAULT_AD_CONFIG,
   type AdNetworkConfig,
   type AdStatsSummary,
 } from '../data/customizationTemplates';
-import { computeAdRevenueEstimateUsd } from '../utils/customization';
+import { computeAdRevenueEstimateUsd, sanitizeAdNetworkConfig } from '../utils/customization';
 import { usePlatform, type AccountStatus } from '../context/PlatformContext';
 import { useI18n } from '../context/I18nContext';
 import { isSuperAdminEmail } from '../data/subscriptions';
@@ -40,21 +42,75 @@ import {
   getAssignableRolesForCaller,
   normalizeUserRole,
 } from '../utils/rbac';
-import type { SubscriptionTier, UserRole } from '../types/media';
+import {
+  adminUpsertManagedUser,
+  fetchCloudAdConfig,
+  saveCloudAdConfig,
+  subscribeAllManagedUsers,
+} from '../services/firestoreService';
+import {
+  mergeManagedUsers,
+  parseEcpmValue,
+  type ManagedUserPlatform,
+  type ManagedUserProvider,
+  type ManagedUserSyncRecord,
+} from '../utils/validation';
+import type { MediaItem, SubscriptionTier, UserRole } from '../types/media';
+import { NotificationBroadcastAdminPanel } from './NotificationBroadcastAdminPanel';
 
 interface AdminDashboardViewProps {
   onExitAdmin: () => void;
+  onSelectMedia?: (item: MediaItem) => void;
+  onWatch?: (item: MediaItem, epNum?: number) => void;
+  onRead?: (item: MediaItem, chNum?: number) => void;
+  liveConnected?: boolean;
+  liveCatalogVersion?: number;
 }
 
 export interface AdminManagedUser {
+  uid?: string;
   email: string;
   displayName: string;
+  photoUrl?: string;
+  provider?: ManagedUserProvider;
+  platform?: ManagedUserPlatform;
   tier: SubscriptionTier;
   status: AccountStatus;
   role: UserRole;
   lastSeenMs: number;
   isOnline?: boolean;
   note?: string;
+  source?: 'cloud' | 'server' | 'both';
+}
+
+function formatProviderBadge(provider?: ManagedUserProvider): string {
+  switch (provider) {
+    case 'google':
+      return 'Google';
+    case 'android_google':
+      return 'Phone Google';
+    case 'email':
+      return 'Email';
+    case 'local_email':
+      return 'Local Email';
+    case 'admin_added':
+      return 'Admin Added';
+    default:
+      return '';
+  }
+}
+
+function formatPlatformBadge(platform?: ManagedUserPlatform): string {
+  switch (platform) {
+    case 'android_apk':
+      return 'Android APK';
+    case 'mobile_web':
+      return 'Mobile Web';
+    case 'web':
+      return 'Web';
+    default:
+      return '';
+  }
 }
 
 interface AdminPaymentRecord {
@@ -73,7 +129,14 @@ interface AdminPaymentRecord {
   reviewNote?: string;
 }
 
-export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
+export function AdminDashboardView({
+  onExitAdmin,
+  onSelectMedia,
+  onWatch,
+  onRead,
+  liveConnected,
+  liveCatalogVersion,
+}: AdminDashboardViewProps) {
   const { locale } = useI18n();
   const {
     user,
@@ -81,18 +144,25 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
     userRole,
     canAccessAdminConsole,
     getFirebaseIdToken,
-    extraCatalogItems,
     refreshUserStatus,
     refreshAdConfig,
   } = usePlatform();
-  const [activeTab, setActiveTab] = useState<'overview' | 'users' | 'payments' | 'ads' | 'system'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'users' | 'content' | 'payments' | 'ads' | 'system'>('overview');
   const [callerRole, setCallerRole] = useState<UserRole>(isSuperAdmin ? 'super_admin' : userRole);
-  const [managedUsers, setManagedUsers] = useState<AdminManagedUser[]>([]);
+  const [serverUsers, setServerUsers] = useState<AdminManagedUser[]>([]);
+  const [cloudUsers, setCloudUsers] = useState<ManagedUserSyncRecord[]>([]);
   const [payments, setPayments] = useState<AdminPaymentRecord[]>([]);
-  const [onlineCount, setOnlineCount] = useState(0);
+  const [serverOnlineCount, setServerOnlineCount] = useState(0);
   const [activeParties, setActiveParties] = useState(0);
   const [activeCastSessions, setActiveCastSessions] = useState(0);
   const [adConfigDraft, setAdConfigDraft] = useState<AdNetworkConfig>(DEFAULT_AD_CONFIG);
+  const [ecpmInput, setEcpmInput] = useState<string>(String(DEFAULT_AD_CONFIG.ecpmUsd));
+  const [countdownInput, setCountdownInput] = useState<string>(String(DEFAULT_AD_CONFIG.countdownSeconds));
+  const [hasUnsavedAdChanges, setHasUnsavedAdChanges] = useState(false);
+  const adConfigDirtyRef = useRef(false);
+  const adConfigHydratedRef = useRef(false);
+  const cloudUsersRef = useRef<ManagedUserSyncRecord[]>([]);
+  const mirroredEmailsRef = useRef<Set<string>>(new Set());
   const [adStats, setAdStats] = useState<AdStatsSummary>({
     totalImpressions: 0,
     totalCompletedViews: 0,
@@ -113,12 +183,60 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
   const callerCanReviewPayments = canReviewPayments(effectiveRole);
   const callerCanManageAds = canManageAds(effectiveRole);
 
+  cloudUsersRef.current = cloudUsers;
+
+  const managedUsers = useMemo<AdminManagedUser[]>(
+    () => mergeManagedUsers(cloudUsers, serverUsers) as AdminManagedUser[],
+    [cloudUsers, serverUsers]
+  );
+
+  const onlineCount = useMemo(
+    () => Math.max(serverOnlineCount, managedUsers.filter((u) => u.isOnline).length),
+    [serverOnlineCount, managedUsers]
+  );
+
+  const applyAdConfigToForm = useCallback((cfg: AdNetworkConfig) => {
+    const clean = sanitizeAdNetworkConfig(cfg);
+    setAdConfigDraft(clean);
+    setEcpmInput(String(clean.ecpmUsd));
+    setCountdownInput(String(clean.countdownSeconds));
+  }, []);
+
+  const updateAdDraft = useCallback((updater: (prev: AdNetworkConfig) => AdNetworkConfig) => {
+    adConfigDirtyRef.current = true;
+    setHasUnsavedAdChanges(true);
+    setAdConfigDraft(updater);
+  }, []);
+
   // Silent redirect rule: never display a 403 page to unauthorized users
   useEffect(() => {
     if (!canAccessAdminConsole) {
       onExitAdmin();
     }
   }, [canAccessAdminConsole, onExitAdmin]);
+
+  // Real-time Firestore listener for all registered users across Mobile APK, Mobile Chrome, & Desktop
+  useEffect(() => {
+    if (!canAccessAdminConsole) return;
+    const unsub = subscribeAllManagedUsers(
+      (list) => {
+        setCloudUsers(list);
+      },
+      () => {
+        // Non-fatal fallback to Express /api/admin/state if Firestore auth token isn't active
+      }
+    );
+
+    // Hydrate durable AdSense config from Firestore once on mount if not edited yet
+    void fetchCloudAdConfig().then((cloudCfg) => {
+      if (cloudCfg && !adConfigDirtyRef.current) {
+        adConfigHydratedRef.current = true;
+        applyAdConfigToForm(cloudCfg);
+      }
+    });
+
+    return () => unsub();
+  }, [canAccessAdminConsole, applyAdConfigToForm]);
 
   const buildAdminHeaders = useCallback(
     async (withJson = false): Promise<Record<string, string> | null> => {
@@ -156,17 +274,58 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
       if (!res.ok) return;
       const data = await res.json();
       if (data?.callerRole) setCallerRole(normalizeUserRole(data.callerRole));
-      if (Array.isArray(data?.users)) setManagedUsers(data.users);
-      if (typeof data?.onlineCount === 'number') setOnlineCount(data.onlineCount);
+      if (Array.isArray(data?.users)) {
+        setServerUsers(data.users);
+        // Mirror server-only users (e.g. local email or APK users) into Firestore once per session
+        if (isSuperAdmin) {
+          const existingCloudEmails = new Set(
+            cloudUsersRef.current.map((u) => u.email.trim().toLowerCase())
+          );
+          let mirroredNow = 0;
+          for (const srvUser of data.users as AdminManagedUser[]) {
+            const cleanEmail = String(srvUser?.email || '').trim().toLowerCase();
+            if (
+              !cleanEmail ||
+              existingCloudEmails.has(cleanEmail) ||
+              mirroredEmailsRef.current.has(cleanEmail)
+            ) {
+              continue;
+            }
+            mirroredEmailsRef.current.add(cleanEmail);
+            mirroredNow += 1;
+            void adminUpsertManagedUser({
+              uid: srvUser.uid,
+              email: cleanEmail,
+              displayName: srvUser.displayName,
+              photoUrl: srvUser.photoUrl,
+              provider: srvUser.provider,
+              platform: srvUser.platform,
+              tier: srvUser.tier,
+              status: srvUser.status,
+              role: srvUser.role,
+              note: srvUser.note,
+              lastSeenMs: srvUser.lastSeenMs,
+            }).catch(() => {
+              mirroredEmailsRef.current.delete(cleanEmail);
+            });
+            if (mirroredNow >= 10) break;
+          }
+        }
+      }
+      if (typeof data?.onlineCount === 'number') setServerOnlineCount(data.onlineCount);
       if (Array.isArray(data?.payments)) setPayments(data.payments);
       if (typeof data?.activeParties === 'number') setActiveParties(data.activeParties);
       if (typeof data?.activeCastSessions === 'number') setActiveCastSessions(data.activeCastSessions);
-      if (data?.adConfig) setAdConfigDraft(data.adConfig);
+      // Never overwrite AdSense draft while Admin has unsaved edits!
+      if (data?.adConfig && !adConfigDirtyRef.current && !adConfigHydratedRef.current) {
+        adConfigHydratedRef.current = true;
+        applyAdConfigToForm(data.adConfig);
+      }
       if (data?.adStats) setAdStats(data.adStats);
     } finally {
       if (!silent) setLoadingState(false);
     }
-  }, [canAccessAdminConsole, buildAdminHeaders, onExitAdmin]);
+  }, [canAccessAdminConsole, buildAdminHeaders, onExitAdmin, isSuperAdmin, applyAdConfigToForm]);
 
   // Real-time live polling loop (every 3.5s)
   useEffect(() => {
@@ -177,10 +336,6 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
     }, 3500);
     return () => clearInterval(interval);
   }, [canAccessAdminConsole, fetchAdminState]);
-
-  const totalCatalogCount = useMemo(() => {
-    return 1450 + Object.keys(extraCatalogItems).length;
-  }, [extraCatalogItems]);
 
   const pendingPayments = useMemo(
     () => payments.filter((p) => p.status === 'pending'),
@@ -196,7 +351,9 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
         u.displayName.toLowerCase().includes(q) ||
         u.status.toLowerCase().includes(q) ||
         u.tier.toLowerCase().includes(q) ||
-        (u.role || 'member').toLowerCase().includes(q)
+        (u.role || 'member').toLowerCase().includes(q) ||
+        (u.provider || '').toLowerCase().includes(q) ||
+        (u.platform || '').toLowerCase().includes(q)
     );
   }, [managedUsers, userSearch]);
 
@@ -204,33 +361,54 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
     setToastMsg(msg);
     window.setTimeout(() => {
       setToastMsg((prev) => (prev === msg ? null : prev));
-    }, 3200);
+    }, 3400);
   };
 
   const handleModerateUser = async (
     email: string,
     patch: { status?: AccountStatus; tier?: SubscriptionTier; role?: UserRole; note?: string }
   ) => {
-    setBusyKey(`user:${email}`);
+    const cleanEmail = email.trim().toLowerCase();
+    const existingEntry = managedUsers.find((u) => u.email.toLowerCase() === cleanEmail);
+    setBusyKey(`user:${cleanEmail}`);
     try {
       const headers = await buildAdminHeaders(true);
       if (!headers) return;
       const res = await fetch('/api/admin/user-moderation', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ email, ...patch }),
+        body: JSON.stringify({
+          email: cleanEmail,
+          displayName: existingEntry?.displayName,
+          ...patch,
+        }),
       });
       if (!res.ok) return;
       const data = await res.json();
       if (data?.user) {
-        setManagedUsers((prev) => {
+        setServerUsers((prev) => {
           const exists = prev.some((u) => u.email === data.user.email);
           return exists
             ? prev.map((u) => (u.email === data.user.email ? { ...u, ...data.user } : u))
             : [data.user, ...prev];
         });
+        if (isSuperAdmin) {
+          void adminUpsertManagedUser({
+            uid: existingEntry?.uid || data.user.uid,
+            email: data.user.email,
+            displayName: existingEntry?.displayName || data.user.displayName,
+            photoUrl: existingEntry?.photoUrl || data.user.photoUrl,
+            provider: existingEntry?.provider || data.user.provider || 'admin_added',
+            platform: existingEntry?.platform || data.user.platform || 'web',
+            tier: data.user.tier,
+            status: data.user.status,
+            role: data.user.role,
+            note: data.user.note,
+            lastSeenMs: Math.max(existingEntry?.lastSeenMs || 0, data.user.lastSeenMs || Date.now()),
+          }).catch(() => {});
+        }
         showToast(
-          `Updated ${email}: Role ${(data.user.role || 'member').toUpperCase()} · Status ${data.user.status.toUpperCase()} · Tier ${data.user.tier.toUpperCase()}`
+          `Updated ${cleanEmail}: Role ${(data.user.role || 'member').toUpperCase()} · Status ${data.user.status.toUpperCase()} · Tier ${data.user.tier.toUpperCase()}`
         );
         void refreshUserStatus();
       }
@@ -258,12 +436,29 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
         setPayments((prev) => prev.map((p) => (p.id === paymentId ? data.payment : p)));
       }
       if (data?.user) {
-        setManagedUsers((prev) => {
+        setServerUsers((prev) => {
           const exists = prev.some((u) => u.email === data.user.email);
           return exists
             ? prev.map((u) => (u.email === data.user.email ? { ...u, ...data.user } : u))
             : [data.user, ...prev];
         });
+        if (isSuperAdmin) {
+          const existingEntry = managedUsers.find(
+            (u) => u.email.toLowerCase() === String(data.user.email || '').toLowerCase()
+          );
+          void adminUpsertManagedUser({
+            uid: existingEntry?.uid || data.user.uid,
+            email: data.user.email,
+            displayName: existingEntry?.displayName || data.user.displayName,
+            provider: existingEntry?.provider || data.user.provider,
+            platform: existingEntry?.platform || data.user.platform,
+            tier: data.user.tier,
+            status: data.user.status,
+            role: data.user.role,
+            note: data.user.note,
+            lastSeenMs: data.user.lastSeenMs,
+          }).catch(() => {});
+        }
       }
       showToast(
         decision === 'approved'
@@ -306,19 +501,35 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
     e.preventDefault();
     setBusyKey('ad-config');
     try {
+      const normalizedDraft = sanitizeAdNetworkConfig({
+        ...adConfigDraft,
+        vipSkipsAds: true,
+        countdownSeconds: Math.min(45, Math.max(5, Math.round(Number(countdownInput) || 12))),
+        ecpmUsd: parseEcpmValue(ecpmInput, adConfigDraft.ecpmUsd),
+      });
       const headers = await buildAdminHeaders(true);
       if (!headers) return;
       const res = await fetch('/api/admin/ad-config', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ adConfig: adConfigDraft }),
+        body: JSON.stringify({ adConfig: normalizedDraft }),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        showToast('Could not save Ad Config. Please verify your admin session.');
+        return;
+      }
       const data = await res.json();
-      if (data?.adConfig) setAdConfigDraft(data.adConfig);
+      const savedConfig = data?.adConfig ? sanitizeAdNetworkConfig(data.adConfig) : normalizedDraft;
+      if (isSuperAdmin) {
+        await saveCloudAdConfig(savedConfig).catch(() => {});
+      }
+      adConfigDirtyRef.current = false;
+      adConfigHydratedRef.current = true;
+      setHasUnsavedAdChanges(false);
+      applyAdConfigToForm(savedConfig);
       if (data?.adStats) setAdStats(data.adStats);
       await refreshAdConfig();
-      showToast('Ad Network & Monetization settings saved live.');
+      showToast('Ad Network & Monetization settings saved live (Cloud + Server).');
     } finally {
       setBusyKey(null);
     }
@@ -331,34 +542,34 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
   const callerRoleInfo = ROLE_DEFINITIONS[effectiveRole];
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-8 py-8 space-y-8 animate-fade-in text-[#F4F5F7]">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 pb-12 xl:pb-14 space-y-8 animate-fade-in text-[#F4F5F7]">
       {/* Bespoke Admin Header Banner */}
-      <div className="relative overflow-hidden flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-3xl border border-[#a855f7]/45 p-6 sm:p-8 shadow-2xl">
+      <div className="relative overflow-hidden flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-3xl ring-1 ring-white/[0.1] p-6 sm:p-8 shadow-2xl">
         <img
           src="/src/assets/images/soraka_vip_vault_1796372589184.jpg"
           alt=""
           aria-hidden="true"
-          className="absolute inset-0 w-full h-full object-cover opacity-30"
+          className="soraka-ambient-drift absolute inset-0 w-full h-full object-cover opacity-28"
         />
         <div
           aria-hidden="true"
-          className="absolute inset-0 bg-gradient-to-r from-[#0e0b16]/95 via-[#18102b]/85 to-[#0e0b16]/95"
+          className="absolute inset-0 bg-gradient-to-r from-[#090712]/96 via-[#120d22]/86 to-[#090712]/96"
         />
 
         <div className="relative z-10 space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className={`px-3 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest ${callerRoleInfo.badgeClass}`}>
+          <div className="flex flex-wrap items-center gap-2.5 text-[11px]">
+            <span className={`px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-widest ${callerRoleInfo.badgeClass}`}>
               {callerRoleInfo.label} Console
             </span>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 text-[11px] font-bold border border-emerald-500/35">
+            <span className="inline-flex items-center gap-1.5 font-mono-nums font-bold text-emerald-300">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
               <span>LIVE REAL-TIME SYNC</span>
             </span>
           </div>
-          <h1 className="font-display text-2xl sm:text-3xl font-black text-white">
+          <h1 className="font-display text-2xl sm:text-3xl font-black text-white tracking-tight">
             soraka.tv Moderation & RBAC Control
           </h1>
-          <p className="text-xs sm:text-sm text-[#c084fc]">
+          <p className="text-xs sm:text-sm text-[#CBD0DA]">
             {callerRoleInfo.label}: <span className="font-mono text-white">{user?.email}</span>
             <span className="mx-2 text-white/30">·</span>
             <span className="text-[#9BA1AE]">Live directory updating automatically every 3.5s</span>
@@ -369,7 +580,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
           <button
             type="button"
             onClick={() => void fetchAdminState(false)}
-            className="px-4 py-3 rounded-xl bg-[#161026] hover:bg-[#221938] text-xs font-bold text-[#e9d5ff] border border-[#a855f7]/35 flex items-center gap-1.5 transition-all shadow-[0_0_12px_rgba(168,85,247,0.2)]"
+            className="soraka-btn-glass px-4 py-3 rounded-xl text-xs font-bold flex items-center gap-1.5"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingState ? 'animate-spin' : ''}`} />
             <span>Sync Now</span>
@@ -377,7 +588,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
           <button
             type="button"
             onClick={onExitAdmin}
-            className="px-5 py-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-white transition-all border border-white/20"
+            className="px-5 py-3 rounded-xl bg-white/10 hover:bg-white/18 text-xs font-bold text-white transition-all ring-1 ring-white/15 active:scale-95"
           >
             Exit Console
           </button>
@@ -385,17 +596,18 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
       </div>
 
       {toastMsg && (
-        <div className="p-3.5 rounded-2xl bg-emerald-950/75 border border-emerald-500/50 text-emerald-200 text-xs sm:text-sm font-semibold flex items-center gap-2 animate-fade-in shadow-[0_0_24px_rgba(16,185,129,0.3)]">
+        <div className="p-3.5 rounded-2xl bg-emerald-950/75 border border-emerald-500/45 text-emerald-200 text-xs sm:text-sm font-semibold flex items-center gap-2 soraka-modal-pop shadow-[0_0_24px_rgba(16,185,129,0.28)]">
           <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{toastMsg}</span>
         </div>
       )}
 
       {/* Admin Navigation Tabs */}
-      <div className="flex items-center gap-2 border-b border-[#a855f7]/25 pb-4 overflow-x-auto no-scrollbar">
+      <div role="tablist" className="flex items-center gap-2 border-b border-white/[0.08] pb-4 overflow-x-auto no-scrollbar">
         {[
           { id: 'overview', label: 'Overview & Live KPIs', icon: Activity },
           { id: 'users', label: `Users (${managedUsers.length} total · ${onlineCount} online)`, icon: Users },
+          { id: 'content', label: 'Content Control (18+ / All)', icon: ShieldAlert },
           { id: 'payments', label: `Payments (${pendingPayments.length} Pending)`, icon: CreditCard },
           ...(callerCanManageAds ? [{ id: 'ads', label: 'Ad Revenue & Tags', icon: BarChart3 }] : []),
           { id: 'system', label: 'Catalog & Live Rooms', icon: Server },
@@ -406,11 +618,13 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
             <button
               key={tab.id}
               type="button"
+              role="tab"
+              aria-selected={isActive}
               onClick={() => setActiveTab(tab.id as any)}
-              className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 whitespace-nowrap transition-all ${
+              className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 whitespace-nowrap transition-all active:scale-95 ${
                 isActive
-                  ? 'bg-gradient-to-r from-[#d946ef] to-[#7c3aed] text-white shadow-[0_0_20px_rgba(168,85,247,0.4)]'
-                  : 'bg-[#0e0b16] hover:bg-[#161026] text-[#9BA1AE] hover:text-white border border-white/[0.08]'
+                  ? 'soraka-btn-primary text-white'
+                  : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#A6ACBA] hover:text-white ring-1 ring-white/[0.06]'
               }`}
             >
               <Icon className="w-4 h-4" />
@@ -422,9 +636,9 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
 
       {/* Overview Tab */}
       {activeTab === 'overview' && (
-        <div className="space-y-6">
+        <div className="space-y-6 soraka-route-enter">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="rounded-2xl bg-[#0e0b16] border border-emerald-500/35 p-5 space-y-3 shadow-[0_0_20px_rgba(16,185,129,0.12)]">
+            <div className="soraka-kpi-card rounded-2xl p-5 space-y-3">
               <div className="flex items-center justify-between text-[#9BA1AE]">
                 <span className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
@@ -435,26 +649,26 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
               <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
                 {onlineCount}
               </p>
-              <p className="text-[11px] text-emerald-300 font-medium">
+              <p className="text-[11px] text-emerald-300/90 font-medium">
                 Active in the last 5 minutes across Web & APK
               </p>
             </div>
 
-            <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-3">
+            <div className="soraka-kpi-card rounded-2xl p-5 space-y-3">
               <div className="flex items-center justify-between text-[#9BA1AE]">
                 <span className="text-xs font-semibold">Tracked Accounts</span>
-                <Users className="w-4 h-4 text-[#d946ef]" />
+                <Users className="w-4 h-4 text-[var(--soraka-accent-2)]" />
               </div>
               <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
                 {managedUsers.length}
               </p>
-              <p className="text-[11px] text-[#c084fc] font-medium">
+              <p className="text-[11px] text-[#CBD0DA] font-medium">
                 {managedUsers.filter((u) => u.tier !== 'free').length} VIP/Legend ·{' '}
                 {managedUsers.filter((u) => u.role && u.role !== 'member').length} Staff/Admins
               </p>
             </div>
 
-            <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-3">
+            <div className="soraka-kpi-card rounded-2xl p-5 space-y-3">
               <div className="flex items-center justify-between text-[#9BA1AE]">
                 <span className="text-xs font-semibold">Pending Payments</span>
                 <CreditCard className="w-4 h-4 text-amber-400" />
@@ -462,12 +676,12 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
               <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
                 {pendingPayments.length}
               </p>
-              <p className="text-[11px] text-amber-300 font-medium">
+              <p className="text-[11px] text-amber-300/90 font-medium">
                 Awaiting TrxID approval before unlocking
               </p>
             </div>
 
-            <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-3">
+            <div className="soraka-kpi-card rounded-2xl p-5 space-y-3">
               <div className="flex items-center justify-between text-[#9BA1AE]">
                 <span className="text-xs font-semibold">Live Streams & Cast</span>
                 <Activity className="w-4 h-4 text-cyan-400" />
@@ -475,7 +689,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
               <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
                 {activeParties + activeCastSessions}
               </p>
-              <p className="text-[11px] text-cyan-300 font-medium">
+              <p className="text-[11px] text-cyan-300/90 font-medium">
                 {activeParties} Watch Parties · {activeCastSessions} Smart TV Cast
               </p>
             </div>
@@ -682,7 +896,19 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                                 </span>
                               )}
                             </div>
-                            <p className="text-[11px] text-[#9BA1AE]">{u.displayName}</p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="text-[11px] text-[#9BA1AE]">{u.displayName}</p>
+                              {formatProviderBadge(u.provider) && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#a855f7]/15 text-[#d8b4fe] border border-[#a855f7]/25 text-[9px] font-bold uppercase tracking-wide">
+                                  {formatProviderBadge(u.provider)}
+                                </span>
+                              )}
+                              {formatPlatformBadge(u.platform) && (
+                                <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-200 border border-cyan-500/25 text-[9px] font-bold uppercase tracking-wide">
+                                  {formatPlatformBadge(u.platform)}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </td>
 
@@ -966,21 +1192,21 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
               <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
                 {adStats.totalImpressions}
               </p>
-              <p className="text-[11px] text-[#c084fc]">Rewarded modal opens tracked</p>
+              <p className="text-[11px] text-[#c084fc]">Pre-roll episode & studio ad opens</p>
             </div>
             <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-2">
               <span className="text-xs font-semibold text-[#9BA1AE]">Completed Ad Views</span>
               <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
                 {adStats.totalCompletedViews}
               </p>
-              <p className="text-[11px] text-emerald-400">Verified full countdown finishes</p>
+              <p className="text-[11px] text-emerald-400">Verified full unskippable finishes</p>
             </div>
             <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-2">
-              <span className="text-xs font-semibold text-[#9BA1AE]">Themes & Items Unlocked</span>
+              <span className="text-xs font-semibold text-[#9BA1AE]">Episodes & Items Unlocked</span>
               <p className="text-2xl sm:text-3xl font-black text-white font-mono-nums">
                 {adStats.totalUnlocks}
               </p>
-              <p className="text-[11px] text-[#c084fc]">UI packs, frames, effects & badges</p>
+              <p className="text-[11px] text-[#c084fc]">Free episodes, chapters & UI themes</p>
             </div>
           </div>
 
@@ -990,11 +1216,16 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <h2 className="font-display text-lg font-bold text-white">
-                  Rewarded Ad Network & Google AdSense Tags
+                <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
+                  <span>Pre-Roll Episode Ad Revenue & Google AdSense Tags</span>
+                  {hasUnsavedAdChanges && (
+                    <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35 text-[10px] font-bold uppercase">
+                      Unsaved edits
+                    </span>
+                  )}
                 </h2>
                 <p className="text-xs text-[#9BA1AE]">
-                  Connect your Google AdSense Publisher ID / Slot ID or Sponsor iframe URL to monetize all UI & profile unlocks.
+                  Free (Starter) users watch 1 unskippable ad before every Anime episode & Manga chapter. VIP & Otaku Legend subscribers and profile picture edits are always 100% ad-free.
                 </p>
               </div>
               <button
@@ -1015,7 +1246,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                   placeholder="ca-pub-0000000000000000"
                   value={adConfigDraft.adsensePublisherId}
                   onChange={(e) =>
-                    setAdConfigDraft((p) => ({ ...p, adsensePublisherId: e.target.value }))
+                    updateAdDraft((p) => ({ ...p, adsensePublisherId: e.target.value }))
                   }
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#141022] border border-white/15 text-white font-mono"
                 />
@@ -1028,7 +1259,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                   placeholder="1234567890"
                   value={adConfigDraft.adsenseSlotId}
                   onChange={(e) =>
-                    setAdConfigDraft((p) => ({ ...p, adsenseSlotId: e.target.value }))
+                    updateAdDraft((p) => ({ ...p, adsenseSlotId: e.target.value }))
                   }
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#141022] border border-white/15 text-white font-mono"
                 />
@@ -1041,7 +1272,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                   placeholder="https://..."
                   value={adConfigDraft.directAdUrl}
                   onChange={(e) =>
-                    setAdConfigDraft((p) => ({ ...p, directAdUrl: e.target.value }))
+                    updateAdDraft((p) => ({ ...p, directAdUrl: e.target.value }))
                   }
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#141022] border border-white/15 text-white"
                 />
@@ -1053,7 +1284,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                   type="text"
                   value={adConfigDraft.sponsorTitle}
                   onChange={(e) =>
-                    setAdConfigDraft((p) => ({ ...p, sponsorTitle: e.target.value }))
+                    updateAdDraft((p) => ({ ...p, sponsorTitle: e.target.value }))
                   }
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#141022] border border-white/15 text-white"
                 />
@@ -1066,7 +1297,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                   placeholder="https://..."
                   value={adConfigDraft.sponsorCtaUrl}
                   onChange={(e) =>
-                    setAdConfigDraft((p) => ({ ...p, sponsorCtaUrl: e.target.value }))
+                    updateAdDraft((p) => ({ ...p, sponsorCtaUrl: e.target.value }))
                   }
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#141022] border border-white/15 text-white"
                 />
@@ -1076,15 +1307,21 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                 <span className="font-bold text-[#CBD0DA]">Reward Countdown (Seconds: 5-45)</span>
                 <input
                   type="number"
+                  step="1"
                   min={5}
                   max={45}
-                  value={adConfigDraft.countdownSeconds}
-                  onChange={(e) =>
-                    setAdConfigDraft((p) => ({
+                  value={countdownInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setCountdownInput(raw);
+                    const parsed = Number.parseInt(raw, 10);
+                    updateAdDraft((p) => ({
                       ...p,
-                      countdownSeconds: Number(e.target.value) || 12,
-                    }))
-                  }
+                      countdownSeconds: Number.isFinite(parsed)
+                        ? Math.min(45, Math.max(5, parsed))
+                        : p.countdownSeconds,
+                    }));
+                  }}
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#141022] border border-white/15 text-white font-mono-nums"
                 />
               </label>
@@ -1093,53 +1330,70 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
                 <span className="font-bold text-[#CBD0DA]">Estimated eCPM Rate ($ USD per 1k views)</span>
                 <input
                   type="number"
-                  step="0.25"
-                  min={0.1}
+                  step="0.01"
+                  min={0}
                   max={100}
-                  value={adConfigDraft.ecpmUsd}
-                  onChange={(e) =>
-                    setAdConfigDraft((p) => ({
+                  inputMode="decimal"
+                  value={ecpmInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setEcpmInput(raw);
+                    const parsed = Number.parseFloat(raw);
+                    updateAdDraft((p) => ({
                       ...p,
-                      ecpmUsd: Number(e.target.value) || 4.5,
-                    }))
-                  }
+                      ecpmUsd: Number.isFinite(parsed) ? parseEcpmValue(parsed, p.ecpmUsd) : p.ecpmUsd,
+                    }));
+                  }}
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#141022] border border-white/15 text-white font-mono-nums"
                 />
               </label>
             </div>
 
-            <div className="flex flex-wrap items-center gap-6 pt-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-4 pt-2 text-xs">
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={adConfigDraft.enabled}
                   onChange={(e) =>
-                    setAdConfigDraft((p) => ({ ...p, enabled: e.target.checked }))
+                    updateAdDraft((p) => ({ ...p, enabled: e.target.checked, vipSkipsAds: true }))
                   }
                   className="w-4 h-4 accent-[#a855f7]"
                 />
-                <span className="font-bold text-white">Require Rewarded Ad for Theme & Profile Unlocks</span>
+                <span className="font-bold text-white">
+                  Require Unskippable Pre-Roll Ad for Free (Starter) Users (Per Episode & Chapter)
+                </span>
               </label>
 
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={adConfigDraft.vipSkipsAds}
-                  onChange={(e) =>
-                    setAdConfigDraft((p) => ({ ...p, vipSkipsAds: e.target.checked }))
-                  }
-                  className="w-4 h-4 accent-[#a855f7]"
-                />
-                <span className="font-bold text-white">Allow VIP / Legend Members to Skip Ads</span>
-              </label>
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-bold">
+                <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>VIP & Otaku Legend Subscribers: Always 100% Ad-Free</span>
+              </span>
             </div>
           </form>
         </div>
       )}
 
+      {/* Content Control Tab (Unrestricted Admin Search + Visibility Rules) */}
+      {activeTab === 'content' && (
+        <AdminContentControlPanel
+          buildAdminHeaders={buildAdminHeaders}
+          onToast={showToast}
+          canEdit={callerRole !== 'staff'}
+          onSelectMedia={onSelectMedia}
+          onWatch={onWatch}
+          onRead={onRead}
+          liveConnected={liveConnected}
+          liveCatalogVersion={liveCatalogVersion}
+        />
+      )}
+
       {/* System & Catalog Tab */}
       {activeTab === 'system' && (
-        <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-6 space-y-5">
+        <div className="space-y-5">
+          <NotificationBroadcastAdminPanel
+            getAuthHeader={async () => (await buildAdminHeaders(false)) || {}}
+          />
+          <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-6 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-lg font-bold text-white">
@@ -1182,6 +1436,7 @@ export function AdminDashboardView({ onExitAdmin }: AdminDashboardViewProps) {
               <span className="px-2 py-1 rounded bg-emerald-500/20 text-emerald-400 font-bold">Enforced</span>
             </div>
           </div>
+        </div>
         </div>
       )}
     </div>

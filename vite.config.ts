@@ -12,7 +12,18 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['favicon.ico', 'favicon-32x32.png', 'favicon-192x192.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: [
+          'favicon.ico',
+          'favicon-32x32.png',
+          'favicon-192x192.png',
+          'apple-touch-icon.png',
+          'pwa-192x192.png',
+          'pwa-512x512.png',
+          'pwa-maskable-512x512.png',
+          'assets/aistudio/file_00000000bf4482088128e176b3d45a7b_ab5159db.png',
+          'assets/aistudio/file_000000007f508208967038ed10d1d6d7_b7bb98b5.png',
+          'assets/aistudio/file_00000000687082089bf9940954b8abef_6879c6e9.png',
+        ],
         manifest: {
           id: '/',
           name: 'soraka.tv',
@@ -50,18 +61,18 @@ export default defineConfig(() => {
         workbox: {
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['assets/aistudio/original-*', 'assets/aistudio/c1a50e*'],
+          globIgnores: ['assets/aistudio/**'],
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
-              urlPattern: /^\/api\/(home-feed|manga-feed|schedule)/i,
+              urlPattern: /^\/api\/(home-feed|manga-feed|schedule|mature-hub|infinite-feed)/i,
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'soraka-feeds-cache',
-                networkTimeoutSeconds: 5,
+                networkTimeoutSeconds: 15,
                 expiration: {
-                  maxEntries: 20,
-                  maxAgeSeconds: 60 * 60 * 6,
+                  maxEntries: 30,
+                  maxAgeSeconds: 60 * 60 * 12,
                 },
                 cacheableResponse: {
                   statuses: [0, 200],
@@ -127,7 +138,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),
@@ -154,6 +165,33 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': import.meta.dirname || path.resolve('.'),
+      },
+    },
+    build: {
+      chunkSizeWarningLimit: 620,
+      rolldownOptions: {
+        output: {
+          manualChunks(id: string) {
+            if (id.includes('node_modules/@firebase/firestore') || id.includes('node_modules/firebase/firestore')) {
+              return 'vendor-firebase-db';
+            }
+            if (id.includes('node_modules/firebase') || id.includes('node_modules/@firebase')) {
+              return 'vendor-firebase-auth';
+            }
+            if (id.includes('node_modules/hls.js')) {
+              return 'vendor-hls';
+            }
+            if (id.includes('node_modules/motion')) {
+              return 'vendor-motion';
+            }
+            if (id.includes('node_modules/lucide-react')) {
+              return 'vendor-icons';
+            }
+            if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
+              return 'vendor-react';
+            }
+          },
+        },
       },
     },
     server: {

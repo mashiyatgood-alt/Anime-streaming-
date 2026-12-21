@@ -1,26 +1,32 @@
 package tv.soraka.app
 
+import android.Manifest
 import android.accounts.AccountManager
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.util.Rational
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ServiceWorkerClient
 import android.webkit.ServiceWorkerController
@@ -41,12 +47,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.Keep
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.FilterInputStream
@@ -54,6 +66,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -81,6 +94,28 @@ class MainActivity : AppCompatActivity() {
         runCatching { Uri.parse(BuildConfig.SORAKA_LIVE_URL).host.orEmpty().lowercase() }
             .getOrDefault("")
     }
+
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+
+    private val audioPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val pending = pendingWebPermissionRequest
+            pendingWebPermissionRequest = null
+            if (pending != null) {
+                if (granted) {
+                    runCatching { pending.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) }
+                } else {
+                    runCatching { pending.deny() }
+                }
+            }
+        }
+
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                scheduleSmartNotificationWorker()
+            }
+        }
 
     private val googleAccountPickerLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -166,6 +201,9 @@ class MainActivity : AppCompatActivity() {
         configureWebView(webView)
         registerBackNavigation()
 
+        SorakaNotificationWorker.ensureChannels(applicationContext)
+        ensureNotificationPermissionAndSchedule()
+
         val launchTarget = resolvePreferredUrl(intent)
         activeUrl = launchTarget
         applyCacheMode()
@@ -236,7 +274,8 @@ class MainActivity : AppCompatActivity() {
     private fun checkHttpReachable(targetUrl: String): Pair<Boolean, Int> {
         var conn: HttpURLConnection? = null
         return try {
-            val url = URL(targetUrl)
+            val healthUrl = targetUrl.trimEnd('/') + "/api/health"
+            val url = URL(healthUrl)
             conn = (url.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 requestMethod = "GET"
@@ -246,9 +285,21 @@ class MainActivity : AppCompatActivity() {
                     "User-Agent",
                     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36"
                 )
+                setRequestProperty("Accept", "application/json")
             }
             val code = conn.responseCode
-            val ok = code in 200..399
+            if (code != 200) {
+                return Pair(false, code)
+            }
+            val body = conn.inputStream.bufferedReader().use { reader ->
+                val buf = CharArray(2048)
+                val n = reader.read(buf)
+                if (n > 0) String(buf, 0, n) else ""
+            }
+            val ok = runCatching {
+                val obj = JSONObject(body)
+                obj.optBoolean("ok", false) || obj.optString("status").equals("ok", ignoreCase = true)
+            }.getOrDefault(false)
             Pair(ok, code)
         } catch (_: Exception) {
             Pair(false, 0)
@@ -408,13 +459,30 @@ class MainActivity : AppCompatActivity() {
 
         showSplash("Connecting to soraka.tv...")
         probeExecutor.execute {
-            val (ok, code) = checkHttpReachable(primaryUrl)
+            val extraBases = listOfNotNull(savedCustom.takeIf { it.isNotBlank() })
+            // Keep bundled standalone assets automatically updated in background whenever live server responds
+            Thread { runCatching { localServer.syncOtaAssetsFromLive(extraBases) } }.start()
+
+            var chosenUrl = primaryUrl
+            var (ok, code) = checkHttpReachable(primaryUrl)
+            if (!ok && savedCustom.isBlank()) {
+                val fallbackLive = BuildConfig.SORAKA_FALLBACK_URL.trim().trimEnd('/')
+                if (fallbackLive.startsWith("http") && fallbackLive != primaryUrl.trimEnd('/')) {
+                    val (fbOk, fbCode) = checkHttpReachable(fallbackLive)
+                    if (fbOk) {
+                        ok = true
+                        code = fbCode
+                        chosenUrl = fallbackLive
+                    }
+                }
+            }
+
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 if (ok) {
                     standaloneInterceptActive = false
-                    activeUrl = primaryUrl
-                    webView.loadUrl(primaryUrl)
+                    activeUrl = chosenUrl
+                    webView.loadUrl(chosenUrl)
                     return@post
                 }
 
@@ -624,6 +692,28 @@ class MainActivity : AppCompatActivity() {
 
             override fun onHideCustomView() {
                 exitFullscreenVideo()
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                val req = request ?: return
+                mainHandler.post {
+                    val wantsAudio = req.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                    if (!wantsAudio) {
+                        runCatching { req.deny() }
+                        return@post
+                    }
+                    val granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        runCatching { req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) }
+                    } else {
+                        pendingWebPermissionRequest?.let { runCatching { it.deny() } }
+                        pendingWebPermissionRequest = req
+                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
             }
 
             override fun onCreateWindow(
@@ -851,6 +941,83 @@ class MainActivity : AppCompatActivity() {
                 probeAndConnect(BuildConfig.SORAKA_LIVE_URL)
             }
         }
+
+        @JavascriptInterface
+        fun getAppVersion(): String = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+
+        @JavascriptInterface
+        fun enterPictureInPicture(): Boolean {
+            mainHandler.post {
+                enterNativePipMode()
+            }
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+        }
+
+        @JavascriptInterface
+        fun saveNotificationPrefs(json: String) {
+            runCatching {
+                prefs().edit().putString("smart_notif_prefs_json", json).apply()
+            }
+        }
+
+        @JavascriptInterface
+        fun requestNotificationPermission() {
+            mainHandler.post {
+                ensureNotificationPermissionAndSchedule()
+            }
+        }
+    }
+
+    private fun ensureNotificationPermissionAndSchedule() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                scheduleSmartNotificationWorker()
+            } else {
+                runCatching {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        } else {
+            scheduleSmartNotificationWorker()
+        }
+    }
+
+    private fun scheduleSmartNotificationWorker() {
+        runCatching {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val req = PeriodicWorkRequestBuilder<SorakaNotificationWorker>(3, TimeUnit.HOURS)
+                .setConstraints(constraints)
+                .build()
+            WorkManager.getInstance(applicationContext).enqueueUniquePeriodicWork(
+                SorakaNotificationWorker.WORK_NAME,
+                ExistingPeriodicWorkPolicy.KEEP,
+                req
+            )
+        }
+    }
+
+    private fun enterNativePipMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (isFinishing || isDestroyed) return
+        runCatching {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .build()
+            enterPictureInPictureMode(params)
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (customView != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            enterNativePipMode()
+        }
     }
 
     private fun exitFullscreenVideo() {
@@ -916,6 +1083,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(splashOptionsRunnable)
+        pendingWebPermissionRequest?.let { runCatching { it.deny() } }
+        pendingWebPermissionRequest = null
         probeExecutor.shutdownNow()
         runCatching { localServer.stop() }
         popupDialog?.dismiss()

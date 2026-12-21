@@ -7,18 +7,25 @@
     --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', monospace;
     --soraka-bg: #050508;
+    --soraka-bg-rgb: 5, 5, 8;
     --soraka-surface: #0e0b16;
     --soraka-surface-2: #161124;
     --soraka-surface-rgb: 14, 11, 22;
+    --soraka-surface-2-rgb: 22, 17, 36;
     --soraka-accent: #a855f7;
     --soraka-accent-2: #d946ef;
     --soraka-accent-3: #7c3aed;
     --soraka-accent-rgb: 168, 85, 247;
     --soraka-accent-2-rgb: 217, 70, 239;
+    --soraka-accent-3-rgb: 124, 58, 237;
     --soraka-text: #f3e8ff;
     --soraka-muted: #9BA1AE;
     --soraka-radius: 1rem;
     --soraka-glow-alpha: 0.35;
+    --soraka-glass-blur: 10px;
+    --soraka-wallpaper-blur: 6px;
+    --soraka-wallpaper-dim: 0.72;
+    --soraka-eye-warmth: 0;
     --color-soraka-pink: #d946ef;
     --color-soraka-purple: #a855f7;
     --color-soraka-violet: #7c3aed;
@@ -31,9 +38,14 @@
     background-color: var(--soraka-bg);
     color: var(--soraka-text);
     font-family: var(--font-sans);
-    scroll-behavior: smooth;
+    overscroll-behavior-y: contain;
     overflow-x: clip;
     transition: background-color 0.35s ease, color 0.35s ease;
+  }
+
+  ::selection {
+    background-color: rgba(var(--soraka-accent-rgb), 0.38);
+    color: #ffffff;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -71,7 +83,7 @@
     background: rgba(var(--soraka-surface-rgb), 0.88);
     border: 1px solid rgba(var(--soraka-accent-rgb), 0.22);
     border-radius: var(--soraka-radius);
-    backdrop-filter: blur(14px);
+    backdrop-filter: blur(var(--soraka-glass-blur));
     transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.25s ease, box-shadow 0.3s ease;
   }
 
@@ -82,6 +94,187 @@
   }
 }
 
+/* ============================================================================
+   WHOLE-APP GLOBAL THEME ENGINE
+   When the user picks a custom palette or non-default template, remap all
+   hardcoded obsidian/violet utility surfaces, gradients, borders, and accents
+   across the entire app while preserving `.soraka-swatch-preserve` thumbnails.
+   ============================================================================ */
+
+html[data-soraka-font-scale="compact"] {
+  font-size: 14.5px;
+}
+
+html[data-soraka-font-scale="normal"] {
+  font-size: 16px;
+}
+
+html[data-soraka-font-scale="large"] {
+  font-size: 17.5px;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#050508\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#07050c\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#090710\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#0a0812\] {
+  background-color: var(--soraka-bg) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-[#050508]/"] {
+  background-color: rgba(var(--soraka-bg-rgb), 0.88) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#0b0914\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#0e0b16\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#0d0a15\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#100c1b\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#120e1e\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#120e1f\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#130f22\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#141022\] {
+  background-color: var(--soraka-surface) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-[#0e0b16]/"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-[#120e1f]/"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-[#141022]/"] {
+  background-color: rgba(var(--soraka-surface-rgb), 0.9) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#161124\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#161224\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#18112b\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#181228\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#1b142c\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#1e1633\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#1a142a\] {
+  background-color: var(--soraka-surface-2) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-[#161124]/"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-[#1b142c]/"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-[#1e1633]/"] {
+  background-color: rgba(var(--soraka-surface-2-rgb), 0.86) !important;
+}
+
+/* Hero & Card Gradient Fade Overlays */
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="from-[#050508]"] {
+  --tw-gradient-from: var(--soraka-bg) !important;
+}
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="via-[#050508]"] {
+  --tw-gradient-via: rgba(var(--soraka-bg-rgb), 0.65) !important;
+}
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="to-[#050508]"] {
+  --tw-gradient-to: var(--soraka-bg) !important;
+}
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="from-[#0e0b16]"] {
+  --tw-gradient-from: var(--soraka-surface) !important;
+}
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="to-[#0e0b16]"] {
+  --tw-gradient-to: var(--soraka-surface) !important;
+}
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="from-[#120e1f]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="from-[#141022]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="from-[#161124]"] {
+  --tw-gradient-from: var(--soraka-surface-2) !important;
+}
+
+/* Primary & Secondary Accent Buttons / Gradients */
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#a855f7\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#9333ea\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-purple-500,
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-purple-600 {
+  background-color: var(--soraka-accent) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#d946ef\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-fuchsia-500,
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-fuchsia-600 {
+  background-color: var(--soraka-accent-2) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).bg-\[\#7c3aed\] {
+  background-color: var(--soraka-accent-3) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-[#a855f7]/"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-[#7c3aed]/"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-purple-500/"] {
+  background-color: rgba(var(--soraka-accent-rgb), 0.16) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-[#d946ef]/"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="bg-fuchsia-500/"] {
+  background-color: rgba(var(--soraka-accent-2-rgb), 0.16) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="from-[#a855f7]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="from-[#9333ea]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="from-purple-"] {
+  --tw-gradient-from: var(--soraka-accent) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="from-[#d946ef]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="from-fuchsia-"] {
+  --tw-gradient-from: var(--soraka-accent-2) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="via-[#a855f7]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="via-[#7c3aed]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="via-purple-"] {
+  --tw-gradient-via: var(--soraka-accent-3) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="to-[#7c3aed]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="to-[#9333ea]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="to-purple-"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="to-violet-"] {
+  --tw-gradient-to: var(--soraka-accent-3) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="to-[#a855f7]"] {
+  --tw-gradient-to: var(--soraka-accent) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="to-[#d946ef]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="to-fuchsia-"] {
+  --tw-gradient-to: var(--soraka-accent-2) !important;
+}
+
+/* Borders & Accented Outlines */
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="border-[#a855f7]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="border-[#7c3aed]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="border-[#c084fc]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="border-purple-"] {
+  border-color: rgba(var(--soraka-accent-rgb), 0.34) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="border-[#d946ef]"],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *)[class*="border-fuchsia-"] {
+  border-color: rgba(var(--soraka-accent-2-rgb), 0.38) !important;
+}
+
+/* Text Accents & Muted Copy */
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-\[\#a855f7\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-\[\#c084fc\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-\[\#d8b4fe\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-purple-300,
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-purple-400 {
+  color: var(--soraka-accent) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-\[\#d946ef\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-\[\#e879f9\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-\[\#f0abfc\],
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-fuchsia-300,
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-fuchsia-400 {
+  color: var(--soraka-accent-2) !important;
+}
+
+html[data-soraka-custom-theme="true"] :not(.soraka-swatch-preserve):not(.soraka-swatch-preserve *).text-\[\#9BA1AE\] {
+  color: var(--soraka-muted) !important;
+}
+
 /* Global Theme Engine Hooks for Discord-Style UI Customization */
 .soraka-themed-shell {
   background-color: var(--soraka-bg);
@@ -90,14 +283,31 @@
 }
 
 .soraka-themed-header {
-  background-color: rgba(var(--soraka-surface-rgb), 0.82);
+  background-color: rgba(var(--soraka-surface-rgb), 0.84);
   border-bottom: 1px solid rgba(var(--soraka-accent-rgb), 0.25);
   box-shadow: 0 6px 32px rgba(var(--soraka-accent-rgb), 0.14);
+  backdrop-filter: blur(var(--soraka-glass-blur));
+  transition: margin 0.25s ease, border-radius 0.25s ease, background-color 0.25s ease;
+}
+
+html[data-soraka-navbar="floating"] .soraka-themed-header {
+  margin: 0.6rem auto 0;
+  max-width: 1400px;
+  border-radius: var(--soraka-radius);
+  border: 1px solid rgba(var(--soraka-accent-rgb), 0.32);
+  top: 0.5rem;
+}
+
+html[data-soraka-navbar="minimal"] .soraka-themed-header {
+  background-color: rgba(var(--soraka-bg-rgb), 0.72);
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+  box-shadow: none;
 }
 
 .soraka-themed-dock {
   background-color: rgba(var(--soraka-surface-rgb), 0.94);
   border-top: 1px solid rgba(var(--soraka-accent-rgb), 0.32);
+  backdrop-filter: blur(var(--soraka-glass-blur));
 }
 
 .soraka-themed-panel {
@@ -114,12 +324,52 @@
 html[data-soraka-surface="glass"] .soraka-themed-panel,
 html[data-soraka-surface="glass"] .soraka-card {
   background: rgba(var(--soraka-surface-rgb), 0.56);
-  backdrop-filter: blur(22px) saturate(140%);
+  backdrop-filter: blur(var(--soraka-glass-blur)) saturate(145%);
 }
 
 html[data-soraka-surface="amoled"] .soraka-themed-shell,
 html[data-soraka-surface="amoled"] .soraka-themed-footer {
   background-color: #000000;
+}
+
+html[data-soraka-density="compact"] main section {
+  padding-top: 0.5rem;
+  padding-bottom: 0.5rem;
+}
+
+html[data-soraka-density="cinematic"] main section {
+  padding-top: 1.5rem;
+  padding-bottom: 1.5rem;
+}
+
+/* Custom Site Background Wallpaper & Eye Comfort Warmth Layers */
+.soraka-wallpaper-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  transform: scale(1.04);
+  filter: blur(var(--soraka-wallpaper-blur));
+}
+
+.soraka-wallpaper-scrim {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-color: rgba(var(--soraka-bg-rgb), var(--soraka-wallpaper-dim));
+}
+
+.soraka-eye-comfort-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9998;
+  background-color: rgba(255, 166, 77, var(--soraka-eye-warmth));
+  mix-blend-mode: multiply;
 }
 
 /* Global Site Ambience Backdrops */
@@ -133,34 +383,66 @@ html[data-soraka-surface="amoled"] .soraka-themed-footer {
 
 .soraka-ambience-aurora {
   background:
-    radial-gradient(ellipse 65% 45% at 15% 12%, rgba(var(--soraka-accent-rgb), 0.22), transparent 70%),
-    radial-gradient(ellipse 55% 40% at 85% 20%, rgba(var(--soraka-accent-2-rgb), 0.18), transparent 70%),
-    radial-gradient(ellipse 60% 45% at 50% 95%, rgba(var(--soraka-accent-rgb), 0.15), transparent 70%);
+    radial-gradient(ellipse 65% 45% at 15% 12%, rgba(var(--soraka-accent-rgb), 0.24), transparent 70%),
+    radial-gradient(ellipse 55% 40% at 85% 20%, rgba(var(--soraka-accent-2-rgb), 0.2), transparent 70%),
+    radial-gradient(ellipse 60% 45% at 50% 95%, rgba(var(--soraka-accent-rgb), 0.16), transparent 70%);
   animation: auroraDrift 16s ease-in-out infinite alternate;
 }
 
 .soraka-ambience-cybergrid {
   background-image:
-    linear-gradient(rgba(var(--soraka-accent-rgb), 0.08) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(var(--soraka-accent-rgb), 0.08) 1px, transparent 1px);
+    linear-gradient(rgba(var(--soraka-accent-rgb), 0.09) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(var(--soraka-accent-rgb), 0.09) 1px, transparent 1px);
   background-size: 46px 46px;
   mask-image: radial-gradient(circle at 50% 35%, black 30%, transparent 85%);
 }
 
 .soraka-ambience-stars {
   background-image:
-    radial-gradient(1.5px 1.5px at 20px 30px, rgba(255, 255, 255, 0.75), transparent),
-    radial-gradient(1.5px 1.5px at 140px 90px, rgba(var(--soraka-accent-2-rgb), 0.8), transparent),
+    radial-gradient(1.5px 1.5px at 20px 30px, rgba(255, 255, 255, 0.78), transparent),
+    radial-gradient(1.5px 1.5px at 140px 90px, rgba(var(--soraka-accent-2-rgb), 0.82), transparent),
     radial-gradient(1px 1px at 220px 160px, rgba(255, 255, 255, 0.55), transparent),
-    radial-gradient(2px 2px at 310px 60px, rgba(var(--soraka-accent-rgb), 0.8), transparent);
+    radial-gradient(2px 2px at 310px 60px, rgba(var(--soraka-accent-rgb), 0.82), transparent);
   background-size: 360px 240px;
   animation: shimmerGlow 4.5s ease-in-out infinite;
 }
 
 .soraka-ambience-sakura {
   background:
-    radial-gradient(ellipse 70% 50% at 25% 15%, rgba(244, 114, 182, 0.18), transparent 70%),
-    radial-gradient(ellipse 60% 45% at 80% 30%, rgba(251, 113, 133, 0.15), transparent 70%);
+    radial-gradient(ellipse 70% 50% at 25% 15%, rgba(244, 114, 182, 0.2), transparent 70%),
+    radial-gradient(ellipse 60% 45% at 80% 30%, rgba(251, 113, 133, 0.16), transparent 70%);
+}
+
+.soraka-ambience-embers {
+  background:
+    radial-gradient(ellipse 60% 40% at 20% 90%, rgba(239, 68, 68, 0.22), transparent 68%),
+    radial-gradient(ellipse 55% 40% at 80% 85%, rgba(249, 115, 22, 0.18), transparent 68%),
+    radial-gradient(2px 2px at 40px 80px, rgba(251, 146, 60, 0.85), transparent),
+    radial-gradient(2px 2px at 190px 140px, rgba(239, 68, 68, 0.8), transparent);
+  background-size: 100% 100%, 100% 100%, 280px 260px, 340px 300px;
+  animation: auroraDrift 12s ease-in-out infinite alternate;
+}
+
+.soraka-ambience-rain {
+  background-image:
+    repeating-linear-gradient(
+      105deg,
+      transparent 0px,
+      transparent 16px,
+      rgba(var(--soraka-accent-rgb), 0.08) 17px,
+      transparent 18px
+    );
+  background-size: 180px 180px;
+  animation: rainSlide 3.6s linear infinite;
+}
+
+@keyframes rainSlide {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: -60px 180px;
+  }
 }
 
 /* Discord Avatar Decoration Rings */
@@ -358,13 +640,192 @@ html[data-soraka-surface="amoled"] .soraka-themed-footer {
   animation: skeletonSweep 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
+/* 60fps Infinite Scroll Virtualization & Card Micro-Decorations */
+.soraka-card-grid > * {
+  content-visibility: auto;
+  contain-intrinsic-size: 210px 340px;
+  contain: layout style;
+}
+
+.soraka-card-sheen {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    115deg,
+    transparent 25%,
+    rgba(255, 255, 255, 0.12) 48%,
+    rgba(var(--soraka-accent-2-rgb), 0.16) 52%,
+    transparent 75%
+  );
+  transform: translate3d(-130%, 0, 0);
+  opacity: 0;
+  transition: transform 0.65s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.25s ease;
+}
+
+.group:hover .soraka-card-sheen {
+  transform: translate3d(130%, 0, 0);
+  opacity: 1;
+}
+
+@keyframes livePulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.35);
+    opacity: 0.45;
+  }
+}
+
+.soraka-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background-color: #ffffff;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.85);
+  animation: livePulse 2.2s ease-in-out infinite;
+}
+
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@keyframes soraka-bulb-twinkle {
+  0%, 100% {
+    opacity: 1;
+    filter: brightness(1.18) drop-shadow(0 0 8px currentColor);
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    filter: brightness(0.75) drop-shadow(0 0 2px currentColor);
+    transform: translate3d(0, 1px, 0) scale(0.92);
+  }
+}
+
+@keyframes soraka-lantern-sway {
+  0%, 100% {
+    transform: rotate(-4deg);
+  }
+  50% {
+    transform: rotate(4deg);
+  }
+}
+
+@keyframes soraka-particle-fall {
+  0% {
+    transform: translate3d(0, -10vh, 0) rotate(0deg);
+    opacity: 0;
+  }
+  10% {
+    opacity: 0.85;
+  }
+  90% {
+    opacity: 0.7;
+  }
+  100% {
+    transform: translate3d(var(--soraka-drift, 24px), 108vh, 0) rotate(220deg);
+    opacity: 0;
+  }
+}
+
+@keyframes soraka-particle-rise {
+  0% {
+    transform: translate3d(0, 106vh, 0) scale(0.85);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.75;
+  }
+  88% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(var(--soraka-drift, -18px), -12vh, 0) scale(1.08);
+    opacity: 0;
+  }
+}
+
+@keyframes soraka-hat-bob {
+  0%, 100% {
+    transform: rotate(-14deg) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: rotate(-10deg) translate3d(0, -2.5px, 0);
+  }
+}
+
+@keyframes soraka-ornament-float {
+  0%, 100% {
+    transform: rotate(-2deg) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: rotate(2.5deg) translate3d(0, -2.5px, 0);
+  }
+}
+
+@keyframes soraka-sparkle-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.84);
+  }
+}
+
+.soraka-bulb-twinkle {
+  animation: soraka-bulb-twinkle 2.4s ease-in-out infinite;
+  will-change: opacity, transform;
+}
+
+.soraka-lantern-sway {
+  transform-origin: top center;
+  animation: soraka-lantern-sway 3.6s ease-in-out infinite;
+}
+
+.soraka-particle-fall {
+  animation: soraka-particle-fall var(--soraka-fall-dur, 12s) linear infinite;
+  will-change: transform, opacity;
+}
+
+.soraka-particle-rise {
+  animation: soraka-particle-rise var(--soraka-fall-dur, 14s) linear infinite;
+  will-change: transform, opacity;
+}
+
+.soraka-hat-bob {
+  animation: soraka-hat-bob 3.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+.soraka-ornament-float {
+  animation: soraka-ornament-float 3.4s ease-in-out infinite;
+  will-change: transform;
+}
+
+.soraka-sparkle-pulse {
+  animation: soraka-sparkle-pulse 2.2s ease-in-out infinite;
+  will-change: opacity, transform;
+}
+
+html[data-soraka-reduced-motion="true"] *,
+html[data-soraka-reduced-motion="true"] *::before,
+html[data-soraka-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
@@ -395,4 +856,690 @@ html[data-soraka-surface="amoled"] .soraka-themed-footer {
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+/* ============================================================================
+   PREMIUM MICRO-ANIMATIONS & EQUALIZER VISUALS (GPU-composited only)
+   ============================================================================ */
+
+@keyframes soraka-eq-bounce-1 {
+  0%, 100% { transform: scaleY(0.28); }
+  50% { transform: scaleY(1); }
+}
+
+@keyframes soraka-eq-bounce-2 {
+  0%, 100% { transform: scaleY(0.85); }
+  45% { transform: scaleY(0.25); }
+}
+
+@keyframes soraka-eq-bounce-3 {
+  0%, 100% { transform: scaleY(0.45); }
+  55% { transform: scaleY(0.95); }
+}
+
+@keyframes soraka-pop-in {
+  0% { opacity: 0; transform: translateY(10px) scale(0.985); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes soraka-fade-up {
+  0% { opacity: 0; transform: translateY(12px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+.soraka-eq-bar-1 {
+  animation: soraka-eq-bounce-1 0.85s ease-in-out infinite;
+  will-change: transform;
+}
+
+.soraka-eq-bar-2 {
+  animation: soraka-eq-bounce-2 0.72s ease-in-out infinite;
+  will-change: transform;
+}
+
+.soraka-eq-bar-3 {
+  animation: soraka-eq-bounce-3 0.94s ease-in-out infinite;
+  will-change: transform;
+}
+
+.soraka-animate-pop {
+  animation: soraka-pop-in 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-fade-up {
+  animation: soraka-fade-up 0.32s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.soraka-card {
+  position: relative;
+}
+
+.soraka-card:hover {
+  will-change: transform;
+}
+
+.soraka-btn-primary:active {
+  transform: translateY(0) scale(0.97);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid rgba(var(--soraka-accent-2-rgb), 0.78);
+  outline-offset: 2px;
+}
+
+/* Smooth glass sheen for interactive posters and showcase cards */
+.soraka-glass-panel {
+  background: linear-gradient(
+    180deg,
+    rgba(var(--soraka-surface-2-rgb), 0.78) 0%,
+    rgba(var(--soraka-surface-rgb), 0.88) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 14px 36px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(var(--soraka-glass-blur));
+}
+
+/* ============================================================================
+   CREATIVE CINEMA REDESIGN — EDITORIAL MOTION, GRAIN & MICRO-INTERACTIONS
+   Strictly GPU-composited (transform, opacity, filter) & theme-var driven.
+   ============================================================================ */
+
+.soraka-grain-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0.028;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 220 220' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+  background-size: 220px 220px;
+}
+
+.soraka-cinema-mesh {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 55% 42% at 12% 0%, rgba(var(--soraka-accent-rgb), 0.14), transparent 72%),
+    radial-gradient(ellipse 48% 36% at 88% 12%, rgba(var(--soraka-accent-2-rgb), 0.11), transparent 70%),
+    radial-gradient(ellipse 65% 45% at 50% 100%, rgba(var(--soraka-accent-3-rgb), 0.1), transparent 72%);
+}
+
+.soraka-scroll-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 60;
+  transform-origin: 0% 50%;
+  background: linear-gradient(90deg, var(--soraka-accent-3), var(--soraka-accent), var(--soraka-accent-2));
+  box-shadow: 0 0 12px rgba(var(--soraka-accent-2-rgb), 0.65);
+  pointer-events: none;
+  will-change: transform;
+}
+
+@keyframes soraka-route-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.soraka-route-enter {
+  animation: soraka-route-in 0.42s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes soraka-hero-text-up {
+  0% {
+    opacity: 0.72;
+    transform: translate3d(0, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.soraka-hero-reveal {
+  animation: soraka-hero-text-up 0.44s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.soraka-hero-delay-1 { animation-delay: 40ms; }
+.soraka-hero-delay-2 { animation-delay: 90ms; }
+.soraka-hero-delay-3 { animation-delay: 140ms; }
+.soraka-hero-delay-4 { animation-delay: 190ms; }
+
+@keyframes soraka-slide-timer {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.soraka-slide-progress-fill {
+  transform-origin: 0% 50%;
+  animation: soraka-slide-timer 6.5s linear forwards;
+  background: linear-gradient(90deg, var(--soraka-accent), var(--soraka-accent-2));
+  box-shadow: 0 0 10px rgba(var(--soraka-accent-2-rgb), 0.7);
+}
+
+@keyframes soraka-float-card {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(-1.5deg);
+  }
+  50% {
+    transform: translate3d(0, -10px, 0) rotate(0.5deg);
+  }
+}
+
+.soraka-hero-poster-float {
+  animation: soraka-float-card 7s ease-in-out infinite;
+  will-change: transform;
+}
+
+.soraka-btn-glass {
+  background: rgba(var(--soraka-surface-2-rgb), 0.58);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(14px);
+  color: #f4f5f7;
+  transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.22s ease, border-color 0.22s ease, box-shadow 0.24s ease;
+}
+
+.soraka-btn-glass:hover {
+  background: rgba(var(--soraka-accent-rgb), 0.18);
+  border-color: rgba(var(--soraka-accent-2-rgb), 0.45);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 8px 24px rgba(var(--soraka-accent-rgb), 0.22);
+  transform: translateY(-1px);
+}
+
+.soraka-btn-glass:active {
+  transform: translateY(0) scale(0.97);
+}
+
+.soraka-nav-underline {
+  background: linear-gradient(90deg, var(--soraka-accent), var(--soraka-accent-2));
+  box-shadow: 0 0 12px rgba(var(--soraka-accent-2-rgb), 0.72);
+}
+
+.soraka-poster-frame {
+  position: relative;
+  border-radius: calc(var(--soraka-radius) * 1.05);
+  background: var(--soraka-surface);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+    0 10px 28px rgba(0, 0, 0, 0.36);
+  transition:
+    transform 0.36s cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 0.36s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.group:hover .soraka-poster-frame {
+  transform: translate3d(0, -6px, 0);
+  box-shadow:
+    inset 0 0 0 1px rgba(var(--soraka-accent-2-rgb), 0.55),
+    0 18px 42px rgba(0, 0, 0, 0.55),
+    0 0 28px rgba(var(--soraka-accent-rgb), 0.28);
+}
+
+.soraka-section-bar {
+  display: inline-block;
+  width: 3px;
+  height: 1.25em;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, var(--soraka-accent-2), var(--soraka-accent-3));
+  box-shadow: 0 0 10px rgba(var(--soraka-accent-rgb), 0.55);
+  flex-shrink: 0;
+}
+
+.soraka-genre-tile {
+  transition:
+    transform 0.32s cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 0.32s ease,
+    border-color 0.28s ease;
+}
+
+.soraka-genre-tile:hover {
+  transform: translate3d(0, -4px, 0);
+  box-shadow: 0 14px 32px rgba(var(--soraka-accent-rgb), 0.28);
+}
+
+.soraka-btn-primary {
+  position: relative;
+  overflow: hidden;
+}
+
+.soraka-btn-primary::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.24) 50%,
+    transparent 80%
+  );
+  transform: translate3d(-120%, 0, 0);
+  transition: transform 0.65s cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
+}
+
+.soraka-btn-primary:hover::after {
+  transform: translate3d(120%, 0, 0);
+}
+
+.soraka-link-arrow {
+  transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.group:hover .soraka-link-arrow,
+button:hover .soraka-link-arrow {
+  transform: translate3d(4px, 0, 0);
+}
+
+.soraka-editorial-footer {
+  background:
+    radial-gradient(ellipse 60% 80% at 20% 0%, rgba(var(--soraka-accent-rgb), 0.09), transparent 70%),
+    linear-gradient(180deg, rgba(var(--soraka-surface-rgb), 0.45) 0%, var(--soraka-bg) 100%);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+@keyframes soraka-slide-fade {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.soraka-section-enter {
+  animation: soraka-slide-fade 0.48s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+html[data-soraka-navbar="floating"] .soraka-themed-header {
+  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.48), 0 0 28px rgba(var(--soraka-accent-rgb), 0.14);
+}
+
+/* ============================================================================
+   INTERACTIVE DESIGN & GPU ANIMATION UPGRADES
+   ============================================================================ */
+
+@keyframes soraka-modal-pop-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.soraka-modal-pop {
+  animation: soraka-modal-pop-in 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.soraka-nav-glow {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 0 18px rgba(var(--soraka-accent-rgb), 0.24);
+}
+
+.soraka-card-glare {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    circle at 22% 16%,
+    rgba(255, 255, 255, 0.18) 0%,
+    rgba(var(--soraka-accent-2-rgb), 0.11) 28%,
+    transparent 62%
+  );
+  opacity: 0;
+  transform: scale(0.96);
+  transition: opacity 0.38s ease, transform 0.55s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.group:hover .soraka-card-glare {
+  opacity: 1;
+  transform: scale(1.04);
+}
+
+@keyframes soraka-play-halo-pulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+.soraka-play-halo {
+  position: relative;
+}
+
+.soraka-play-halo::before {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 9999px;
+  border: 1.5px solid rgba(var(--soraka-accent-2-rgb), 0.65);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.group:hover .soraka-play-halo::before {
+  animation: soraka-play-halo-pulse 1.5s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.soraka-hero-aura {
+  animation: soraka-aura-breathe 8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* ============================================================================
+   ULTRA CREATIVE MASTERPIECE UPGRADE — SPOTLIGHT, RIPPLES, 3D TILT & CHARTS
+   ============================================================================ */
+
+:root {
+  --soraka-mx: 50%;
+  --soraka-my: 20%;
+}
+
+/* GPU-composited cursor-tracked ambient light bloom (zero root repaint, desktop fine pointers only) */
+.soraka-pointer-spotlight {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 520px;
+  height: 520px;
+  border-radius: 9999px;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(50vw, 20vh, 0) translate(-50%, -50%);
+  background: radial-gradient(
+    circle,
+    rgba(var(--soraka-accent-rgb), 0.085),
+    rgba(var(--soraka-accent-2-rgb), 0.032) 40%,
+    transparent 70%
+  );
+  transition: opacity 0.4s ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .soraka-pointer-spotlight {
+    opacity: 1;
+  }
+}
+
+/* Tactile GPU-composited click ripple wave */
+@keyframes soraka-ripple-expand {
+  0% {
+    transform: scale(0.12);
+    opacity: 0.48;
+  }
+  100% {
+    transform: scale(1.15);
+    opacity: 0;
+  }
+}
+
+.soraka-ripple-wave {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: radial-gradient(
+    circle,
+    rgba(255, 255, 255, 0.38) 0%,
+    rgba(var(--soraka-accent-2-rgb), 0.22) 55%,
+    transparent 78%
+  );
+  transform-origin: center;
+  animation: soraka-ripple-expand 0.56s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+  z-index: 30;
+}
+
+@keyframes soraka-burst-ring {
+  0% {
+    transform: translate(-50%, -50%) scale(0.2);
+    opacity: 0.72;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.4);
+    opacity: 0;
+  }
+}
+
+.soraka-click-burst {
+  position: fixed;
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  border: 1.5px solid rgba(var(--soraka-accent-2-rgb), 0.8);
+  pointer-events: none;
+  z-index: 9997;
+  animation: soraka-burst-ring 0.48s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* Editorial Top 10 Outlined Display Numerals */
+.soraka-rank-numeral {
+  color: transparent;
+  -webkit-text-stroke: 2px rgba(var(--soraka-accent-2-rgb), 0.48);
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(var(--soraka-accent-2-rgb), 0.32) 58%,
+    rgba(var(--soraka-accent-3-rgb), 0.08) 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.65));
+  font-variant-numeric: tabular-nums;
+}
+
+.group:hover .soraka-rank-numeral {
+  -webkit-text-stroke: 2px rgba(var(--soraka-accent-2-rgb), 0.88);
+  filter: drop-shadow(0 0 18px rgba(var(--soraka-accent-2-rgb), 0.38));
+}
+
+/* Dynamic cursor-tracked specular glare inside 3D tilt MediaCard */
+.soraka-card-glare {
+  background: radial-gradient(
+    circle at var(--gx, 26%) var(--gy, 18%),
+    rgba(255, 255, 255, 0.24) 0%,
+    rgba(var(--soraka-accent-2-rgb), 0.14) 30%,
+    transparent 64%
+  );
+}
+
+.soraka-card-sheen {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    118deg,
+    transparent 24%,
+    rgba(255, 255, 255, 0.14) 48%,
+    transparent 72%
+  );
+  transform: translate3d(-120%, 0, 0);
+  transition: transform 0.72s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.group:hover .soraka-card-sheen {
+  transform: translate3d(120%, 0, 0);
+}
+
+.soraka-tilt-frame {
+  transform-style: preserve-3d;
+  transition:
+    transform 0.22s cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 0.36s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Refined hairline editorial card surface (replaces heavy purple boxes) */
+.soraka-surface-card {
+  background: linear-gradient(
+    180deg,
+    rgba(var(--soraka-surface-2-rgb), 0.62) 0%,
+    rgba(var(--soraka-surface-rgb), 0.78) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(16px);
+}
+
+.soraka-surface-card:hover {
+  border-color: rgba(var(--soraka-accent-2-rgb), 0.32);
+}
+
+/* Subtle shimmering divider line */
+.soraka-hairline-gradient {
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(var(--soraka-accent-rgb), 0.42) 25%,
+    rgba(var(--soraka-accent-2-rgb), 0.48) 50%,
+    rgba(var(--soraka-accent-rgb), 0.42) 75%,
+    transparent 100%
+  );
+}
+
+/* Animated orbital aura ring for featured banners */
+@keyframes soraka-slow-drift {
+  0% {
+    transform: translate3d(-2%, -1%, 0) scale(1);
+  }
+  100% {
+    transform: translate3d(2%, 2%, 0) scale(1.06);
+  }
+}
+
+.soraka-ambient-drift {
+  animation: soraka-slow-drift 14s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+/* Soft floating hover for mascot showcase */
+@keyframes soraka-mascot-bob {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -6px, 0);
+  }
+}
+
+.soraka-mascot-float-1 { animation: soraka-mascot-bob 4.2s ease-in-out infinite; }
+.soraka-mascot-float-2 { animation: soraka-mascot-bob 4.8s ease-in-out 0.6s infinite; }
+.soraka-mascot-float-3 { animation: soraka-mascot-bob 4.5s ease-in-out 1.2s infinite; }
+
+/* Metric KPI card polish (shared by Admin & Library) */
+.soraka-kpi-card {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(
+    165deg,
+    rgba(var(--soraka-surface-2-rgb), 0.72) 0%,
+    rgba(var(--soraka-surface-rgb), 0.88) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 14px 36px rgba(0, 0, 0, 0.36);
+  transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.26s ease, box-shadow 0.28s ease;
+}
+
+.soraka-kpi-card:hover {
+  transform: translate3d(0, -3px, 0);
+  border-color: rgba(var(--soraka-accent-2-rgb), 0.35);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 20px 44px rgba(0, 0, 0, 0.45),
+    0 0 24px rgba(var(--soraka-accent-rgb), 0.18);
+}
+
+/* Reduced-motion safety for new FX */
+@media (prefers-reduced-motion: reduce) {
+  .soraka-ripple-wave,
+  .soraka-click-burst,
+  .soraka-pointer-spotlight {
+    display: none !important;
+  }
+  .soraka-rank-numeral {
+    filter: none;
+  }
+}
+
+html[data-soraka-reduced-motion="true"] .soraka-ripple-wave,
+html[data-soraka-reduced-motion="true"] .soraka-click-burst,
+html[data-soraka-reduced-motion="true"] .soraka-pointer-spotlight {
+  display: none !important;
+}
+
+/* Cinema Focus Mode: pause & hide background effects during video playback / reading */
+html[data-soraka-media-open="true"] .soraka-scroll-progress,
+html[data-soraka-media-open="true"] .soraka-pointer-spotlight,
+html[data-soraka-media-open="true"] .soraka-grain-overlay,
+html[data-soraka-media-open="true"] .soraka-ambience-layer,
+html[data-soraka-media-open="true"] .soraka-cinema-mesh {
+  visibility: hidden !important;
+  animation-play-state: paused !important;
+}
+
+html[data-soraka-media-open="true"] .soraka-bulb-twinkle,
+html[data-soraka-media-open="true"] .soraka-lantern-sway,
+html[data-soraka-media-open="true"] .soraka-hat-bob,
+html[data-soraka-media-open="true"] .soraka-ornament-float,
+html[data-soraka-media-open="true"] .soraka-sparkle-pulse,
+html[data-soraka-media-open="true"] .soraka-hero-aura,
+html[data-soraka-media-open="true"] .animate-ken-burns,
+html[data-soraka-media-open="true"] .soraka-particle-fall,
+html[data-soraka-media-open="true"] .soraka-particle-rise,
+html[data-soraka-media-open="true"] .soraka-eq-bar-1,
+html[data-soraka-media-open="true"] .soraka-eq-bar-2,
+html[data-soraka-media-open="true"] .soraka-eq-bar-3 {
+  animation-play-state: paused !important;
+}
+
+/* Keep poster frames isolated so hover tilt/zoom never repaints neighboring cards */
+.soraka-poster-frame {
+  contain: layout paint;
+}
+
+/* Lighter mobile backdrop blur for crisp 60fps scrolling on mobile GPUs */
+@media (max-width: 767px) {
+  :root {
+    --soraka-glass-blur: 6px;
+  }
+  .soraka-grain-overlay {
+    display: none;
+  }
+  .soraka-pointer-spotlight {
+    display: none;
+  }
 }

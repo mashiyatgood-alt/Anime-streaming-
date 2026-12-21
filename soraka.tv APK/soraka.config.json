@@ -1,12 +1,26 @@
 {
   "appName": "soraka.tv",
   "applicationId": "tv.soraka.app",
-  "versionName": "2.1.1",
-  "versionCode": 13,
+  "versionName": "2.4.0",
+  "versionCode": 19,
   "liveSyncUrl": "https://ais-pre-gjqjnr2cthboeumec65nxa-247232385673.asia-northeast1.run.app",
   "fallbackSyncUrl": "https://ais-dev-gjqjnr2cthboeumec65nxa-247232385673.asia-northeast1.run.app",
   "themeColor": "#050508",
   "accentColor": "#a855f7",
   "syncMode": "hybrid-standalone-ota",
-  "offlineStoragePolicy": "client-device-only"
+  "offlineStoragePolicy": "client-device-only",
+  "syncedFeatures": [
+    "live-ota-webapp-asset-sync",
+    "auto-buffer-stall-mirror-failover",
+    "anti-lag-cinema-focus-mode",
+    "mature-ongoing-live-releases",
+    "player-pip-and-native-android-pip",
+    "hardsub-cover-mask-bar",
+    "moment-clips-bookmarks",
+    "mobile-vertical-swipe-gestures",
+    "manga-rtl-ltr-and-cover-solo-spread",
+    "voice-search-bn-en-with-mic-permission",
+    "smart-auto-push-notifications-workmanager",
+    "admin-broadcast-push-composer"
+  ]
 }

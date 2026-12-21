@@ -84,7 +84,7 @@ export function ReleaseScheduleView({
   const dayEntries = grouped[selectedDay] || [];
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 pb-24 md:pb-16 space-y-6 animate-fade-in">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 pb-12 xl:pb-14 space-y-6 animate-fade-in">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[#a855f7]/20 pb-5">
         <div className="space-y-1">

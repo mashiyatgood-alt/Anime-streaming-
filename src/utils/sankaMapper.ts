@@ -296,7 +296,7 @@ export interface SankaQualityGroup {
 }
 
 const FRAME_BLOCKED_STREAM_HOSTS =
-  /(^|\.)(desustream\.net|otakudesu\.blog|biji\.sankavollerei\.web\.id|odvidhide\.com|vidhide\.\w+|vidhidevip\.\w+|vidhidepro\.\w+|vidhideplus\.\w+|dhtpre\.com|peytonepre\.com|movearnpre\.com|smoothpre\.com|filedon\.co|filelions\.\w+|streamwish\.\w+|yourupload\.com|streamtape\.\w+|dood\.\w+|doodstream\.\w+|krakenfiles\.\w+|krakencdn\.\w+|filemoon\.\w+|mixdrop\.\w+|hxfile\.co|vidguard\.\w+|listeamed\.net|streamruby\.\w+|streamhub\.\w+|voe\.sx|supervideo\.\w+|fembed\.\w+|mp4upload\.com|vidsrc\.\w+|2embed\.\w+|1xbet\.\w+|melbet\.\w+|mostbet\.\w+)$/i;
+  /(^|\.)(arena\.ai|lmarena\.ai|desustream\.net|otakudesu\.blog|biji\.sankavollerei\.web\.id|odvidhide\.com|vidhide\.\w+|vidhidevip\.\w+|vidhidepro\.\w+|vidhideplus\.\w+|dhtpre\.com|peytonepre\.com|movearnpre\.com|smoothpre\.com|filedon\.co|filelions\.\w+|streamwish\.\w+|yourupload\.com|streamtape\.\w+|dood\.\w+|doodstream\.\w+|krakenfiles\.\w+|krakencdn\.\w+|filemoon\.\w+|mixdrop\.\w+|hxfile\.co|vidguard\.\w+|listeamed\.net|streamruby\.\w+|streamhub\.\w+|voe\.sx|supervideo\.\w+|fembed\.\w+|mp4upload\.com|vidsrc\.\w+|2embed\.\w+|1xbet\.\w+|melbet\.\w+|mostbet\.\w+)$/i;
 
 const SAFE_EMBED_HOSTS =
   /(^|\.)(mega\.nz|ok\.ru|odnoklassniki\.ru|blogger\.com|youtube\.com|youtube-nocookie\.com|youtu\.be|archive\.org|dailymotion\.com|vimeo\.com|player\.vimeo\.com|streamable\.com|drive\.google\.com)$/i;
@@ -1020,6 +1020,15 @@ const CANDIDATE_EXTRA_DISQUALIFIERS = new Set([
   'clip',
   'clips',
   'shorts',
+  'unofficial',
+  'fanbook',
+  'doujin',
+  'doujinshi',
+  'dojinshi',
+  'fanwork',
+  'anthology',
+  'coloring',
+  'fandub',
 ]);
 
 export function scoreTitleMatch(query: string, candidateTitle: string): number {
@@ -1028,7 +1037,8 @@ export function scoreTitleMatch(query: string, candidateTitle: string): number {
   if (!q || !c) return 0;
 
   const qAllTokens = q.split(' ').filter(Boolean);
-  const cAllTokens = new Set(c.split(' ').filter(Boolean));
+  const cTokenArr = c.split(' ').filter(Boolean);
+  const cAllTokens = new Set(cTokenArr);
 
   // If the query specifies a sequel/subseries qualifier (e.g. "shippuden", "brotherhood", "z", "season2"),
   // never match a prequel or different series that lacks that qualifier.
@@ -1038,17 +1048,58 @@ export function scoreTitleMatch(query: string, candidateTitle: string): number {
     }
   }
 
-  // If the candidate introduces a distinct spin-off/sequel/movie/reaction tag the query didn't ask for, penalize.
+  // If the candidate introduces a distinct spin-off/sequel/movie/reaction/fanbook tag the query didn't ask for, penalize.
   const qSet = new Set(qAllTokens);
   for (const ct of cAllTokens) {
     if (CANDIDATE_EXTRA_DISQUALIFIERS.has(ct) && !qSet.has(ct)) {
-      return 20;
+      return 16;
     }
   }
 
   if (q === c) return 100;
-  if (c.startsWith(q)) return 85;
-  if (c.includes(q)) return 70;
+
+  const escapedQ = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const wordBoundaryPrefix = new RegExp(`^${escapedQ}(?:\\s|$)`);
+  const wordBoundaryMid = new RegExp(`(?:^|\\s)${escapedQ}(?:\\s|$)`);
+  const tokenCoverage = qAllTokens.length / Math.max(1, cTokenArr.length);
+
+  if (wordBoundaryPrefix.test(c)) {
+    if (tokenCoverage >= 0.45) return 85;
+    if (tokenCoverage >= 0.25) return 68;
+    if (qAllTokens.length >= 3 || (qAllTokens.length >= 2 && q.length >= 10 && tokenCoverage >= 0.08)) {
+      return 66;
+    }
+    return qAllTokens.length >= 2 && tokenCoverage >= 0.12 ? 64 : 44;
+  }
+  const nextCharAfterPrefix = c.charAt(q.length);
+  const isCleanWordPrefix = !nextCharAfterPrefix || !/[a-z0-9]/i.test(nextCharAfterPrefix);
+  if (c.startsWith(q) && isCleanWordPrefix && q.length >= 4) {
+    return tokenCoverage >= 0.45 ? 82 : qAllTokens.length >= 2 && tokenCoverage >= 0.08 ? 66 : 52;
+  }
+  // Handle Romaji hyphenation splits (e.g. "Tai-Ari deshita" -> "taiarideshita" matching "taiari deshita ...")
+  // while strictly requiring a word boundary at the end of the compact prefix (so "overflow" != "overflowing").
+  const qCompact = q.replace(/\s+/g, '');
+  const cCompact = c.replace(/\s+/g, '');
+  if (qAllTokens.length >= 2 && qCompact.length >= 8 && cCompact.startsWith(qCompact)) {
+    let matchedNonSpace = 0;
+    let endIdx = 0;
+    while (endIdx < c.length && matchedNonSpace < qCompact.length) {
+      if (c[endIdx] !== ' ') matchedNonSpace++;
+      endIdx++;
+    }
+    const charAfterCompact = c.charAt(endIdx);
+    const endsAtWordBoundary = !charAfterCompact || !/[a-z0-9]/i.test(charAfterCompact);
+    if (endsAtWordBoundary) {
+      return 70;
+    }
+  }
+  if (wordBoundaryMid.test(c)) {
+    // Reject buried substring matches like "Haikyuu Overflow Unofficial Fanbook" for "Overflow"
+    return tokenCoverage >= 0.55 ? 72 : 34;
+  }
+  if (c.includes(q) && q.length >= 5) {
+    return tokenCoverage >= 0.65 && qAllTokens.length >= 2 ? 58 : 26;
+  }
 
   const qTokens = qAllTokens.filter((t) => t.length > 1 || REQUIRED_SERIES_QUALIFIERS.has(t));
   if (qTokens.length === 0) return 0;
@@ -1056,12 +1107,18 @@ export function scoreTitleMatch(query: string, candidateTitle: string): number {
   for (const tok of qTokens) {
     if (cAllTokens.has(tok)) hits += 1;
   }
-  return Math.round((hits / qTokens.length) * 65);
+  const baseRatio = hits / qTokens.length;
+  // Penalize long unrelated candidates where only 1 short word matched
+  const extraTokenPenalty =
+    cTokenArr.length > qTokens.length * 2 + 2 && baseRatio < 1 ? 0.65 : 1;
+  return Math.round(baseRatio * 65 * extraTokenPenalty);
 }
 
 export function getProviderFromId(id?: string): SankaProvider {
   const lower = String(id || '').toLowerCase();
-  if (lower.startsWith('samehadaku-')) return 'samehadaku';
+  if (lower.startsWith('ah-') || lower.startsWith('animeheaven-')) return 'animeheaven';
+  if (lower.startsWith('op-') || lower.startsWith('oploverz-')) return 'oploverz';
+  if (lower.startsWith('shd-') || lower.startsWith('samehadaku-')) return 'samehadaku';
   if (lower.startsWith('donghua-')) return 'donghua';
   if (lower.startsWith('animestream-')) return 'animestream';
   return 'otakudesu';
@@ -1166,7 +1223,7 @@ export function parseAnimeIndoEpisodeServersHtml(
 export function isBlockedSourceImageUrl(url?: string): boolean {
   const clean = String(url || '').trim();
   if (!clean) return true;
-  return /otakudesu\.blog|otakudesu\.cloud|samehadaku\.|komiku\.|\/api\/artwork\/|\/noimage\./i.test(
+  return /otakudesu\.blog|otakudesu\.cloud|samehadaku\.|komiku\.|\/api\/artwork\/|\/noimage\.|missing_original|missing_preview|assets\/globals\/missing|placeholder\.(?:png|jpe?g|webp)/i.test(
     clean
   );
 }
@@ -1207,6 +1264,10 @@ export function buildProgressiveTitleQueries(rawTitle: string): string[] {
   if (/oujisama/i.test(base)) {
     push(base.replace(/oujisama/gi, 'Ouji-sama'));
   }
+  const beforePeriod = base.split(/\s*[.!?]\s+/)[0]?.trim();
+  if (beforePeriod && beforePeriod.length >= 4 && beforePeriod !== base) {
+    push(beforePeriod);
+  }
   const withoutTrailingDash = base.split(/\s+[-–—]\s+/)[0]?.trim();
   if (withoutTrailingDash && withoutTrailingDash.length >= 4) {
     push(withoutTrailingDash);
@@ -1215,14 +1276,18 @@ export function buildProgressiveTitleQueries(rawTitle: string): string[] {
   if (beforeColon && beforeColon.length >= 4) {
     push(beforeColon);
   }
-  return variants.slice(0, 4);
+  // Hyphen-joined Romaji variant (e.g. "Tai-Ari deshita" -> "Taiari deshita")
+  if (/tai-ari/i.test(base)) {
+    push(base.replace(/tai-ari/gi, 'Taiari').split(/\s*[.:!?]\s+/)[0] || 'Taiari deshita');
+  }
+  return variants.slice(0, 5);
 }
 
 export function pickBestArtworkCandidate<T>(
   queryTitle: string,
   candidates: T[],
   getTitles: (candidate: T) => Array<string | undefined | null>,
-  minScore = 45
+  minScore = 62
 ): { item: T; score: number } | null {
   const cleanQuery = cleanEpisodeTitleForArtworkLookup(queryTitle) || cleanSankaTitle(queryTitle);
   if (!cleanQuery || candidates.length === 0) return null;

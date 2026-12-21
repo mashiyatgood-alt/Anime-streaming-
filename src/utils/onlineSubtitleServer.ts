@@ -7,6 +7,7 @@ import {
   normalizeSubtitleLanguage,
   parseSeasonAndEpisode,
   parseSrtOrVttSubtitles,
+  scoreSubtitleTrackForStreaming,
   type OnlineSubtitleTrack,
   type SubtitleCue,
 } from './subtitleEngine.ts';
@@ -133,7 +134,7 @@ export async function resolveImdbMetaForTitle(
         imdbId: imdb,
         name,
         kind: 'movie',
-        score: baseScore + (preferMovie ? 8 : 0),
+        score: baseScore + (preferMovie ? 8 : -8),
       });
     }
 
@@ -217,6 +218,7 @@ export async function searchOnlineSubtitles(params: {
   episode?: number;
   mediaType?: string;
   imdbId?: string;
+  aliases?: string[];
 }): Promise<SearchSubtitlesResult> {
   const rawInput = (params.query || params.title || '').trim();
   const parsed = parseSeasonAndEpisode(rawInput, params.episode || 1);
@@ -229,8 +231,11 @@ export async function searchOnlineSubtitles(params: {
       ? Math.floor(params.episode)
       : parsed.episode;
   const mediaType = params.mediaType || 'Anime';
+  const aliasList = Array.isArray(params.aliases)
+    ? params.aliases.map((a) => String(a || '').trim()).filter((a) => a.length >= 2).slice(0, 4)
+    : [];
 
-  const cacheKey = `${rawInput.toLowerCase()}|${mediaType.toLowerCase()}|s${season}e${episode}|${params.imdbId || ''}`;
+  const cacheKey = `${rawInput.toLowerCase()}|${mediaType.toLowerCase()}|s${season}e${episode}|${params.imdbId || ''}|${aliasList.join(',')}`;
   const cached = subtitleSearchCache.get(cacheKey);
   if (cached && Date.now() < cached.expiresAtMs) {
     return cached.value;
@@ -238,60 +243,78 @@ export async function searchOnlineSubtitles(params: {
 
   const sourcesQueried: string[] = [];
   let resolvedMeta: ResolvedImdbMeta | null = null;
+  const collected: OnlineSubtitleTrack[] = [];
+
+  const tryResolveAndFetch = async (candidateMeta: ResolvedImdbMeta): Promise<OnlineSubtitleTrack[]> => {
+    const primaryKind: 'series' | 'movie' =
+      mediaType.toLowerCase() === 'movie' ? 'movie' : candidateMeta.kind;
+
+    const found: OnlineSubtitleTrack[] = [];
+    const primaryTracks = await fetchOpenSubtitlesStremio(
+      candidateMeta.imdbId,
+      primaryKind,
+      season,
+      episode,
+      candidateMeta.name
+    );
+    found.push(...primaryTracks);
+
+    // Fallback 1: If Season > 1 returned few tracks (e.g. absolute numbering like Ep 25 in S1), check S1:episode
+    if (primaryKind === 'series' && season > 1 && primaryTracks.length < 3) {
+      const s1Tracks = await fetchOpenSubtitlesStremio(
+        candidateMeta.imdbId,
+        'series',
+        1,
+        episode,
+        candidateMeta.name
+      );
+      for (const t of s1Tracks) {
+        found.push({ ...t, isBestMatch: false });
+      }
+    }
+
+    // Fallback 2: If movie returned 0, try series:1:episode (or vice versa for anime films indexed under series)
+    if (found.length === 0) {
+      const altKind = primaryKind === 'movie' ? 'series' : 'movie';
+      const altTracks = await fetchOpenSubtitlesStremio(
+        candidateMeta.imdbId,
+        altKind,
+        1,
+        episode,
+        candidateMeta.name
+      );
+      found.push(...altTracks);
+    }
+    return found;
+  };
+
   if (params.imdbId && /^tt\d+$/i.test(params.imdbId.trim())) {
     resolvedMeta = {
       imdbId: params.imdbId.trim(),
       name: parsed.baseTitle,
       kind: mediaType.toLowerCase() === 'movie' ? 'movie' : 'series',
     };
-  } else {
-    resolvedMeta = await resolveImdbMetaForTitle(parsed.baseTitle, mediaType);
-    if (!resolvedMeta && rawInput !== parsed.baseTitle) {
-      resolvedMeta = await resolveImdbMetaForTitle(rawInput, mediaType);
-    }
-  }
-
-  const collected: OnlineSubtitleTrack[] = [];
-
-  if (resolvedMeta) {
     sourcesQueried.push('OpenSubtitles Community');
-    const primaryKind: 'series' | 'movie' =
-      mediaType.toLowerCase() === 'movie' ? 'movie' : resolvedMeta.kind;
-
-    const primaryTracks = await fetchOpenSubtitlesStremio(
-      resolvedMeta.imdbId,
-      primaryKind,
-      season,
-      episode,
-      resolvedMeta.name
-    );
-    collected.push(...primaryTracks);
-
-    // Fallback 1: If Season > 1 returned few tracks (e.g. absolute numbering like Ep 25 in S1), check S1:episode
-    if (primaryKind === 'series' && season > 1 && primaryTracks.length < 3) {
-      const s1Tracks = await fetchOpenSubtitlesStremio(
-        resolvedMeta.imdbId,
-        'series',
-        1,
-        episode,
-        resolvedMeta.name
-      );
-      for (const t of s1Tracks) {
-        collected.push({ ...t, isBestMatch: false });
+    collected.push(...(await tryResolveAndFetch(resolvedMeta)));
+  } else {
+    const titleAttempts = Array.from(
+      new Set([parsed.baseTitle, rawInput, params.title, ...aliasList].map((s) => String(s || '').trim()).filter((s) => s.length >= 2))
+    ).slice(0, 5);
+    const triedImdbIds = new Set<string>();
+    for (const attempt of titleAttempts) {
+      const meta = await resolveImdbMetaForTitle(attempt, mediaType);
+      if (!meta || triedImdbIds.has(meta.imdbId)) continue;
+      triedImdbIds.add(meta.imdbId);
+      if (!resolvedMeta) resolvedMeta = meta;
+      if (!sourcesQueried.includes('OpenSubtitles Community')) {
+        sourcesQueried.push('OpenSubtitles Community');
       }
-    }
-
-    // Fallback 2: If movie returned 0, try series:1:1 (or vice versa for anime films indexed under series)
-    if (collected.length === 0) {
-      const altKind = primaryKind === 'movie' ? 'series' : 'movie';
-      const altTracks = await fetchOpenSubtitlesStremio(
-        resolvedMeta.imdbId,
-        altKind,
-        1,
-        episode,
-        resolvedMeta.name
-      );
-      collected.push(...altTracks);
+      const tracks = await tryResolveAndFetch(meta);
+      if (tracks.length > 0) {
+        resolvedMeta = meta;
+        collected.push(...tracks);
+        break;
+      }
     }
   }
 
@@ -310,6 +333,9 @@ export async function searchOnlineSubtitles(params: {
     const prioDiff =
       getSubtitleLanguagePriority(b.languageCode) - getSubtitleLanguagePriority(a.languageCode);
     if (prioDiff !== 0) return prioDiff;
+    const streamScoreDiff =
+      scoreSubtitleTrackForStreaming(b) - scoreSubtitleTrackForStreaming(a);
+    if (streamScoreDiff !== 0) return streamScoreDiff;
     const grpA = a.releaseGroup ? 1 : 0;
     const grpB = b.releaseGroup ? 1 : 0;
     if (grpB !== grpA) return grpB - grpA;
@@ -364,16 +390,23 @@ export async function fetchAndParseOnlineSubtitle(
     return { cues: cached.cues, format: cached.format };
   }
 
-  const res = await fetch(targetUrl, {
-    headers: {
-      'User-Agent': 'soraka-tv/1.6 SubtitleEngine',
-      Accept: 'text/plain, text/vtt, application/x-subrip, */*',
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!res.ok) {
-    throw new Error(`Subtitle download failed (HTTP ${res.status})`);
+  let res: Response | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    res = await fetch(targetUrl, {
+      headers: {
+        'User-Agent':
+          attempt === 0
+            ? 'soraka-tv/1.6 SubtitleEngine'
+            : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'text/plain, text/vtt, application/x-subrip, */*',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(9000),
+    });
+    if (res.ok || res.status < 500) break;
+  }
+  if (!res || !res.ok) {
+    throw new Error(`Subtitle download failed (HTTP ${res?.status || 502})`);
   }
 
   const finalUrl = res.url || targetUrl;
@@ -594,10 +627,38 @@ export async function translateSubtitleCues(
   const output: SubtitleCue[] = safeCues.map((c, idx) => ({
     start: c.start,
     end: c.end,
-    text: translatedTexts[idx] || c.text,
+    text: (translatedTexts[idx] || c.text)
+      .replace(/<<\s*[\d০-৯०-९٠-٩]+\s*>>/g, '')
+      .trim() || c.text,
   }));
 
   if (subtitleTranslateCache.size > 100) subtitleTranslateCache.clear();
   subtitleTranslateCache.set(hash, { cues: output, expiresAtMs: Date.now() + 60 * 60 * 1000 });
   return output;
 }
+
+export async function synthesizeTtsAudioClip(text: string, lang = 'bn'): Promise<Buffer> {
+  const clean = String(text || '').trim().slice(0, 300);
+  if (!clean) throw new Error('Empty text for TTS synthesis');
+  const targetLang = normalizeTranslateLangCode(lang) || 'bn';
+  const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(
+    clean
+  )}&tl=${encodeURIComponent(targetLang)}&client=tw-ob`;
+  const res = await fetch(ttsUrl, {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      Referer: 'https://translate.google.com/',
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    throw new Error(`TTS synthesis failed (HTTP ${res.status})`);
+  }
+  const ab = await res.arrayBuffer();
+  if (ab.byteLength < 50) {
+    throw new Error('TTS response invalid or too small');
+  }
+  return Buffer.from(ab);
+}
+

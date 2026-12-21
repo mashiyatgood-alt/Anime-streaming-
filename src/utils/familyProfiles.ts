@@ -57,7 +57,7 @@ export function buildDefaultFamilyProfiles(ownerName: string, ownerAvatar: strin
     {
       id: 'owner-main',
       name: ownerName || 'Main Profile',
-      avatarUrl: ownerAvatar || '/assets/aistudio/file_00000000bf4482088128e176b3d45a7b_b7bb98b5.png',
+      avatarUrl: ownerAvatar || '/assets/aistudio/file_000000007f508208967038ed10d1d6d7_b7bb98b5.png',
       kidsSafe: false,
       isOwner: true,
       createdAtMs: 1700000000000,
@@ -84,7 +84,7 @@ export function createFamilyProfileEntry(params: {
   return {
     id: `fam-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     name: cleanName,
-    avatarUrl: params.avatarUrl || '/assets/aistudio/file_00000000bf4482088128e176b3d45a7b_6879c6e9.png',
+    avatarUrl: params.avatarUrl || '/assets/aistudio/file_00000000687082089bf9940954b8abef_6879c6e9.png',
     kidsSafe: Boolean(params.kidsSafe),
     pinHash: cleanPin.length === 4 ? hashProfilePin(cleanPin) : undefined,
     isOwner: false,

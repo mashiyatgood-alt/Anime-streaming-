@@ -18,10 +18,19 @@ import { usePlatform } from '../context/PlatformContext';
 import { ALL_GENRES, WORLDWIDE_CATALOG } from '../data/catalog';
 import type { MediaItem, MediaType } from '../types/media';
 import { isReadableMediaType } from '../utils/progress';
+import { pickSurpriseMedia } from '../utils/searchExperience';
+import { InstantSearchBar } from './InstantSearchBar';
 import { MediaCard } from './MediaCard';
 import { MediaPoster } from './MediaPoster';
 import { useOnlineStatus } from './OfflineIndicator';
 import { SmartDropdown } from './SmartDropdown';
+import {
+  getInitialInfiniteSnapshot,
+  getInitialMangaFeedSnapshot,
+  getSeedInfiniteItems,
+  saveInfiniteSnapshot,
+  saveMangaFeedCache,
+} from '../utils/resilientFeeds';
 
 interface MangaHomeViewProps {
   onSelectMedia: (item: MediaItem) => void;
@@ -135,27 +144,37 @@ export function MangaHomeView({
   onOpenSearch,
   onSwitchToAnimeMode,
 }: MangaHomeViewProps) {
-  const { t } = useI18n();
-  const { progress, extraCatalogItems, registerMediaItems, offlineChapters } = usePlatform();
+  const { t, locale } = useI18n();
+  const {
+    progress,
+    extraCatalogItems,
+    registerMediaItems,
+    removeProgressBookmark,
+    offlineChapters,
+  } = usePlatform();
   const isOnline = useOnlineStatus();
 
-  const [heroItems, setHeroItems] = useState<MediaItem[]>(DEFAULT_MANGA_HERO);
-  const [latestReleases, setLatestReleases] = useState<MediaItem[]>([]);
-  const [manhwaList, setManhwaList] = useState<MediaItem[]>([]);
-  const [mangaList, setMangaList] = useState<MediaItem[]>([]);
-  const [manhuaList, setManhuaList] = useState<MediaItem[]>([]);
-  const [comicsList, setComicsList] = useState<MediaItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const initialMangaSnapshot = useMemo(() => getInitialMangaFeedSnapshot(), []);
+  const [heroItems, setHeroItems] = useState<MediaItem[]>(
+    initialMangaSnapshot.trending.length >= 3 ? initialMangaSnapshot.trending : DEFAULT_MANGA_HERO
+  );
+  const [latestReleases, setLatestReleases] = useState<MediaItem[]>(initialMangaSnapshot.latestReleases);
+  const [manhwaList, setManhwaList] = useState<MediaItem[]>(initialMangaSnapshot.manhwa);
+  const [mangaList, setMangaList] = useState<MediaItem[]>(initialMangaSnapshot.manga);
+  const [manhuaList, setManhuaList] = useState<MediaItem[]>(initialMangaSnapshot.manhua);
+  const [comicsList, setComicsList] = useState<MediaItem[]>(initialMangaSnapshot.comics);
+  const [loading, setLoading] = useState(initialMangaSnapshot.latestReleases.length === 0);
   const [heroIndex, setHeroIndex] = useState(0);
 
-  const [quickQuery, setQuickQuery] = useState('');
   const [selectedFormat, setSelectedFormat] = useState<'All' | 'Manhwa' | 'Manga' | 'Manhua' | 'Comic' | 'Offline'>(() =>
     typeof navigator !== 'undefined' && !navigator.onLine ? 'Offline' : 'All'
   );
   const [selectedGenre, setSelectedGenre] = useState<string>('All');
   const [refreshTick, setRefreshTick] = useState(0);
 
-  const [infiniteMangaItems, setInfiniteMangaItems] = useState<MediaItem[]>([]);
+  const [infiniteMangaItems, setInfiniteMangaItems] = useState<MediaItem[]>(() =>
+    getInitialInfiniteSnapshot('manga')
+  );
   const [infiniteMangaPage, setInfiniteMangaPage] = useState(1);
   const [infiniteMangaHasMore, setInfiniteMangaHasMore] = useState(true);
   const [infiniteMangaLoading, setInfiniteMangaLoading] = useState(false);
@@ -167,14 +186,15 @@ export function MangaHomeView({
       return;
     }
     let active = true;
-    setLoading(true);
+    let retryTimer: number | null = null;
+    let retryAttempt = 0;
 
-    async function loadMangaFeed() {
+    async function loadMangaFeed(forceRefresh = refreshTick > 0) {
       try {
         const res = await fetch(
-          refreshTick > 0 ? '/api/manga-feed?refresh=1' : '/api/manga-feed'
+          forceRefresh ? '/api/manga-feed?refresh=1' : '/api/manga-feed'
         );
-        if (!res.ok) return;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (!active) return;
 
@@ -202,9 +222,25 @@ export function MangaHomeView({
         ];
         if (combined.length > 0) {
           registerMediaItems(combined);
+          saveMangaFeedCache({
+            trending: nextTrending,
+            latestReleases: nextLatest,
+            manhwa: nextManhwa,
+            manga: nextManga,
+            manhua: nextManhua,
+            comics: nextComics,
+            updatedAt: data?.updatedAt,
+            sources: data?.sources,
+          });
+        } else if (retryAttempt < 2) {
+          retryAttempt += 1;
+          retryTimer = window.setTimeout(() => void loadMangaFeed(true), 2800 * retryAttempt);
         }
       } catch {
-        // Keep graceful defaults
+        if (active && retryAttempt < 2) {
+          retryAttempt += 1;
+          retryTimer = window.setTimeout(() => void loadMangaFeed(true), 2800 * retryAttempt);
+        }
       } finally {
         if (active) setLoading(false);
       }
@@ -217,6 +253,7 @@ export function MangaHomeView({
 
     return () => {
       active = false;
+      if (retryTimer) window.clearTimeout(retryTimer);
       window.clearInterval(autoSync);
     };
   }, [isOnline, refreshTick, registerMediaItems]);
@@ -238,8 +275,7 @@ export function MangaHomeView({
         });
         const res = await fetch(`/api/infinite-feed?${params.toString()}`);
         if (!res.ok) {
-          setInfiniteMangaHasMore(false);
-          return;
+          throw new Error(`HTTP ${res.status}`);
         }
         const data = await res.json();
         const incoming: MediaItem[] = Array.isArray(data?.items) ? data.items : [];
@@ -247,7 +283,10 @@ export function MangaHomeView({
           registerMediaItems(incoming);
         }
         setInfiniteMangaItems((prev) => {
-          const base = reset ? [] : prev;
+          if (incoming.length === 0 && pageNum === 1) {
+            return prev.length > 0 ? prev : getSeedInfiniteItems('manga');
+          }
+          const base = reset && incoming.length > 0 ? [] : prev;
           const seen = new Set(base.map((m) => m.id));
           const merged = [...base];
           for (const item of incoming) {
@@ -256,11 +295,19 @@ export function MangaHomeView({
               merged.push(item);
             }
           }
+          if (pageNum === 1 && selectedGenre === 'All' && selectedFormat === 'All' && merged.length > 0) {
+            saveInfiniteSnapshot('manga', merged);
+          }
           return merged;
         });
         setInfiniteMangaPage(pageNum);
         setInfiniteMangaHasMore(data?.hasMore !== false && incoming.length > 0);
       } catch {
+        if (pageNum === 1) {
+          setInfiniteMangaItems((prev) =>
+            prev.length > 0 ? prev : getInitialInfiniteSnapshot('manga')
+          );
+        }
         setInfiniteMangaHasMore(false);
       } finally {
         setInfiniteMangaLoading(false);
@@ -275,11 +322,17 @@ export function MangaHomeView({
       setInfiniteMangaLoading(false);
       return;
     }
-    setInfiniteMangaItems([]);
+    if (selectedFormat === 'All' && selectedGenre === 'All') {
+      setInfiniteMangaItems((prev) =>
+        prev.length > 0 ? prev : getInitialInfiniteSnapshot('manga')
+      );
+    } else {
+      setInfiniteMangaItems([]);
+    }
     setInfiniteMangaPage(1);
     setInfiniteMangaHasMore(true);
     void loadInfiniteMangaPage(1, true);
-  }, [isOnline, loadInfiniteMangaPage, selectedFormat]);
+  }, [isOnline, loadInfiniteMangaPage, selectedFormat, selectedGenre]);
 
   useEffect(() => {
     if (selectedFormat === 'Offline' || !isOnline) return;
@@ -376,25 +429,63 @@ export function MangaHomeView({
       });
   }, [heroItems, latestReleases, mangaList, manhuaList, manhwaList, progress]);
 
-  const handleSearchSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    onOpenSearch(quickQuery.trim());
-  };
+  const mangaSuggestionCatalog = useMemo(() => {
+    const map = new Map<string, MediaItem>();
+    const sources = [
+      ...heroItems,
+      ...latestReleases,
+      ...manhwaList,
+      ...mangaList,
+      ...manhuaList,
+      ...comicsList,
+      ...infiniteMangaItems,
+      ...WORLDWIDE_CATALOG,
+      ...Object.values(extraCatalogItems),
+    ];
+    for (const m of sources) {
+      if (isReadableMediaType(m.mediaType) && !map.has(m.id)) {
+        map.set(m.id, m);
+      }
+    }
+    return Array.from(map.values());
+  }, [
+    comicsList,
+    extraCatalogItems,
+    heroItems,
+    infiniteMangaItems,
+    latestReleases,
+    mangaList,
+    manhuaList,
+    manhwaList,
+  ]);
+
+  const handleMangaSurpriseMe = useCallback(() => {
+    const picked = pickSurpriseMedia(mangaSuggestionCatalog, {
+      genre: selectedGenre,
+      mediaTypes:
+        selectedFormat !== 'All' && selectedFormat !== 'Offline'
+          ? [selectedFormat]
+          : ['Manga', 'Manhwa', 'Manhua', 'Comic'],
+    });
+    if (picked) {
+      onSelectMedia(picked);
+    }
+  }, [mangaSuggestionCatalog, onSelectMedia, selectedFormat, selectedGenre]);
 
   return (
-    <div className="pb-24 md:pb-16 space-y-10 animate-fade-in">
+    <div className="pb-12 xl:pb-14 space-y-10 animate-fade-in">
       {/* Dedicated Manga & Manhwa Hero Spotlight Carousel (collapsed in Offline Vault tab) */}
       {selectedFormat !== 'Offline' && (
-      <section className="relative min-h-[480px] sm:min-h-[580px] flex items-end overflow-hidden border-b border-[#a855f7]/25 group">
+      <section className="relative min-h-[500px] sm:min-h-[580px] lg:min-h-[620px] flex items-end overflow-hidden border-b border-white/[0.07] group">
         {heroItems.map((item, idx) => {
           const isActive = idx === heroIndex;
           return (
             <div
               key={item.id}
-              className={`absolute inset-0 transition-all duration-1000 ease-out ${
+              className={`absolute inset-0 transition-all duration-1000 ease-[cubic-bezier(0.16,1,0.3,1)] ${
                 isActive
                   ? 'opacity-100 scale-100 z-10 pointer-events-auto'
-                  : 'opacity-0 scale-105 z-0 pointer-events-none'
+                  : 'opacity-0 scale-[1.06] z-0 pointer-events-none'
               }`}
             >
               <MediaPoster
@@ -403,104 +494,151 @@ export function MangaHomeView({
                 title={item.title}
                 origin={item.origin}
                 mediaType={item.mediaType}
-                className="absolute inset-0 w-full h-full object-cover object-center scale-105"
+                className={`absolute inset-0 w-full h-full object-cover object-center ${
+                  isActive ? 'animate-ken-burns' : 'scale-105'
+                }`}
               />
               <div
                 aria-hidden="true"
-                className="absolute inset-0 bg-gradient-to-t from-[#050508] via-[#050508]/65 to-black/35"
+                className="absolute inset-0 bg-gradient-to-t from-[#050508] via-[#050508]/64 to-black/32"
               />
               <div
                 aria-hidden="true"
-                className="absolute inset-0 bg-gradient-to-r from-[#050508]/95 via-[#050508]/55 to-transparent"
+                className="absolute inset-0 bg-gradient-to-r from-[#050508]/95 via-[#050508]/58 to-[#050508]/18"
               />
             </div>
           );
         })}
 
-        {/* Decorative Chibi Companion on Manga Hero Right */}
-        <img
-          src="/assets/aistudio/file_00000000bf4482088128e176b3d45a7b_ab5159db.png"
-          alt=""
+        <div
           aria-hidden="true"
-          className="hidden lg:block pointer-events-none select-none absolute right-6 xl:right-14 bottom-6 z-20 h-56 xl:h-68 w-auto object-contain drop-shadow-[0_14px_38px_rgba(168,85,247,0.55)] opacity-90"
+          className="pointer-events-none absolute -top-24 -left-24 w-[32rem] h-[32rem] rounded-full z-10 opacity-70"
+          style={{
+            background:
+              'radial-gradient(circle, rgba(var(--soraka-accent-rgb), 0.26) 0%, transparent 72%)',
+          }}
         />
 
-        <div className="relative z-20 max-w-7xl w-full mx-auto px-4 sm:px-8 py-12 sm:py-16 space-y-5 lg:pr-72">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span className="px-3.5 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider bg-gradient-to-r from-[#d946ef] via-[#a855f7] to-[#7c3aed] text-white shadow-[0_0_22px_rgba(168,85,247,0.55)]">
-                Trending Comic #{heroIndex + 1}
-              </span>
-              <span className="text-xs sm:text-sm text-[#e9d5ff] font-medium">
-                {activeHero.origin} · {activeHero.mediaType} · {activeHero.chapterCount || 100}+ Chapters
-              </span>
-              <div className="flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-black/60 backdrop-blur-md text-xs font-bold text-white border border-[#a855f7]/30">
-                <Star className="w-3.5 h-3.5 text-[#d946ef] fill-[#d946ef]" aria-hidden="true" />
-                <span>{activeHero.rating.toFixed(1)}</span>
+        <div className="relative z-20 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-16 pb-10 sm:pt-20 sm:pb-12 space-y-8">
+          <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto] items-end gap-8 lg:gap-12">
+            <div key={activeHero.id} className="space-y-4 sm:space-y-5 max-w-2xl">
+              <div className="soraka-hero-reveal flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-2 text-xs font-mono-nums font-bold uppercase tracking-[0.16em] text-[var(--soraka-accent-2)]">
+                  <span className="soraka-live-dot" aria-hidden="true" />
+                  <span>
+                    {String(heroIndex + 1).padStart(2, '0')} / {String(heroItems.length).padStart(2, '0')} · COMICS
+                  </span>
+                </span>
+                <span aria-hidden="true" className="hidden sm:inline-block w-6 h-px bg-white/25" />
+                <span className="text-xs sm:text-sm text-[#E2E6F0] font-medium">
+                  {activeHero.origin} · {activeHero.mediaType} · {activeHero.chapterCount || 100}+ Ch
+                </span>
+                <span className="inline-flex items-center gap-1 text-xs font-mono-nums font-bold text-white">
+                  <Star className="w-3.5 h-3.5 text-[var(--soraka-accent-2)] fill-[var(--soraka-accent-2)]" aria-hidden="true" />
+                  <span>{activeHero.rating.toFixed(1)}</span>
+                </span>
+              </div>
+
+              <h1
+                className="soraka-hero-reveal soraka-hero-delay-1 font-display font-black text-white tracking-[-0.03em] text-balance leading-[1.06] line-clamp-2 sm:line-clamp-3 drop-shadow-[0_6px_28px_rgba(0,0,0,0.65)]"
+                style={{ fontSize: 'clamp(1.95rem, 3.75vw, 3.35rem)' }}
+              >
+                {activeHero.title}
+              </h1>
+
+              <p className="soraka-hero-reveal soraka-hero-delay-2 text-sm sm:text-[15px] text-[#D7DBE6]/90 max-w-xl leading-relaxed line-clamp-3">
+                {activeHero.synopsis}
+              </p>
+
+              <div className="soraka-hero-reveal soraka-hero-delay-3 flex flex-wrap items-center gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onRead(activeHero, progress[activeHero.id]?.chapterNumber || 1)
+                  }
+                  className="soraka-btn-primary px-6 sm:px-7 py-3.5 text-sm rounded-2xl flex items-center gap-2.5 min-h-[46px]"
+                >
+                  <BookOpen className="w-4 h-4" aria-hidden="true" />
+                  <span>
+                    {progress[activeHero.id]?.chapterNumber
+                      ? `${t.resumeCh} ${progress[activeHero.id].chapterNumber}`
+                      : t.readCh1}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectMedia(activeHero)}
+                  className="soraka-btn-glass px-6 py-3.5 text-sm font-semibold rounded-2xl min-h-[46px]"
+                >
+                  {t.chaptersReviews}
+                </button>
+                <button
+                  type="button"
+                  onClick={onSwitchToAnimeMode}
+                  className="px-4 py-3.5 rounded-2xl text-xs font-semibold text-[#E2E6F0]/85 hover:text-white transition-colors flex items-center gap-1.5"
+                >
+                  <Tv className="w-4 h-4 text-[var(--soraka-accent)]" aria-hidden="true" />
+                  <span>{t.switchToAnime}</span>
+                </button>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onSwitchToAnimeMode}
-              className="px-3.5 py-1.5 rounded-xl bg-[#120e1f]/85 hover:bg-[#1c1530] text-xs font-semibold text-[#e9d5ff] border border-[#a855f7]/35 backdrop-blur-md transition-all flex items-center gap-1.5"
-            >
-              <Tv className="w-3.5 h-3.5 text-[#c084fc]" aria-hidden="true" />
-              <span>{t.switchToAnime}</span>
-            </button>
-          </div>
-
-          <h1
-            key={activeHero.id}
-            className="font-display font-black text-white tracking-tight text-balance max-w-2xl leading-[1.05] drop-shadow-lg animate-fade-in"
-            style={{ fontSize: 'clamp(2.1rem, 4.5vw, 3.85rem)' }}
-          >
-            {activeHero.title}
-          </h1>
-
-          <p className="text-sm sm:text-base text-[#d8b4fe]/90 max-w-xl leading-relaxed line-clamp-3">
-            {activeHero.synopsis}
-          </p>
-
-          <div className="flex flex-wrap items-center gap-3.5 pt-2">
-            <button
-              type="button"
-              onClick={() =>
-                onRead(activeHero, progress[activeHero.id]?.chapterNumber || 1)
-              }
-              className="soraka-btn-primary px-6 py-3.5 text-sm rounded-xl flex items-center gap-2.5 active:scale-95 min-h-[46px]"
-            >
-              <BookOpen className="w-4 h-4" aria-hidden="true" />
-              <span>
-                {progress[activeHero.id]?.chapterNumber
-                  ? `${t.resumeCh} ${progress[activeHero.id].chapterNumber}`
-                  : t.readCh1}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onSelectMedia(activeHero)}
-              className="px-6 py-3.5 text-sm font-semibold rounded-xl bg-[#141022]/90 hover:bg-[#1e1833] text-[#F4F5F7] border border-[#a855f7]/30 backdrop-blur-md transition-colors min-h-[46px]"
-            >
-              {t.chaptersReviews}
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between pt-4">
-            <div className="flex items-center gap-2">
-              {heroItems.map((item, idx) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setHeroIndex(idx)}
-                  aria-label={`Go to trending comic slide ${idx + 1}`}
-                  className={`h-2 transition-all rounded-full ${
-                    idx === heroIndex
-                      ? 'w-8 bg-[#a855f7]'
-                      : 'w-2 bg-white/30 hover:bg-white/60'
-                  }`}
+            <div className="hidden lg:flex flex-col items-end shrink-0">
+              <button
+                type="button"
+                onClick={() => onSelectMedia(activeHero)}
+                aria-label={`Inspect ${activeHero.title}`}
+                className="soraka-hero-poster-float relative group/poster w-[205px] xl:w-[228px] aspect-[3/4] rounded-2xl overflow-hidden shadow-[0_28px_70px_rgba(0,0,0,0.72),0_0_40px_rgba(var(--soraka-accent-rgb),0.28)] ring-1 ring-white/15 focus-visible:outline-2 focus-visible:outline-[#d946ef]"
+              >
+                <MediaPoster
+                  key={activeHero.id}
+                  src={activeHero.coverUrl}
+                  fallbackSrc={activeHero.bannerUrl}
+                  alt={`${activeHero.title} comic cover`}
+                  title={activeHero.title}
+                  origin={activeHero.origin}
+                  mediaType={activeHero.mediaType}
+                  eager
+                  className="w-full h-full object-cover transition-transform duration-700 group-hover/poster:scale-105"
                 />
-              ))}
+                <div
+                  aria-hidden="true"
+                  className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-white/10"
+                />
+                <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between text-[11px] font-bold text-white">
+                  <span className="truncate">{activeHero.studioOrAuthor || activeHero.mediaType}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-black/50 backdrop-blur-md text-[10px] font-mono-nums">
+                    {activeHero.chapterCount ? `${activeHero.chapterCount} CH` : activeHero.status}
+                  </span>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 pt-2 border-t border-white/[0.08]">
+            <div className="flex items-center gap-2 sm:gap-3 flex-1 max-w-md">
+              {heroItems.map((item, idx) => {
+                const isCurrent = idx === heroIndex;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setHeroIndex(idx)}
+                    aria-label={`Go to trending comic slide ${idx + 1}: ${item.title}`}
+                    aria-current={isCurrent ? 'true' : undefined}
+                    className="group/seg flex-1 py-2.5 cursor-pointer"
+                  >
+                    <span className="block h-[3px] w-full rounded-full bg-white/18 overflow-hidden group-hover/seg:bg-white/30 transition-colors">
+                      {isCurrent && (
+                        <span
+                          key={`manga-fill-${item.id}-${heroIndex}`}
+                          className="soraka-slide-progress-fill block h-full w-full rounded-full"
+                        />
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
             <div className="flex items-center gap-2">
@@ -509,20 +647,20 @@ export function MangaHomeView({
                 onClick={() =>
                   setHeroIndex((prev) => (prev - 1 + heroItems.length) % heroItems.length)
                 }
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-black/65 hover:bg-[#a855f7] text-white border border-[#a855f7]/35 backdrop-blur-md transition-colors"
+                className="w-10 h-10 flex items-center justify-center rounded-full soraka-btn-glass"
                 aria-label="Previous trending comic"
               >
-                <ChevronLeft className="w-5 h-5" />
+                <ChevronLeft className="w-4 h-4" />
               </button>
               <button
                 type="button"
                 onClick={() =>
                   setHeroIndex((prev) => (prev + 1) % heroItems.length)
                 }
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-black/65 hover:bg-[#a855f7] text-white border border-[#a855f7]/35 backdrop-blur-md transition-colors"
+                className="w-10 h-10 flex items-center justify-center rounded-full soraka-btn-glass"
                 aria-label="Next trending comic"
               >
-                <ChevronRight className="w-5 h-5" />
+                <ChevronRight className="w-4 h-4" />
               </button>
             </div>
           </div>
@@ -531,38 +669,20 @@ export function MangaHomeView({
       )}
 
       {/* Manga & Manhwa Search & Format/Genre Filters */}
-      <section className={`max-w-7xl mx-auto px-4 sm:px-8 space-y-5 ${selectedFormat === 'Offline' ? 'pt-6 sm:pt-8' : ''}`}>
-        <form
-          onSubmit={handleSearchSubmit}
-          className="bg-[#0e0b16] border border-[#a855f7]/25 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row items-stretch md:items-center gap-3 shadow-xl backdrop-blur-xl"
-        >
-          <div className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#050508] border border-[#a855f7]/30 text-xs font-semibold text-[#e9d5ff] shrink-0 self-start md:self-auto">
-            <Sparkles className="w-3.5 h-3.5 text-[#d946ef]" aria-hidden="true" />
-            <span>Reader Mode</span>
-          </div>
-
-          <div className="relative flex-1">
-            <Search
-              className="w-4 h-4 text-[#c084fc] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              value={quickQuery}
-              onChange={(e) => setQuickQuery(e.target.value)}
-              aria-label="Search manga, manhwa, and manhua"
-              placeholder="Search Solo Leveling, One Piece, Chainsaw Man, Omniscient Reader, Eleceed..."
-              className="w-full pl-11 pr-4 py-3 bg-[#050508] border border-white/[0.08] focus:border-[#a855f7] rounded-xl text-sm text-[#F4F5F7] placeholder-[#9BA1AE] focus:outline-none transition-colors min-h-[44px]"
-            />
-          </div>
-
-          <button
-            type="submit"
-            className="soraka-btn-primary px-6 py-3 text-sm rounded-xl whitespace-nowrap min-h-[44px]"
-          >
-            Search Comics
-          </button>
-        </form>
+      <section className={`max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-5 ${selectedFormat === 'Offline' ? 'pt-6 sm:pt-8' : ''}`}>
+        <InstantSearchBar
+          variant="card"
+          leftBadgeLabel="Reader Mode"
+          onSubmitQuery={(submitted) => onOpenSearch(submitted)}
+          onSelectSuggestion={onSelectMedia}
+          onSurpriseMe={handleMangaSurpriseMe}
+          catalog={mangaSuggestionCatalog}
+          suggestionTypes={['Manga', 'Manhwa', 'Manhua', 'Comic']}
+          isBn={locale === 'bn'}
+          submitLabel={locale === 'bn' ? 'কমিক খুঁজুন' : 'Search Comics'}
+          ariaLabel="Search manga, manhwa, and manhua"
+          placeholder="Search Solo Leveling, One Piece, Chainsaw Man, Omniscient Reader, Eleceed..."
+        />
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Comic format filter">
@@ -622,7 +742,7 @@ export function MangaHomeView({
       </section>
 
       {selectedFormat === 'Offline' ? (
-        <section className="max-w-7xl mx-auto px-4 sm:px-8 space-y-6 animate-fade-in">
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6 animate-fade-in">
           <div className="flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5 rounded-2xl bg-[#0e0b16] border border-[#a855f7]/35 shadow-[0_10px_35px_rgba(0,0,0,0.6)]">
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#d946ef] to-[#7c3aed] flex items-center justify-center text-white shrink-0 shadow-[0_0_24px_rgba(217,70,239,0.4)]">
@@ -748,16 +868,18 @@ export function MangaHomeView({
         <>
           {/* Continue Reading */}
           {continueReading.length > 0 && (
-            <section className="max-w-7xl mx-auto px-4 sm:px-8 space-y-4">
+            <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-4">
               <h2 className="font-display text-xl sm:text-2xl font-extrabold text-[#F4F5F7]">
                 {t.continueTitle}
               </h2>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
+          <div className="soraka-card-grid grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
             {continueReading.slice(0, 6).map(({ item, prog }) => (
               <MediaCard
                 key={item.id}
                 item={item}
                 progress={prog}
+                onRemove={(it) => void removeProgressBookmark(it.id)}
+                removeLabel={`Remove ${item.title} from Continue Reading`}
                 onSelect={(it) => onRead(it, prog.chapterNumber || 1)}
               />
             ))}
@@ -766,7 +888,7 @@ export function MangaHomeView({
       )}
 
       {/* Auto-Updated Latest Chapters Shelf */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-8 space-y-4">
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-4">
         <div className="flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5">
             <Flame className="w-5 h-5 text-[#d946ef]" aria-hidden="true" />
@@ -802,7 +924,7 @@ export function MangaHomeView({
             No latest releases matched your selected filter.
           </div>
         ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
+          <div className="soraka-card-grid grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
             {filteredLatest.slice(0, 12).map((item) => (
               <MediaCard
                 key={item.id}
@@ -817,7 +939,7 @@ export function MangaHomeView({
 
       {/* Trending Korean Manhwa */}
       {(loading || filteredManhwa.length > 0) && (
-        <section className="max-w-7xl mx-auto px-4 sm:px-8 space-y-4">
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-4">
           <div>
             <h2 className="font-display text-xl sm:text-2xl font-extrabold text-[#F4F5F7]">
               {t.trendingManhwa}
@@ -836,7 +958,7 @@ export function MangaHomeView({
               ))}
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
+            <div className="soraka-card-grid grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
               {filteredManhwa.slice(0, 12).map((item) => (
                 <MediaCard
                   key={item.id}
@@ -852,7 +974,7 @@ export function MangaHomeView({
 
       {/* Popular Japanese Manga */}
       {(loading || filteredManga.length > 0) && (
-        <section className="max-w-7xl mx-auto px-4 sm:px-8 space-y-4">
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-4">
           <div>
             <h2 className="font-display text-xl sm:text-2xl font-extrabold text-[#F4F5F7]">
               {t.popularManga}
@@ -871,7 +993,7 @@ export function MangaHomeView({
               ))}
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
+            <div className="soraka-card-grid grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
               {filteredManga.slice(0, 12).map((item) => (
                 <MediaCard
                   key={item.id}
@@ -887,7 +1009,7 @@ export function MangaHomeView({
 
       {/* Chinese Manhua */}
       {filteredManhua.length > 0 && (
-        <section className="max-w-7xl mx-auto px-4 sm:px-8 space-y-4">
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-4">
           <div>
             <h2 className="font-display text-xl sm:text-2xl font-extrabold text-[#F4F5F7]">
               {t.trendingManhua}
@@ -896,7 +1018,7 @@ export function MangaHomeView({
               Cultivation, martial arts, and fantasy serials updated live.
             </p>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
+          <div className="soraka-card-grid grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
             {filteredManhua.slice(0, 12).map((item) => (
               <MediaCard
                 key={item.id}
@@ -911,7 +1033,7 @@ export function MangaHomeView({
 
       {/* Global Comics Shelf */}
       {filteredComics.length > 0 && (
-        <section className="max-w-7xl mx-auto px-4 sm:px-8 space-y-4">
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-4">
           <div>
             <h2 className="font-display text-xl sm:text-2xl font-extrabold text-[#F4F5F7]">
               Global Comics & Graphic Novels
@@ -920,7 +1042,7 @@ export function MangaHomeView({
               English webcomics, sci-fi graphic serials, and international comic editions.
             </p>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
+          <div className="soraka-card-grid grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
             {filteredComics.slice(0, 12).map((item) => (
               <MediaCard
                 key={item.id}
@@ -934,7 +1056,7 @@ export function MangaHomeView({
       )}
 
       {/* Midnight Ink Archive Decorative Banner */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-8">
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="relative overflow-hidden rounded-3xl border border-[#a855f7]/40 p-6 sm:p-10 shadow-[0_24px_80px_rgba(124,58,237,0.22)]">
           <img
             src="/src/assets/images/soraka_manga_moonlight_1796372587645.jpg"
@@ -999,7 +1121,7 @@ export function MangaHomeView({
       {/* Endless Manga, Manhwa & Manhua Library (True Infinite Scroll) */}
       <section
         aria-label="Endless Manga Manhwa and Manhua Library"
-        className="max-w-7xl mx-auto px-4 sm:px-8 space-y-5"
+        className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-5"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -1030,7 +1152,7 @@ export function MangaHomeView({
             ))}
           </div>
         ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
+          <div className="soraka-card-grid grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-6">
             {infiniteMangaItems.map((item) => (
               <MediaCard
                 key={`inf-manga-${item.id}`}

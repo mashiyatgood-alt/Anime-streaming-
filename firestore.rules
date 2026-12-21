@@ -23,6 +23,19 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isSuperAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email in ['mashiyatcat@gmail.com', 'mashiyatuse@gmail.com'];
+    }
+
+    function isConsoleStaff() {
+      return isSuperAdmin()
+        || (isVerifiedUser()
+          && exists(/databases/$(database)/documents/managed_users/$(request.auth.uid))
+          && get(/databases/$(database)/documents/managed_users/$(request.auth.uid)).data.role in ['super_admin', 'admin', 'moderator', 'staff']
+          && get(/databases/$(database)/documents/managed_users/$(request.auth.uid)).data.status in ['active', 'whitelisted']);
+    }
+
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
@@ -77,6 +90,18 @@ service cloud.firestore {
         && data.uid == request.auth.uid
         && data.uid == userId
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserCustomizationPrivate(data, userId) {
+      return data.keys().hasAll(['uid', 'payloadJson', 'updatedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'payloadJson', 'updatedAtMs', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 32000
+        && data.updatedAtMs is number && data.updatedAtMs >= 0
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -167,17 +192,65 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidManagedUserEntry(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'photoUrl', 'provider', 'platform',
+          'tier', 'status', 'role', 'note', 'lastSeenMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoUrl', 'provider', 'platform',
+          'tier', 'status', 'role', 'note', 'lastSeenMs', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && isValidUrlOrEmpty(data.photoUrl, 500)
+        && data.provider in ['google', 'email', 'android_google', 'local_email', 'admin_added']
+        && data.platform in ['web', 'mobile_web', 'android_apk']
+        && data.tier in ['free', 'vip', 'ultimate']
+        && data.status in ['active', 'whitelisted', 'blocked', 'banned']
+        && data.role in ['super_admin', 'admin', 'moderator', 'staff', 'member']
+        && data.note is string && data.note.size() <= 140
+        && data.lastSeenMs is number && data.lastSeenMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminAdConfig(data) {
+      return data.keys().hasAll([
+          'enabled', 'adsensePublisherId', 'adsenseSlotId', 'directAdUrl',
+          'sponsorTitle', 'sponsorCtaUrl', 'countdownSeconds', 'ecpmUsd',
+          'vipSkipsAds', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'enabled', 'adsensePublisherId', 'adsenseSlotId', 'directAdUrl',
+          'sponsorTitle', 'sponsorCtaUrl', 'countdownSeconds', 'ecpmUsd',
+          'vipSkipsAds', 'updatedAt'
+        ])
+        && data.enabled is bool
+        && data.adsensePublisherId is string && data.adsensePublisherId.size() <= 48
+        && data.adsenseSlotId is string && data.adsenseSlotId.size() <= 48
+        && isValidUrlOrEmpty(data.directAdUrl, 500)
+        && data.sponsorTitle is string && data.sponsorTitle.size() <= 120
+        && isValidUrlOrEmpty(data.sponsorCtaUrl, 500)
+        && data.countdownSeconds is number && data.countdownSeconds >= 5 && data.countdownSeconds <= 45
+        && data.ecpmUsd is number && data.ecpmUsd >= 0 && data.ecpmUsd <= 100
+        && data.vipSkipsAds is bool
+        && data.updatedAt is timestamp;
+    }
+
     // 4. Collection Rules
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidId(userId)
         && isOwner(userId)
         && isValidUserPublicProfile(incoming(), userId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidId(userId)
         && isOwner(userId)
         && isValidUserPublicProfile(incoming(), userId)
@@ -191,26 +264,37 @@ service cloud.firestore {
       allow delete: if false;
 
       match /private/{docId} {
-        allow get: if isValidId(userId) && isValidId(docId) && docId == 'info' && isOwner(userId);
+        allow get: if isValidId(userId) && isValidId(docId) && (docId == 'info' || docId == 'customization') && isOwner(userId);
         allow list: if false;
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidId(userId)
           && isValidId(docId)
-          && docId == 'info'
           && isOwner(userId)
-          && isValidUserPrivateInfo(incoming(), userId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
-        allow update: if isVerifiedUser()
+          && incoming().updatedAt == request.time
+          && (
+            (docId == 'info' && isValidUserPrivateInfo(incoming(), userId))
+            || (docId == 'customization' && isValidUserCustomizationPrivate(incoming(), userId))
+          );
+        allow update: if isSignedIn()
           && isValidId(userId)
           && isValidId(docId)
-          && docId == 'info'
           && isOwner(userId)
-          && isValidUserPrivateInfo(incoming(), userId)
           && incoming().uid == existing().uid
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+          && (
+            (
+              docId == 'info'
+              && isValidUserPrivateInfo(incoming(), userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+            )
+            || (
+              docId == 'customization'
+              && isValidUserCustomizationPrivate(incoming(), userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['payloadJson', 'updatedAtMs', 'updatedAt'])
+            )
+          );
         allow delete: if false;
       }
 
@@ -245,6 +329,75 @@ service cloud.firestore {
           && isValidProgressBookmark(incoming(), userId, mediaId);
         allow delete: if isSignedIn() && isValidId(userId) && isValidId(mediaId) && isOwner(userId);
       }
+    }
+
+    match /managed_users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isConsoleStaff());
+      allow list: if isSignedIn() && (isConsoleStaff() || resource.data.uid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidManagedUserEntry(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || (
+            isOwner(userId)
+            && request.auth.token.email is string
+            && incoming().email.lower() == request.auth.token.email.lower()
+            && incoming().tier == 'free'
+            && incoming().status == 'active'
+            && incoming().role == 'member'
+            && incoming().note == ''
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidManagedUserEntry(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isOwner(userId)
+            && incoming().email == existing().email
+            && incoming().tier == existing().tier
+            && incoming().status == existing().status
+            && incoming().role == existing().role
+            && incoming().note == existing().note
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'photoUrl', 'provider', 'platform', 'lastSeenMs', 'updatedAt'
+            ])
+          )
+          || (
+            isSuperAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'photoUrl', 'provider', 'platform', 'tier', 'status', 'role', 'note', 'lastSeenMs', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /app_settings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'ad_config';
+      allow list: if false;
+      allow create: if isSuperAdmin()
+        && isValidId(settingId)
+        && settingId == 'ad_config'
+        && isValidAdminAdConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isSuperAdmin()
+        && isValidId(settingId)
+        && settingId == 'ad_config'
+        && isValidAdminAdConfig(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'enabled', 'adsensePublisherId', 'adsenseSlotId', 'directAdUrl',
+          'sponsorTitle', 'sponsorCtaUrl', 'countdownSeconds', 'ecpmUsd',
+          'vipSkipsAds', 'updatedAt'
+        ]);
+      allow delete: if false;
     }
 
     match /reviews/{reviewId} {

@@ -78,14 +78,14 @@ define(['./workbox-8d0d8005'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "index.html",
-    "revision": "0.8l68cas04bg"
+    "revision": "0.9l53n7i7p2g"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
     allowlist: [/^\/$/],
     denylist: [/^\/api\//]
   }));
-  workbox.registerRoute(/^\/api\/(home-feed|manga-feed|schedule)/i, new workbox.NetworkFirst({
+  workbox.registerRoute(/^\/api\/(home-feed|manga-feed|schedule|mature-hub)/i, new workbox.NetworkFirst({
     "cacheName": "soraka-feeds-cache",
     "networkTimeoutSeconds": 5,
     plugins: [new workbox.ExpirationPlugin({

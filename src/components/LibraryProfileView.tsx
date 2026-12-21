@@ -1,15 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   BookOpen,
   Bookmark,
-  Camera,
   Check,
   Copy,
   Crown,
+  Eye,
+  EyeOff,
   Film,
   FolderPlus,
   HardDriveDownload,
-  ImagePlus,
   Layers,
   Lock,
   LogIn,
@@ -19,16 +20,13 @@ import {
   ShieldCheck,
   Smartphone,
   Trash2,
-  User,
   Users,
+  VenetianMask,
   X,
   Zap,
 } from 'lucide-react';
 import { ALL_GENRES, WORLDWIDE_CATALOG } from '../data/catalog';
-import {
-  PROFILE_AVATAR_OPTIONS,
-  PROFILE_BANNER_OPTIONS,
-} from '../data/profileCustomization';
+import { PROFILE_BANNER_OPTIONS } from '../data/profileCustomization';
 import { SUBSCRIPTION_PLANS } from '../data/subscriptions';
 import { useI18n } from '../context/I18nContext';
 import { usePlatform } from '../context/PlatformContext';
@@ -44,7 +42,9 @@ import {
   type DeviceStorageSummary,
 } from '../utils/offlineVault';
 import { formatProgressLabel, isReadableMediaType } from '../utils/progress';
+import { AgeVerificationModal } from './AgeVerificationModal';
 import { DiscordProfileCard } from './DiscordProfileCard';
+import { InfiniteAnimeMediaPicker } from './InfiniteAnimeMediaPicker';
 import { MediaPoster } from './MediaPoster';
 import { PWAInstallButton } from './PWAInstallButton';
 import { SmartDropdown } from './SmartDropdown';
@@ -53,6 +53,7 @@ interface LibraryProfileViewProps {
   onSelectMedia: (item: MediaItem) => void;
   onWatch: (item: MediaItem, ep?: number) => void;
   onRead: (item: MediaItem, ch?: number) => void;
+  onOpenMatureHub?: () => void;
 }
 
 type LibraryTab =
@@ -68,6 +69,7 @@ export function LibraryProfileView({
   onSelectMedia,
   onWatch,
   onRead,
+  onOpenMatureHub,
 }: LibraryProfileViewProps) {
   const { locale } = useI18n();
   const {
@@ -98,7 +100,15 @@ export function LibraryProfileView({
     openPricingModal,
     customization,
     openCustomizationStudio,
+    updateDiyCustomization,
+    ageVerified18,
+    revokeAgeVerification18,
+    matureHubHidden,
+    setMatureHubHidden,
+    incognitoMode,
+    setIncognitoMode,
   } = usePlatform();
+  const [privacyAgeModalOpen, setPrivacyAgeModalOpen] = useState(false);
 
   const activePlan =
     SUBSCRIPTION_PLANS.find((p) => p.id === subscription.tier) || SUBSCRIPTION_PLANS[0];
@@ -109,24 +119,26 @@ export function LibraryProfileView({
   const [newCollectionDesc, setNewCollectionDesc] = useState('');
   const [copiedCollectionId, setCopiedCollectionId] = useState<string | null>(null);
   const [customizerTab, setCustomizerTab] = useState<'avatar' | 'banner' | null>(null);
-  const [avatarCategoryFilter, setAvatarCategoryFilter] = useState<'All' | 'Soraka Mascots' | 'Anime Heroes' | 'Dark Legends'>('All');
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
   const customizerModalRef = useRef<HTMLDivElement | null>(null);
-  const customizerOverlayRef = useRef<HTMLDivElement | null>(null);
   const [deviceStorage, setDeviceStorage] = useState<DeviceStorageSummary | null>(null);
   const [confirmClearOffline, setConfirmClearOffline] = useState(false);
 
   useEffect(() => {
-    if (customizerTab) {
-      if (customizerModalRef.current) {
-        customizerModalRef.current.scrollTop = 0;
-        customizerModalRef.current.focus({ preventScroll: true });
-      }
-      if (customizerOverlayRef.current) {
-        customizerOverlayRef.current.scrollTop = 0;
-      }
+    if (!customizerTab) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    if (customizerModalRef.current) {
+      customizerModalRef.current.scrollTop = 0;
+      customizerModalRef.current.focus({ preventScroll: true });
     }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCustomizerTab(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [customizerTab]);
 
   useEffect(() => {
@@ -261,44 +273,6 @@ export function LibraryProfileView({
     window.setTimeout(() => setCopiedCollectionId(null), 2000);
   };
 
-  const handleAvatarFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploadError(null);
-    if (!file.type.startsWith('image/')) {
-      setUploadError(locale === 'bn' ? 'দয়া করে একটি ছবি সিলেক্ট করুন।' : 'Please select an image file.');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const size = 256;
-        const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        const minSide = Math.min(img.width, img.height);
-        const sx = (img.width - minSide) / 2;
-        const sy = (img.height - minSide) / 2;
-        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
-        let quality = 0.8;
-        let dataUrl = canvas.toDataURL('image/jpeg', quality);
-        while (dataUrl.length > 42000 && quality > 0.3) {
-          quality -= 0.12;
-          dataUrl = canvas.toDataURL('image/jpeg', quality);
-        }
-        void updateProfilePrefs({ photoUrl: dataUrl });
-        setSavedPrefToast(true);
-        window.setTimeout(() => setSavedPrefToast(false), 1800);
-        setCustomizerTab(null);
-      };
-      img.src = String(reader.result || '');
-    };
-    reader.readAsDataURL(file);
-  };
-
   const activeAvatarUrl = profile.photoUrl || user?.photoURL || '';
   const activeBannerUrl = profile.bannerUrl || PROFILE_BANNER_OPTIONS[0].url;
 
@@ -308,7 +282,7 @@ export function LibraryProfileView({
       : user?.displayName || profile.displayName || 'Otaku Member';
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 pb-24 md:pb-16 space-y-6 animate-fade-in">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 pb-12 xl:pb-14 space-y-6 animate-fade-in">
       {/* Discord-Style Two-Tone Profile Card with Animated Avatar Ring, Effects & Badges */}
       <DiscordProfileCard
         displayName={resolvedDisplayName}
@@ -397,6 +371,112 @@ export function LibraryProfileView({
         <p role="alert" className="text-xs text-[#f0abfc]">
           {authError}
         </p>
+      )}
+
+      {/* Privacy, Incognito & 18+ Category Controls */}
+      {!activeFamilyProfile?.kidsSafe && (
+        <div className="rounded-2xl bg-[#0e0b16] border border-[#a855f7]/25 p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <h2 className="text-sm sm:text-base font-display font-bold text-white flex items-center gap-2">
+                <VenetianMask className="w-4 h-4 text-emerald-300" aria-hidden="true" />
+                <span>
+                  {locale === 'bn'
+                    ? 'প্রাইভেসি, ইনকগনিটো ও ১৮+ ক্যাটাগরি'
+                    : 'Privacy, Incognito & 18+ Category Controls'}
+                </span>
+              </h2>
+              <p className="text-xs text-[#9BA1AE]">
+                {locale === 'bn'
+                  ? 'ইনকগনিটো চালু থাকলে দেখা, পড়া বা সার্চ হিস্ট্রি সেভ হবে না। ১৮+ বিভাগ চাইলে Hide বা Unhide করতে পারবেন।'
+                  : 'Pause watch/read history and search saving with Incognito Mode, or hide/unhide the discreet non-explicit 18+ Mature Hub.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIncognitoMode(!incognitoMode)}
+              aria-pressed={incognitoMode}
+              className={`px-4 py-2 rounded-xl text-xs font-bold border flex items-center gap-2 min-h-[40px] shrink-0 transition-colors ${
+                incognitoMode
+                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30'
+                  : 'bg-[#161224] border-white/[0.12] text-[#CBD0DA] hover:border-emerald-400/45'
+              }`}
+            >
+              <VenetianMask className="w-4 h-4" aria-hidden="true" />
+              <span>
+                {incognitoMode
+                  ? locale === 'bn'
+                    ? 'ইনকগনিটো চালু (On)'
+                    : 'Incognito On'
+                  : locale === 'bn'
+                    ? 'ইনকগনিটো বন্ধ (Off)'
+                    : 'Incognito Off'}
+              </span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/[0.06]">
+            {ageVerified18 ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setMatureHubHidden(!matureHubHidden)}
+                  className="px-3.5 py-2 rounded-xl bg-[#161224] hover:bg-[#1f1933] border border-[#a855f7]/35 text-xs font-semibold text-[#e9d5ff] flex items-center gap-1.5 min-h-[38px]"
+                >
+                  {matureHubHidden ? (
+                    <Eye className="w-3.5 h-3.5 text-[#c084fc]" aria-hidden="true" />
+                  ) : (
+                    <EyeOff className="w-3.5 h-3.5 text-[#c084fc]" aria-hidden="true" />
+                  )}
+                  <span>
+                    {matureHubHidden
+                      ? locale === 'bn'
+                        ? '১৮+ হাব আবার দেখান (Unhide)'
+                        : 'Unhide 18+ Hub'
+                      : locale === 'bn'
+                        ? '১৮+ হাব লুকান (Hide)'
+                        : 'Hide 18+ Hub'}
+                  </span>
+                </button>
+                {onOpenMatureHub && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMatureHubHidden(false);
+                      onOpenMatureHub();
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-semibold text-rose-200 flex items-center gap-1.5 min-h-[38px]"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 text-rose-300" aria-hidden="true" />
+                    <span>{locale === 'bn' ? '১৮+ হাব খুলুন' : 'Open Mature Hub'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => revokeAgeVerification18()}
+                  className="px-3.5 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.1] text-xs font-semibold text-[#CBD0DA] flex items-center gap-1.5 min-h-[38px]"
+                >
+                  <Lock className="w-3.5 h-3.5 text-rose-300" aria-hidden="true" />
+                  <span>{locale === 'bn' ? '১৮+ লক করুন' : 'Lock 18+'}</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setPrivacyAgeModalOpen(true)}
+                className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-semibold text-rose-200 flex items-center gap-1.5 min-h-[38px]"
+              >
+                <Lock className="w-3.5 h-3.5 text-rose-300" aria-hidden="true" />
+                <span>{locale === 'bn' ? '১৮+ হাব আনলক করুন' : 'Unlock 18+ Hub'}</span>
+              </button>
+            )}
+          </div>
+          <AgeVerificationModal
+            isOpen={privacyAgeModalOpen}
+            onClose={() => setPrivacyAgeModalOpen(false)}
+            onVerified={() => setMatureHubHidden(false)}
+          />
+        </div>
       )}
 
       {/* Membership Subscription Card with Mascot */}
@@ -1240,184 +1320,92 @@ export function LibraryProfileView({
         </div>
       )}
 
-      {/* Crunchyroll-Style Avatar & Banner Customizer Modal */}
-      {customizerTab && (
-        <div
-          ref={customizerOverlayRef}
-          role="dialog"
-          aria-modal="true"
-          aria-label="Customize Profile Avatar and Background"
-          className="fixed inset-0 z-[999990] bg-[#050508]/90 backdrop-blur-xl flex justify-center items-start sm:items-center p-3 sm:p-6 overflow-y-auto animate-fade-in"
-          onClick={() => setCustomizerTab(null)}
-        >
+      {/* Viewport-Centered Portal Modal: Infinite Anime Avatar & HD Banner Customizer */}
+      {customizerTab &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            ref={customizerModalRef}
-            tabIndex={-1}
-            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto outline-none focus:outline-none rounded-3xl bg-[#0e0b16] border border-[#a855f7]/45 p-5 sm:p-6 shadow-[0_25px_90px_rgba(0,0,0,0.95)] space-y-5 my-auto"
-            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Customize Profile Avatar and Background"
+            className="fixed inset-0 z-[999990] bg-[#050508]/85 backdrop-blur-xl flex items-center justify-center p-3 sm:p-6"
+            onClick={() => setCustomizerTab(null)}
           >
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2 border-b border-white/[0.08] flex-1">
+            <div
+              ref={customizerModalRef}
+              tabIndex={-1}
+              className="w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden outline-none focus:outline-none rounded-3xl bg-[#0e0b16] border border-[#a855f7]/45 shadow-[0_25px_90px_rgba(0,0,0,0.95)] animate-modal-in"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-5 sm:px-6 pt-5 pb-3 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-2 flex-1">
+                  <button
+                    type="button"
+                    onClick={() => setCustomizerTab('avatar')}
+                    className={`pb-2.5 px-2.5 text-xs sm:text-sm font-extrabold uppercase tracking-wider border-b-2 transition-colors ${
+                      customizerTab === 'avatar'
+                        ? 'border-[#d946ef] text-white'
+                        : 'border-transparent text-[#9BA1AE] hover:text-white'
+                    }`}
+                  >
+                    {locale === 'bn' ? 'ইনফাইনাইট অ্যানিমে অ্যাভাটার' : 'Infinite Anime Avatars'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCustomizerTab('banner')}
+                    className={`pb-2.5 px-2.5 text-xs sm:text-sm font-extrabold uppercase tracking-wider border-b-2 transition-colors ${
+                      customizerTab === 'banner'
+                        ? 'border-[#d946ef] text-white'
+                        : 'border-transparent text-[#9BA1AE] hover:text-white'
+                    }`}
+                  >
+                    {locale === 'bn' ? 'ইনফাইনাইট HD ব্যানার' : 'Infinite HD Banners'}
+                  </button>
+                </div>
                 <button
                   type="button"
-                  onClick={() => setCustomizerTab('avatar')}
-                  className={`pb-2.5 px-2 text-xs sm:text-sm font-extrabold uppercase tracking-wider border-b-2 transition-colors ${
-                    customizerTab === 'avatar'
-                      ? 'border-[#d946ef] text-white'
-                      : 'border-transparent text-[#9BA1AE] hover:text-white'
-                  }`}
+                  onClick={() => setCustomizerTab(null)}
+                  aria-label="Close customizer"
+                  className="p-2 rounded-xl bg-white/5 hover:bg-white/15 text-[#9BA1AE] hover:text-white"
                 >
-                  {locale === 'bn' ? 'অ্যাভাটার বেছে নিন' : 'Edit Avatar'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCustomizerTab('banner')}
-                  className={`pb-2.5 px-2 text-xs sm:text-sm font-extrabold uppercase tracking-wider border-b-2 transition-colors ${
-                    customizerTab === 'banner'
-                      ? 'border-[#d946ef] text-white'
-                      : 'border-transparent text-[#9BA1AE] hover:text-white'
-                  }`}
-                >
-                  {locale === 'bn' ? 'ব্যাকগ্রাউন্ড বদলান' : 'Edit Background'}
+                  <X className="w-5 h-5" />
                 </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setCustomizerTab(null)}
-                aria-label="Close customizer"
-                className="p-2 rounded-xl bg-white/5 hover:bg-white/15 text-[#9BA1AE] hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
 
-            {customizerTab === 'avatar' ? (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(['All', 'Soraka Mascots', 'Anime Heroes', 'Dark Legends'] as const).map(
-                      (cat) => (
-                        <button
-                          key={cat}
-                          type="button"
-                          onClick={() => setAvatarCategoryFilter(cat)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
-                            avatarCategoryFilter === cat
-                              ? 'bg-gradient-to-r from-[#d946ef] to-[#7c3aed] text-white'
-                              : 'bg-[#161224] text-[#9BA1AE] hover:text-white'
-                          }`}
-                        >
-                          {cat}
-                        </button>
-                      )
-                    )}
-                  </div>
-
-                  <div>
-                    <input
-                      ref={avatarFileInputRef}
-                      type="file"
-                      accept="image/*"
-                      onChange={handleAvatarFileUpload}
-                      className="hidden"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => avatarFileInputRef.current?.click()}
-                      className="px-3.5 py-2 rounded-xl bg-[#1b142d] hover:bg-[#271d40] border border-[#a855f7]/45 text-xs font-bold text-[#f0abfc] flex items-center gap-1.5"
-                    >
-                      <ImagePlus className="w-3.5 h-3.5" />
-                      <span>{locale === 'bn' ? 'নিজের ছবি আপলোড' : 'Upload Image'}</span>
-                    </button>
-                  </div>
-                </div>
-
-                {uploadError && <p className="text-xs text-[#f0abfc]">{uploadError}</p>}
-
-                <div className="grid grid-cols-3 sm:grid-cols-4 gap-3 max-h-72 overflow-y-auto pr-1">
-                  {PROFILE_AVATAR_OPTIONS.filter(
-                    (opt) => avatarCategoryFilter === 'All' || opt.category === avatarCategoryFilter
-                  ).map((opt) => {
-                    const selected = activeAvatarUrl === opt.url;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => {
-                          void updateProfilePrefs({ photoUrl: opt.url });
+              <div className="flex-1 overflow-y-auto p-5 sm:p-6">
+                <InfiniteAnimeMediaPicker
+                  kind={customizerTab}
+                  activeUrl={customizerTab === 'avatar' ? activeAvatarUrl : activeBannerUrl}
+                  activeWallpaperUrl={customization.siteTheme.customWallpaperUrl}
+                  maxGridHeightClass="max-h-[58vh]"
+                  onSelect={(url) => {
+                    if (customizerTab === 'avatar') {
+                      void updateProfilePrefs({ photoUrl: url });
+                    } else {
+                      void updateProfilePrefs({ bannerUrl: url });
+                    }
+                    setSavedPrefToast(true);
+                    window.setTimeout(() => setSavedPrefToast(false), 1800);
+                    setCustomizerTab(null);
+                  }}
+                  onSetAsSiteWallpaper={
+                    customizerTab === 'banner'
+                      ? (url) => {
+                          updateDiyCustomization({
+                            siteTheme: { customWallpaperUrl: url, templateId: 'custom' },
+                          });
                           setSavedPrefToast(true);
                           window.setTimeout(() => setSavedPrefToast(false), 1800);
                           setCustomizerTab(null);
-                        }}
-                        className={`p-2 rounded-2xl border text-center space-y-1.5 transition-all ${
-                          selected
-                            ? 'bg-[#1f1438] border-[#d946ef] ring-2 ring-[#a855f7]'
-                            : 'bg-[#141022] border-white/[0.08] hover:border-[#a855f7]/50'
-                        }`}
-                      >
-                        <div className="w-16 h-16 mx-auto rounded-full overflow-hidden bg-[#0e0b16] border border-[#a855f7]/35">
-                          <img
-                            src={opt.url}
-                            alt={opt.label}
-                            className="w-full h-full object-cover"
-                          />
-                        </div>
-                        <p className="text-[11px] font-semibold text-white truncate">{opt.label}</p>
-                        <p className="text-[9px] text-[#9BA1AE] truncate">{opt.category}</p>
-                      </button>
-                    );
-                  })}
-                </div>
+                        }
+                      : undefined
+                  }
+                />
               </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-80 overflow-y-auto pr-1">
-                {PROFILE_BANNER_OPTIONS.map((banner) => {
-                  const selected = activeBannerUrl === banner.url;
-                  return (
-                    <button
-                      key={banner.id}
-                      type="button"
-                      onClick={() => {
-                        void updateProfilePrefs({ bannerUrl: banner.url });
-                        setSavedPrefToast(true);
-                        window.setTimeout(() => setSavedPrefToast(false), 1800);
-                        setCustomizerTab(null);
-                      }}
-                      className={`group rounded-2xl overflow-hidden border text-left transition-all ${
-                        selected
-                          ? 'border-[#d946ef] ring-2 ring-[#a855f7]'
-                          : 'border-white/[0.1] hover:border-[#a855f7]/50'
-                      }`}
-                    >
-                      <div className="relative h-24 w-full bg-[#141022]">
-                        <MediaPoster
-                          src={banner.url}
-                          alt={banner.label}
-                          title={banner.label}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                        />
-                        <div
-                          aria-hidden="true"
-                          className="absolute inset-0 bg-gradient-to-t from-[#050508] via-transparent to-transparent"
-                        />
-                        {selected && (
-                          <span className="absolute top-2 right-2 px-2 py-0.5 rounded-md bg-[#d946ef] text-white text-[10px] font-bold">
-                            Active
-                          </span>
-                        )}
-                      </div>
-                      <div className="p-2.5 bg-[#120e1e]">
-                        <p className="text-xs font-bold text-white truncate">{banner.label}</p>
-                        <p className="text-[10px] text-[#9BA1AE] truncate">{banner.subtitle}</p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

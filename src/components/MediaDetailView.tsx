@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownUp,
   ArrowLeft,
@@ -7,7 +7,6 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Crown,
   Disc3,
   Download,
   ExternalLink,
@@ -15,7 +14,6 @@ import {
   FolderPlus,
   HardDriveDownload,
   Heart,
-  Lock,
   MessageSquare,
   Music,
   Play,
@@ -29,7 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePlatform } from '../context/PlatformContext';
-import { isChapterAllowed, isEpisodeAllowed, isOfflineAllowed } from '../data/subscriptions';
+import { isOfflineAllowed } from '../data/subscriptions';
 import { isChapterSavedOffline } from '../utils/offlineChapters';
 import type { MediaItem, WatchlistStatus } from '../types/media';
 import {
@@ -42,6 +40,9 @@ import { formatProgressLabel, isReadableMediaType } from '../utils/progress';
 import { BLUEPRINT_LIMITS, validateReviewInput } from '../utils/validation';
 import { MediaCard } from './MediaCard';
 import { MediaPoster } from './MediaPoster';
+import { ScenePreviewGallery } from './ScenePreviewGallery';
+import { FeaturedMusicPlayer } from './FeaturedMusicPlayer';
+import type { MusicTrackItem } from '../utils/musicTracks';
 import { SmartDropdown } from './SmartDropdown';
 
 interface MediaDetailViewProps {
@@ -99,6 +100,8 @@ export function MediaDetailView({
     reviews,
     collections,
     subscription,
+    adConfig,
+    isAdFreeUser,
     openPricingModal,
     openCastModal,
     registerMediaItems,
@@ -110,15 +113,18 @@ export function MediaDetailView({
     toggleInCollection,
     saveOfflineChapter,
     offlineChapters,
+    ageVerified18,
   } = usePlatform();
 
   const [fetchedDetail, setFetchedDetail] = useState<MediaItem | null>(null);
   const [loadingEpisodes, setLoadingEpisodes] = useState(false);
   const [linkedManga, setLinkedManga] = useState<MediaItem | null>(null);
   const [loadingLinkedManga, setLoadingLinkedManga] = useState(false);
-  const [musicThemes, setMusicThemes] = useState<{ openings: string[]; endings: string[] } | null>(
-    () => baseItem.featuredMusic || null
-  );
+  const [musicThemes, setMusicThemes] = useState<{
+    openings: string[];
+    endings: string[];
+    tracks?: MusicTrackItem[];
+  } | null>(() => baseItem.featuredMusic || null);
   const [loadingMusic, setLoadingMusic] = useState(false);
 
   const [trailerCandidates, setTrailerCandidates] = useState<string[]>(() =>
@@ -271,6 +277,7 @@ export function MediaDetailView({
       const musicParams = new URLSearchParams({
         title: baseItem.title,
         malId: baseItem.malId ? String(baseItem.malId) : '',
+        isMature: baseItem.isAdult ? '1' : '0',
       });
       fetch(`/api/anime/music?${musicParams.toString()}`)
         .then((res) => (res.ok ? res.json() : null))
@@ -278,8 +285,9 @@ export function MediaDetailView({
           if (!active || !data) return;
           const openings = Array.isArray(data.openings) ? data.openings : [];
           const endings = Array.isArray(data.endings) ? data.endings : [];
-          if (openings.length > 0 || endings.length > 0) {
-            setMusicThemes({ openings, endings });
+          const tracks = Array.isArray(data.tracks) ? data.tracks : undefined;
+          if (openings.length > 0 || endings.length > 0 || (tracks && tracks.length > 0)) {
+            setMusicThemes({ openings, endings, tracks });
           }
         })
         .catch(() => {})
@@ -649,12 +657,10 @@ export function MediaDetailView({
     }
   };
 
-  const isFreeLocked = readable
-    ? !isChapterAllowed(subscription.tier, 1)
-    : !isEpisodeAllowed(subscription.tier, 1);
+  const isFreeLocked = !isAdFreeUser && adConfig.enabled;
 
   return (
-    <div className="pb-28 md:pb-16 bg-[#050508] text-[#F4F5F7]">
+    <div className="pb-12 xl:pb-14 bg-[#050508] text-[#F4F5F7]">
       {/* Crunchyroll-inspired Obsidian-Purple Hero Banner */}
       <div className="relative h-80 sm:h-[420px] w-full overflow-hidden bg-[#0e0b16]">
         <MediaPoster
@@ -676,7 +682,7 @@ export function MediaDetailView({
         />
 
         {/* Top Translucent Utility Header (Back + Cast + Share) */}
-        <div className="absolute top-4 sm:top-6 left-4 sm:left-8 right-4 sm:right-8 flex items-center justify-between gap-3 z-20">
+        <div className="absolute top-4 sm:top-6 inset-x-0 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3 z-20">
           <button
             type="button"
             onClick={onBack}
@@ -715,10 +721,10 @@ export function MediaDetailView({
       </div>
 
       {/* Main Content Container */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-8 -mt-36 sm:-mt-44 relative z-10 space-y-10">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 -mt-36 sm:-mt-44 relative z-10 space-y-10">
         <div className="grid grid-cols-1 md:grid-cols-[240px_1fr] lg:grid-cols-[270px_1fr] gap-6 sm:gap-8 items-start">
           {/* Poster Column */}
-          <div className="w-44 sm:w-56 md:w-full mx-auto md:mx-0">
+          <div className="w-44 sm:w-56 md:w-full mx-auto md:mx-0 shrink-0">
             <div className="aspect-[3/4] rounded-2xl overflow-hidden border-2 border-[#a855f7]/35 bg-[#120e1e] shadow-[0_20px_50px_rgba(0,0,0,0.8)]">
               <MediaPoster
                 src={item.coverUrl}
@@ -733,7 +739,7 @@ export function MediaDetailView({
           </div>
 
           {/* Info & Crunchyroll-Style Action Column */}
-          <div className="space-y-5 pt-2">
+          <div className="space-y-5 pt-2 min-w-0">
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-black uppercase tracking-wider bg-gradient-to-r from-[#d946ef] to-[#7c3aed] text-white shadow-[0_0_12px_rgba(168,85,247,0.45)]">
@@ -770,6 +776,25 @@ export function MediaDetailView({
             <p className="text-sm sm:text-base text-[#CBD0DA] leading-relaxed max-w-3xl">
               {item.synopsis}
             </p>
+
+            {/* Scene / Chapter Panel Previews (5–6 clickable stills with Lightbox Viewer) */}
+            <ScenePreviewGallery
+              item={item}
+              isMatureContext={Boolean(
+                ageVerified18 &&
+                  (item.isAdult ||
+                    (item.genres || []).some((g) =>
+                      /ecchi|mature|seinen|josei|18\+/i.test(String(g || ''))
+                    ))
+              )}
+              firstChapterId={
+                readable
+                  ? item.chapters?.[0]?.externalChapterId || item.chapters?.[0]?.id
+                  : undefined
+              }
+              firstChapterNumber={readable ? item.chapters?.[0]?.number || 1 : 1}
+              loadingChapters={readable && loadingEpisodes}
+            />
 
             {/* Technical Specs Bar */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-[#0e0b16]/95 border border-[#a855f7]/25 text-xs backdrop-blur-xl">
@@ -812,11 +837,7 @@ export function MediaDetailView({
                   onClick={() => onRead(item, progEntry?.chapterNumber || 1)}
                   className="soraka-btn-primary px-6 py-3.5 text-sm rounded-xl flex items-center gap-2.5 min-h-[48px] shadow-[0_0_24px_rgba(168,85,247,0.4)]"
                 >
-                  {isFreeLocked ? (
-                    <Crown className="w-4 h-4 text-[#f0abfc]" aria-hidden="true" />
-                  ) : (
-                    <BookOpen className="w-4 h-4" aria-hidden="true" />
-                  )}
+                  <BookOpen className="w-4 h-4" aria-hidden="true" />
                   <span>
                     {progEntry?.chapterNumber
                       ? `Resume Chapter ${progEntry.chapterNumber}`
@@ -824,7 +845,7 @@ export function MediaDetailView({
                   </span>
                   {isFreeLocked && (
                     <span className="ml-1 px-1.5 py-0.5 rounded bg-black/35 text-[10px] font-black tracking-wider">
-                      VIP
+                      FREE · 1 AD
                     </span>
                   )}
                 </button>
@@ -834,11 +855,7 @@ export function MediaDetailView({
                   onClick={() => onWatch(item, progEntry?.episodeNumber || 1)}
                   className="soraka-btn-primary px-6 py-3.5 text-sm rounded-xl flex items-center gap-2.5 min-h-[48px] shadow-[0_0_24px_rgba(168,85,247,0.4)]"
                 >
-                  {isFreeLocked ? (
-                    <Crown className="w-4 h-4 text-[#f0abfc]" aria-hidden="true" />
-                  ) : (
-                    <Play className="w-4 h-4 fill-current ml-0.5" aria-hidden="true" />
-                  )}
+                  <Play className="w-4 h-4 fill-current ml-0.5" aria-hidden="true" />
                   <span>
                     {progEntry?.episodeNumber
                       ? `Resume Episode ${progEntry.episodeNumber}`
@@ -846,7 +863,7 @@ export function MediaDetailView({
                   </span>
                   {isFreeLocked && (
                     <span className="ml-1 px-1.5 py-0.5 rounded bg-black/35 text-[10px] font-black tracking-wider">
-                      VIP
+                      FREE · 1 AD
                     </span>
                   )}
                 </button>
@@ -1460,11 +1477,7 @@ export function MediaDetailView({
                           />
                           <div className="absolute inset-0 flex items-center justify-center bg-black/40 group-hover:bg-black/20 transition-colors">
                             <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#d946ef] to-[#7c3aed] text-white flex items-center justify-center shadow-[0_0_16px_rgba(168,85,247,0.65)]">
-                              {isFreeLocked ? (
-                                <Crown className="w-4 h-4" />
-                              ) : (
-                                <Play className="w-4 h-4 fill-current ml-0.5" />
-                              )}
+                              <Play className="w-4 h-4 fill-current ml-0.5" />
                             </div>
                           </div>
                         </div>
@@ -1502,85 +1515,16 @@ export function MediaDetailView({
           </section>
         )}
 
-        {/* TAB 2: Featured Music (OP & ED Themes) */}
+        {/* TAB 2: Featured Music (Playable OP & ED Themes) */}
         {!readable && activeTab === 'music' && (
-          <section className="space-y-6">
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <h2 className="font-display text-2xl font-extrabold text-white">
-                  Featured Music · OP & ED Themes
-                </h2>
-                <p className="text-xs sm:text-sm text-[#9BA1AE] mt-0.5">
-                  Official opening and ending soundtracks indexed for {item.title}.
-                </p>
-              </div>
-              {loadingMusic && (
-                <span className="text-xs text-[#c084fc] animate-pulse">Loading soundtrack list...</span>
-              )}
-            </div>
-
-            {!musicThemes || (musicThemes.openings.length === 0 && musicThemes.endings.length === 0) ? (
-              <div className="bg-[#0e0b16] border border-[#a855f7]/20 rounded-2xl p-8 text-center text-sm text-[#9BA1AE]">
-                {loadingMusic
-                  ? 'Fetching opening and ending soundtracks...'
-                  : 'No opening or ending tracks indexed for this title yet.'}
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                <div className="bg-[#0e0b16] border border-[#a855f7]/30 rounded-2xl p-5 space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[#f0abfc]">
-                    <Disc3 className="w-4 h-4 text-[#d946ef]" />
-                    <span>Opening Themes ({musicThemes.openings.length})</span>
-                  </div>
-                  {musicThemes.openings.length === 0 ? (
-                    <p className="text-xs text-[#9BA1AE]">No opening tracks listed.</p>
-                  ) : (
-                    <div className="space-y-2.5">
-                      {musicThemes.openings.map((track, idx) => (
-                        <div
-                          key={idx}
-                          className="flex items-center gap-3 p-3 rounded-xl bg-[#151024] border border-white/[0.07]"
-                        >
-                          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#d946ef] to-[#7c3aed] text-white font-mono-nums text-xs font-black flex items-center justify-center shrink-0">
-                            OP{idx + 1}
-                          </div>
-                          <p className="text-xs sm:text-sm text-white font-medium leading-snug">
-                            {track}
-                          </p>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <div className="bg-[#0e0b16] border border-[#a855f7]/30 rounded-2xl p-5 space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[#c084fc]">
-                    <Music className="w-4 h-4 text-[#a855f7]" />
-                    <span>Ending Themes ({musicThemes.endings.length})</span>
-                  </div>
-                  {musicThemes.endings.length === 0 ? (
-                    <p className="text-xs text-[#9BA1AE]">No ending tracks listed.</p>
-                  ) : (
-                    <div className="space-y-2.5">
-                      {musicThemes.endings.map((track, idx) => (
-                        <div
-                          key={idx}
-                          className="flex items-center gap-3 p-3 rounded-xl bg-[#151024] border border-white/[0.07]"
-                        >
-                          <div className="w-9 h-9 rounded-xl bg-[#1f1636] border border-[#a855f7]/45 text-[#e9d5ff] font-mono-nums text-xs font-black flex items-center justify-center shrink-0">
-                            ED{idx + 1}
-                          </div>
-                          <p className="text-xs sm:text-sm text-white font-medium leading-snug">
-                            {track}
-                          </p>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-          </section>
+          <FeaturedMusicPlayer
+            animeTitle={item.title}
+            openings={musicThemes?.openings || []}
+            endings={musicThemes?.endings || []}
+            initialTracks={musicThemes?.tracks}
+            loading={loadingMusic}
+            coverFallbackUrl={item.coverUrl}
+          />
         )}
 
         {/* TAB 3: Similar Titles */}

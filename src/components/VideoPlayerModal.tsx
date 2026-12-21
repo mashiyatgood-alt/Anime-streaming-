@@ -10,6 +10,7 @@ import {
   Crown,
   DownloadCloud,
   FastForward,
+  Headphones,
   Lock,
   Maximize,
   Minimize,
@@ -21,8 +22,10 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useI18n } from '../context/I18nContext';
 import { usePlatform } from '../context/PlatformContext';
 import { isEpisodeAllowed, isOfflineAllowed, isResolutionAllowed } from '../data/subscriptions';
+import { makeEpisodeAdKey } from '../utils/adGate';
 import type {
   Episode,
   MediaItem,
@@ -30,8 +33,10 @@ import type {
   VideoResolution,
 } from '../types/media';
 import {
+  buildExcludeProviderParam,
   buildFullEpisodeSequence,
   buildYoutubeEmbedUrl,
+  collectUntriedMirrors,
   findMirrorForResolution,
   getAnimeSagaGroups,
   resolveMediaEpisodes,
@@ -42,7 +47,6 @@ import {
   type EpisodeSkipTimes,
 } from '../utils/aniSkip';
 import {
-  cancelOfflineEpisodeDownload,
   getOfflineEpisode,
   makeOfflineEpisodeKey,
   readCachedOfflineVideoAsset,
@@ -50,23 +54,60 @@ import {
 } from '../utils/offlineVault';
 import { calculateVideoProgressPercent, formatDuration } from '../utils/progress';
 import { isFrameBlockedStreamUrl, isSafeEmbedUrl } from '../utils/sankaMapper';
+import {
+  evaluatePlaybackStallRecovery,
+  normalizeProgressAdvance,
+} from '../utils/streamFailover';
 import { shouldApplyRemoteSeek } from '../utils/watchParty';
 import {
+  diagnoseSubtitleSync,
   findActiveSubtitleCues,
   getCachedSubtitleCues,
   loadSubtitlePrefs,
+  loadSubtitleSyncSetting,
   normalizeSubtitleLanguage,
   parseSeasonAndEpisode,
+  sanitizeSubtitleCues,
   saveCachedSubtitleCues,
   saveSubtitlePrefs,
+  saveSubtitleSyncSetting,
   serializeCuesToVtt,
   type OnlineSubtitleTrack,
   type SubtitleCue,
   type SubtitleStylePrefs,
 } from '../utils/subtitleEngine';
+import {
+  LiveDubAudioPlayer,
+  ORIGINAL_AUDIO_TRACK,
+  buildAvailableAudioTracks,
+  computeDuckedVideoVolume,
+  getOrderedSubtitleCandidates,
+  loadAudioMixerPrefs,
+  makeLiveDubAudioTrack,
+  saveAudioMixerPrefs,
+  type AudioMixerPrefs,
+  type AudioTrackOption,
+  type HlsNativeAudioTrackInfo,
+} from '../utils/audioTrackEngine';
+import { isAdultMediaItem } from '../utils/ageVerification';
+import {
+  formatClipTimestamp,
+  isLikelyHardsubSource,
+  loadAllMomentClips,
+  loadHardsubMaskPref,
+  loadMediaMomentClips,
+  persistMomentClips,
+  removeMomentClip,
+  saveHardsubMaskPref,
+  sortMomentClips,
+  upsertMomentClip,
+  type MomentClip,
+} from '../utils/playerEnhancements';
 import { findTranslateLanguage } from '../utils/translateLanguages';
+import { AudioTrackDrawer } from './AudioTrackDrawer';
 import { AuthGateModal } from './AuthGateModal';
 import { MediaPoster } from './MediaPoster';
+import { MomentClipsDrawer } from './MomentClipsDrawer';
 import { SmartDropdown } from './SmartDropdown';
 import { SorakaVideoOverlayControls } from './SorakaVideoOverlayControls';
 import { SubtitleDrawer, type AvailableSubtitleLang } from './SubtitleDrawer';
@@ -111,14 +152,23 @@ export function VideoPlayerModal({
   autoCreateWatchParty = false,
   onClose,
 }: VideoPlayerModalProps) {
+  const { locale: uiLanguage } = useI18n();
   const {
     user,
+    isSuperAdmin,
+    ageVerified18,
     profile,
     progress,
     subscription,
+    adConfig,
+    isAdFreeUser,
+    isContentAdUnlocked,
+    rewardedAdState,
+    requestAdUnlock,
     openPricingModal,
     openCastModal,
     activeCastCode,
+    activePairedCast,
     saveProgressBookmark,
     offlineEpisodes,
     offlineEpisodeProgress,
@@ -127,6 +177,7 @@ export function VideoPlayerModal({
     activeWatchPartyCode,
     setActiveWatchPartyCode,
   } = usePlatform();
+  const autoTriggeredAdKeyRef = useRef<string>('');
 
   const [resolvedEpisodes, setResolvedEpisodes] = useState<Episode[]>(() => {
     const raw = resolveMediaEpisodes(item);
@@ -159,16 +210,24 @@ export function VideoPlayerModal({
     let active = true;
     setResolvingSeries(true);
 
+    const wantsUncensored =
+      Boolean(ageVerified18) ||
+      Boolean(isAdultMediaItem(item)) ||
+      (item.genres || []).some((g) => /ecchi|hentai|erotica|adult|18\+|uncensored/i.test(String(g || '')));
+
+    const resolveParams = new URLSearchParams({
+      title: item.title,
+      nativeTitle: item.nativeTitle || '',
+      aliases: (item.aliases || []).join('|'),
+      mediaType: item.mediaType,
+    });
+    if (wantsUncensored) resolveParams.set('includeAdult', '1');
+
     const url = item.sankaAnimeId
       ? `/api/sanka/anime/${encodeURIComponent(item.sankaAnimeId)}?provider=${encodeURIComponent(
           item.sankaProvider || ''
         )}&id=${encodeURIComponent(item.id)}`
-      : `/api/resolve-anime?${new URLSearchParams({
-          title: item.title,
-          nativeTitle: item.nativeTitle || '',
-          aliases: (item.aliases || []).join('|'),
-          mediaType: item.mediaType,
-        }).toString()}`;
+      : `/api/resolve-anime?${resolveParams.toString()}`;
 
     fetch(url)
       .then((r) => (r.ok ? r.json() : null))
@@ -285,6 +344,7 @@ export function VideoPlayerModal({
   const [controlFeedback, setControlFeedback] = useState<string | null>(null);
   const [autoNextEnabled, setAutoNextEnabled] = useState<boolean>(true);
   const [upNextCountdown, setUpNextCountdown] = useState<number | null>(null);
+  const [nearEndDismissedForEp, setNearEndDismissedForEp] = useState<number | null>(null);
   const [partyOpen, setPartyOpen] = useState<boolean>(
     Boolean(initialWatchPartyCode || activeWatchPartyCode || autoOpenWatchParty || autoCreateWatchParty)
   );
@@ -296,7 +356,9 @@ export function VideoPlayerModal({
   // Online Human-Made Subtitles (CC) state
   const [subDrawerOpen, setSubDrawerOpen] = useState<boolean>(false);
   const [subPrefs, setSubPrefs] = useState<SubtitleStylePrefs>(() => loadSubtitlePrefs());
-  const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(true);
+  const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(
+    () => loadSubtitlePrefs().preferredLang !== 'off'
+  );
   const [subTracks, setSubTracks] = useState<OnlineSubtitleTrack[]>([]);
   const [subLanguages, setSubLanguages] = useState<AvailableSubtitleLang[]>([]);
   const [subResolvedTitle, setSubResolvedTitle] = useState<string>(item.title);
@@ -306,9 +368,15 @@ export function VideoPlayerModal({
   const [activeSubCues, setActiveSubCues] = useState<SubtitleCue[]>([]);
   const [loadingSubTrackId, setLoadingSubTrackId] = useState<string | null>(null);
   const [translatingSubLang, setTranslatingSubLang] = useState<string | null>(null);
-  const [subOffsetSec, setSubOffsetSec] = useState<number>(0);
+  const [subOffsetSec, setSubOffsetSec] = useState<number>(
+    () => loadSubtitleSyncSetting(item.id).offsetSec
+  );
+  const [subSpeedFactor, setSubSpeedFactor] = useState<number>(
+    () => loadSubtitleSyncSetting(item.id).speedFactor
+  );
   const [subClockSec, setSubClockSec] = useState<number>(0);
-  const [iframeSubRunning, setIframeSubRunning] = useState<boolean>(true);
+  const [iframeSubRunning, setIframeSubRunning] = useState<boolean>(false);
+  const iframeLastTickMsRef = useRef<number>(0);
   const [videoDuration, setVideoDuration] = useState<number>(0);
   const [bufferedEnd, setBufferedEnd] = useState<number>(0);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState<boolean>(false);
@@ -316,23 +384,89 @@ export function VideoPlayerModal({
   const [customHudVisible, setCustomHudVisible] = useState<boolean>(true);
   const [episodeSkipTimes, setEpisodeSkipTimes] = useState<EpisodeSkipTimes>(EMPTY_SKIP_TIMES);
 
+  // Independent Multi-Language Audio Track & Live Synced Dubbing state
+  const [audioDrawerOpen, setAudioDrawerOpen] = useState<boolean>(false);
+  const [momentsDrawerOpen, setMomentsDrawerOpen] = useState<boolean>(false);
+  const [momentClips, setMomentClips] = useState<MomentClip[]>(() =>
+    loadMediaMomentClips(item.id)
+  );
+  const [hardsubMaskEnabled, setHardsubMaskEnabled] = useState<boolean>(() => {
+    const saved = loadHardsubMaskPref();
+    return saved !== null ? saved : false;
+  });
+  const [audioMixerPrefs, setAudioMixerPrefs] = useState<AudioMixerPrefs>(() => loadAudioMixerPrefs());
+  const [hlsAudioTracks, setHlsAudioTracks] = useState<HlsNativeAudioTrackInfo[]>([]);
+  const [externalDubTracks, setExternalDubTracks] = useState<AudioTrackOption[]>([]);
+  const [activeAudioTrack, setActiveAudioTrack] = useState<AudioTrackOption>(ORIGINAL_AUDIO_TRACK);
+  const [preparingAudioTrackId, setPreparingAudioTrackId] = useState<string | null>(null);
+  const [audioTrackError, setAudioTrackError] = useState<string | null>(null);
+  const [audioDubCues, setAudioDubCues] = useState<SubtitleCue[]>([]);
+  const [isDubSpeaking, setIsDubSpeaking] = useState<boolean>(false);
+
   const originalSubTrackRef = useRef<OnlineSubtitleTrack | null>(null);
   const originalSubCuesRef = useRef<SubtitleCue[]>([]);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const failedUrlsRef = useRef<Set<string>>(new Set());
   const failedServerIdsRef = useRef<Set<string>>(new Set());
+  const failedProvidersRef = useRef<Set<string>>(new Set());
+  const mirrorProviderRef = useRef<SankaProvider>(item.sankaProvider || 'otakudesu');
   const failoverInFlightRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
   const remoteSyncGuardUntilRef = useRef<number>(0);
   const youtubeIframeRef = useRef<HTMLIFrameElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const bufferingTimerRef = useRef<number>(0);
+  const stallSinceMsRef = useRef<number>(0);
+  const stallRecoveryCountRef = useRef<number>(0);
+  const lastUiTimeUpdateMsRef = useRef<number>(0);
+  const lastSubClockUpdateMsRef = useRef<number>(0);
+  const lastPlayingTimeRef = useRef<number>(-1);
   const timeRef = useRef(currentTime);
   timeRef.current = currentTime;
   const subPrefsRef = useRef(subPrefs);
   subPrefsRef.current = subPrefs;
   const subtitlesEnabledRef = useRef(subtitlesEnabled);
   subtitlesEnabledRef.current = subtitlesEnabled;
+  const uiLanguageRef = useRef(uiLanguage);
+  uiLanguageRef.current = uiLanguage;
   const subSearchSeqRef = useRef(0);
+  const audioPrepSeqRef = useRef(0);
+  const dubPlayerRef = useRef<LiveDubAudioPlayer | null>(null);
+  const lastSpokenCueKeyRef = useRef<string>('');
+  const userBaseVolumeRef = useRef<number>(1);
+  const isApplyingDuckRef = useRef<boolean>(false);
+  const subTracksRef = useRef<OnlineSubtitleTrack[]>(subTracks);
+  subTracksRef.current = subTracks;
+  const activeSubTrackRef = useRef<OnlineSubtitleTrack | null>(activeSubTrack);
+  activeSubTrackRef.current = activeSubTrack;
+  const activeSubCuesRef = useRef<SubtitleCue[]>(activeSubCues);
+  activeSubCuesRef.current = activeSubCues;
+  const audioMixerPrefsRef = useRef<AudioMixerPrefs>(audioMixerPrefs);
+  audioMixerPrefsRef.current = audioMixerPrefs;
+  const activeAudioTrackRef = useRef<AudioTrackOption>(activeAudioTrack);
+  activeAudioTrackRef.current = activeAudioTrack;
+  const subClockSecRef = useRef<number>(subClockSec);
+  subClockSecRef.current = subClockSec;
+  const sankaQualitiesRef = useRef(sankaQualities);
+  sankaQualitiesRef.current = sankaQualities;
+
+  // Lock background page scroll while video player modal is open
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, []);
+
+  // Cleanup live dub player on unmount
+  useEffect(() => {
+    return () => {
+      dubPlayerRef.current?.dispose();
+      dubPlayerRef.current = null;
+    };
+  }, []);
 
   const flashControlFeedback = useCallback((msg: string) => {
     setControlFeedback(msg);
@@ -347,6 +481,26 @@ export function VideoPlayerModal({
   );
 
   const isDirectVideoStream = Boolean(sankaStreamUrl) && streamKind === 'video';
+  const isDirectVideoStreamRef = useRef(isDirectVideoStream);
+  isDirectVideoStreamRef.current = isDirectVideoStream;
+
+  const availableAudioTracks = useMemo(
+    () =>
+      buildAvailableAudioTracks({
+        hlsAudioTracks,
+        qualities: sankaQualities,
+        externalDubTracks,
+        originLabel:
+          item.origin === 'Japanese'
+            ? 'Japanese'
+            : item.origin === 'Korean'
+              ? 'Korean'
+              : item.origin === 'Chinese'
+                ? 'Mandarin'
+                : 'Default',
+      }),
+    [hlsAudioTracks, sankaQualities, externalDubTracks, item.origin]
+  );
 
   const handleUpdateSubPrefs = useCallback((patch: Partial<SubtitleStylePrefs>) => {
     setSubPrefs((prev) => {
@@ -356,46 +510,91 @@ export function VideoPlayerModal({
     });
   }, []);
 
+  const handleUpdateAudioMixerPrefs = useCallback((patch: Partial<AudioMixerPrefs>) => {
+    setAudioMixerPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveAudioMixerPrefs(next);
+      return next;
+    });
+  }, []);
+
+  const handleSubOffsetChange = useCallback(
+    (nextOffset: number) => {
+      const clamped = Math.max(-180, Math.min(180, Math.round(nextOffset * 10) / 10));
+      setSubOffsetSec(clamped);
+      saveSubtitleSyncSetting(item.id, clamped, subSpeedFactor);
+    },
+    [item.id, subSpeedFactor]
+  );
+
+  const handleSubSpeedFactorChange = useCallback(
+    (nextSpeed: number) => {
+      const safe = Number.isFinite(nextSpeed) && nextSpeed > 0.5 && nextSpeed < 2.0 ? nextSpeed : 1.0;
+      setSubSpeedFactor(safe);
+      saveSubtitleSyncSetting(item.id, subOffsetSec, safe);
+    },
+    [item.id, subOffsetSec]
+  );
+
+  const fetchCuesForTrack = useCallback(async (track: OnlineSubtitleTrack): Promise<SubtitleCue[]> => {
+    const cached = getCachedSubtitleCues(track.url);
+    if (cached && cached.length > 0) return sanitizeSubtitleCues(cached);
+    const res = await fetch(`/api/subtitles/fetch?soft=1&url=${encodeURIComponent(track.url)}`);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || data?.ok === false || !Array.isArray(data?.cues) || data.cues.length === 0) {
+      throw new Error(data?.error || 'Could not load subtitle file from source');
+    }
+    const cues = sanitizeSubtitleCues(data.cues as SubtitleCue[]);
+    if (cues.length === 0) {
+      throw new Error('Subtitle file contained no readable dialogue cues');
+    }
+    saveCachedSubtitleCues(track.url, cues);
+    return cues;
+  }, []);
+
   const handleSelectSubtitleTrack = useCallback(
-    async (track: OnlineSubtitleTrack, options?: { silent?: boolean }) => {
+    async (
+      track: OnlineSubtitleTrack,
+      options?: { silent?: boolean; persistPreference?: boolean }
+    ): Promise<SubtitleCue[] | null> => {
       setLoadingSubTrackId(track.id);
       setSubSearchError(null);
       try {
-        let cues = getCachedSubtitleCues(track.url);
-        if (!cues) {
-          const res = await fetch(
-            `/api/subtitles/fetch?url=${encodeURIComponent(track.url)}`
-          );
-          const data = await res.json().catch(() => null);
-          if (!res.ok || !Array.isArray(data?.cues) || data.cues.length === 0) {
-            throw new Error(data?.error || 'Could not load subtitle file from source');
-          }
-          cues = data.cues as SubtitleCue[];
-          saveCachedSubtitleCues(track.url, cues);
-        }
+        const cues = await fetchCuesForTrack(track);
 
         originalSubTrackRef.current = track;
         originalSubCuesRef.current = cues;
         setActiveSubTrack(track);
         setActiveSubCues(cues);
         setSubtitlesEnabled(true);
-        setSubOffsetSec(0);
-        handleUpdateSubPrefs({ preferredLang: track.languageCode });
-        if (!isDirectVideoStream) {
-          setIframeSubRunning(true);
+        // Preserve user's saved per-series offset/speed when switching automatically; only reset on explicit manual track switch
+        if (options?.persistPreference !== false) {
+          setSubOffsetSec(0);
+          setSubSpeedFactor(1.0);
+          saveSubtitleSyncSetting(item.id, 0, 1.0);
+        }
+        if (videoRef.current) {
+          setSubClockSec(videoRef.current.currentTime);
+        }
+        if (options?.persistPreference !== false) {
+          handleUpdateSubPrefs({ preferredLang: track.languageCode });
         }
         if (!options?.silent) {
           flashControlFeedback(`Subtitles Loaded: ${track.languageNative}`);
         }
+        return cues;
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : 'Failed to download selected subtitle track.';
-        setSubSearchError(msg);
+        if (!options?.silent) {
+          setSubSearchError(msg);
+        }
+        return null;
       } finally {
         setLoadingSubTrackId(null);
       }
     },
-    [flashControlFeedback, handleUpdateSubPrefs, isDirectVideoStream]
+    [fetchCuesForTrack, flashControlFeedback, handleUpdateSubPrefs, item.id]
   );
 
   const runOnlineSubtitleSearch = useCallback(
@@ -404,11 +603,15 @@ export function VideoPlayerModal({
       season: number,
       episode: number,
       options?: { autoPickPreferred?: boolean }
-    ) => {
+    ): Promise<OnlineSubtitleTrack[]> => {
       const reqSeq = ++subSearchSeqRef.current;
       setSubSearching(true);
       setSubSearchError(null);
       try {
+        const aliasList = [item.nativeTitle || '', ...(item.aliases || [])]
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 5);
         const params = new URLSearchParams({
           title: item.title,
           q: query,
@@ -416,9 +619,12 @@ export function VideoPlayerModal({
           episode: String(episode),
           mediaType: item.mediaType,
         });
+        if (aliasList.length > 0) {
+          params.set('aliases', aliasList.join('|'));
+        }
         const res = await fetch(`/api/subtitles/search?${params.toString()}`);
         const data = await res.json().catch(() => null);
-        if (reqSeq !== subSearchSeqRef.current) return;
+        if (reqSeq !== subSearchSeqRef.current) return [];
         if (!res.ok || !data) {
           throw new Error(data?.error || 'Online subtitle search temporarily unavailable.');
         }
@@ -434,42 +640,139 @@ export function VideoPlayerModal({
             : query
         );
 
-        const prefLang = subPrefsRef.current.preferredLang;
         if (
           options?.autoPickPreferred &&
           subtitlesEnabledRef.current &&
-          prefLang &&
           nextTracks.length > 0
         ) {
-          const match = nextTracks.find((t) => t.languageCode === prefLang);
-          if (match) {
-            void handleSelectSubtitleTrack(match, { silent: true });
+          const prefLang = subPrefsRef.current.preferredLang;
+          const orderedCandidates = getOrderedSubtitleCandidates(
+            nextTracks,
+            prefLang,
+            uiLanguageRef.current === 'bn' ? 'bn' : 'en'
+          );
+          let loadedTrack: OnlineSubtitleTrack | null = null;
+          let loadedCues: SubtitleCue[] | null = null;
+          let sparseFallback: { track: OnlineSubtitleTrack; cues: SubtitleCue[] } | null = null;
+          for (const candidate of orderedCandidates.slice(0, 6)) {
+            if (reqSeq !== subSearchSeqRef.current) return nextTracks;
+            const cues = await fetchCuesForTrack(candidate).catch(() => null);
+            if (!cues || cues.length === 0) continue;
+            // Skip tiny signs-only/forced subtitle tracks (< 25 lines) if another full dialogue track exists!
+            if (cues.length < 25) {
+              if (!sparseFallback) sparseFallback = { track: candidate, cues };
+              continue;
+            }
+            loadedTrack = candidate;
+            loadedCues = cues;
+            break;
+          }
+          if (!loadedTrack && sparseFallback) {
+            loadedTrack = sparseFallback.track;
+            loadedCues = sparseFallback.cues;
+          }
+          if (reqSeq === subSearchSeqRef.current && loadedTrack && loadedCues) {
+            originalSubTrackRef.current = loadedTrack;
+            originalSubCuesRef.current = loadedCues;
+            setActiveSubTrack(loadedTrack);
+            setActiveSubCues(loadedCues);
+            setSubtitlesEnabled(true);
+            if (videoRef.current) {
+              setSubClockSec(videoRef.current.currentTime);
+            }
+          }
+
+          // If user explicitly saved a preferred language (e.g. 'bn' or 'hi') that wasn't available natively,
+          // seamlessly auto-translate the loaded track in the background so subtitles appear in their language!
+          if (
+            reqSeq === subSearchSeqRef.current &&
+            loadedTrack &&
+            loadedCues &&
+            prefLang &&
+            prefLang !== 'off' &&
+            loadedTrack.languageCode.toLowerCase() !== prefLang.toLowerCase()
+          ) {
+            try {
+              const langOpt = findTranslateLanguage(prefLang);
+              setTranslatingSubLang(langOpt.code);
+              const trRes = await fetch('/api/subtitles/translate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  cues: loadedCues,
+                  targetLang: langOpt.code,
+                  sourceLang: 'auto',
+                }),
+              });
+              const trData = await trRes.json().catch(() => null);
+              if (
+                reqSeq === subSearchSeqRef.current &&
+                trRes.ok &&
+                Array.isArray(trData?.cues) &&
+                trData.cues.length > 0
+              ) {
+                const meta = normalizeSubtitleLanguage(langOpt.code);
+                setActiveSubCues(trData.cues as SubtitleCue[]);
+                setActiveSubTrack({
+                  ...loadedTrack,
+                  id: `${loadedTrack.id}-tr-${langOpt.code}`,
+                  languageCode: langOpt.code,
+                  languageLabel: langOpt.name || meta.label,
+                  languageNative: langOpt.nativeName || meta.native,
+                  isTranslated: true,
+                });
+              }
+            } catch {
+              // Keep loaded English/fallback cues cleanly
+            } finally {
+              if (reqSeq === subSearchSeqRef.current) {
+                setTranslatingSubLang(null);
+              }
+            }
           }
         }
+        return nextTracks;
       } catch (err) {
-        if (reqSeq !== subSearchSeqRef.current) return;
+        if (reqSeq !== subSearchSeqRef.current) return [];
         setSubTracks([]);
         setSubLanguages([]);
         setSubSearchError(
           err instanceof Error ? err.message : 'Could not search online subtitles.'
         );
+        return [];
       } finally {
         if (reqSeq === subSearchSeqRef.current) {
           setSubSearching(false);
         }
       }
     },
-    [handleSelectSubtitleTrack, item.mediaType, item.title]
+    [fetchCuesForTrack, item.aliases, item.mediaType, item.nativeTitle, item.title]
   );
 
-  // Auto-search online community subtitles whenever series or episode changes
+  const runOnlineSubtitleSearchRef = useRef(runOnlineSubtitleSearch);
+  runOnlineSubtitleSearchRef.current = runOnlineSubtitleSearch;
+
+  // Auto-search online community subtitles ONLY when series or episode changes
+  // (never wipes loaded subtitles when direct video stream resolves or server mirror switches!)
   useEffect(() => {
     setActiveSubTrack(null);
     setActiveSubCues([]);
-    setSubOffsetSec(0);
+    originalSubTrackRef.current = null;
+    originalSubCuesRef.current = [];
+    const savedSync = loadSubtitleSyncSetting(item.id);
+    setSubOffsetSec(savedSync.offsetSec);
+    setSubSpeedFactor(savedSync.speedFactor);
     setSubClockSec(0);
+    setIframeSubRunning(false);
     setSubResolvedTitle(parsedSubQuery.baseTitle);
-    void runOnlineSubtitleSearch(
+    // Reset audio dub cues on episode change; restore Original unless user auto-restores preferred audio below
+    dubPlayerRef.current?.stop();
+    lastSpokenCueKeyRef.current = '';
+    setAudioDubCues([]);
+    setAudioTrackError(null);
+    setActiveAudioTrack(ORIGINAL_AUDIO_TRACK);
+
+    void runOnlineSubtitleSearchRef.current(
       parsedSubQuery.baseTitle,
       parsedSubQuery.season,
       parsedSubQuery.episode,
@@ -480,37 +783,166 @@ export function VideoPlayerModal({
     parsedSubQuery.baseTitle,
     parsedSubQuery.episode,
     parsedSubQuery.season,
-    runOnlineSubtitleSearch,
   ]);
 
-  // High-precision subtitle playback clock (120ms polling on direct <video>, 200ms smooth timer on iframe)
+  // High-precision playback clock for BOTH Subtitles (CC) and Live Synced Audio Dubbing
+  const epAdKeyForAudio = makeEpisodeAdKey(item.id, currentEpisode?.number || 1);
+  const canPlayEpisodeMedia =
+    Boolean(user) &&
+    !rewardedAdState.isOpen &&
+    (isEpisodeAllowed(subscription.tier, currentEpisode?.number || 1, isSuperAdmin ? user?.email : null) ||
+      isAdFreeUser ||
+      !adConfig.enabled ||
+      isContentAdUnlocked(epAdKeyForAudio)) &&
+    Boolean(sankaStreamUrl || fallbackYoutubeId);
+
+  const needsLiveTimelineClock =
+    canPlayEpisodeMedia &&
+    ((subtitlesEnabled && activeSubCues.length > 0) ||
+      (activeAudioTrack.source === 'live-dub' && audioDubCues.length > 0));
+
   useEffect(() => {
-    if (!subtitlesEnabled || activeSubCues.length === 0) return;
+    if (!needsLiveTimelineClock) return;
     if (isDirectVideoStream) {
+      const syncFromVideo = () => {
+        const v = videoRef.current;
+        if (!v) return;
+        setSubClockSec(v.currentTime);
+      };
+      syncFromVideo();
       const timer = window.setInterval(() => {
-        if (videoRef.current) {
-          setSubClockSec(videoRef.current.currentTime);
+        const v = videoRef.current;
+        if (v && !v.paused && !v.seeking && v.readyState >= 2) {
+          setSubClockSec(v.currentTime);
         }
-      }, 120);
+      }, 80);
       return () => window.clearInterval(timer);
     }
 
     if (!iframeSubRunning) return;
+    iframeLastTickMsRef.current = Date.now();
     const timer = window.setInterval(() => {
+      const now = Date.now();
+      const deltaSec = Math.min(1.0, Math.max(0, (now - iframeLastTickMsRef.current) / 1000));
+      iframeLastTickMsRef.current = now;
       setSubClockSec((prev) => {
-        const next = prev + 0.2 * playbackRate;
+        const next = prev + deltaSec * playbackRate;
         const maxDur = currentEpisode?.durationSeconds || 1500;
         return next >= maxDur ? maxDur : next;
       });
-    }, 200);
+    }, 100);
     return () => window.clearInterval(timer);
   }, [
-    activeSubCues.length,
+    needsLiveTimelineClock,
     currentEpisode?.durationSeconds,
     iframeSubRunning,
     isDirectVideoStream,
     playbackRate,
-    subtitlesEnabled,
+  ]);
+
+  // Track user's base <video> volume & apply smooth Smart BGM Auto-Ducking when Live Dub is speaking
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const onVolChange = () => {
+      if (isApplyingDuckRef.current) return;
+      if (!v.muted && v.volume > 0) {
+        userBaseVolumeRef.current = v.volume;
+      }
+    };
+    if (!v.muted && v.volume > 0) {
+      userBaseVolumeRef.current = v.volume;
+    }
+    v.addEventListener('volumechange', onVolChange);
+    return () => v.removeEventListener('volumechange', onVolChange);
+  }, [sankaStreamUrl, streamKind]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || v.muted) return;
+    const shouldDuck = activeAudioTrack.source === 'live-dub' && isDubSpeaking;
+    const targetVol = computeDuckedVideoVolume(
+      userBaseVolumeRef.current,
+      shouldDuck,
+      audioMixerPrefs.autoDuck,
+      audioMixerPrefs.originalDuckLevel
+    );
+    if (Math.abs(v.volume - targetVol) > 0.01) {
+      isApplyingDuckRef.current = true;
+      v.volume = targetVol;
+      window.setTimeout(() => {
+        isApplyingDuckRef.current = false;
+      }, 60);
+    }
+  }, [
+    activeAudioTrack.source,
+    isDubSpeaking,
+    audioMixerPrefs.autoDuck,
+    audioMixerPrefs.originalDuckLevel,
+  ]);
+
+  // Keep LiveDubAudioPlayer volume & rate synced with mixer preferences
+  useEffect(() => {
+    if (!dubPlayerRef.current) return;
+    dubPlayerRef.current.setVolume(audioMixerPrefs.dubVolume);
+    dubPlayerRef.current.setPlaybackRate(playbackRate * audioMixerPrefs.voiceSpeedBoost);
+  }, [audioMixerPrefs.dubVolume, audioMixerPrefs.voiceSpeedBoost, playbackRate]);
+
+  // Stop live dub audio immediately when video pauses, ad opens, or switches away from live-dub
+  useEffect(() => {
+    if (!canPlayEpisodeMedia || !isPlaying || activeAudioTrack.source !== 'live-dub') {
+      dubPlayerRef.current?.stop();
+    }
+  }, [canPlayEpisodeMedia, isPlaying, activeAudioTrack.source]);
+
+  // Synchronize Live Dub speech cues with current video timestamp (runs 100% independently of CC subtitles!)
+  useEffect(() => {
+    if (
+      !canPlayEpisodeMedia ||
+      activeAudioTrack.source !== 'live-dub' ||
+      audioDubCues.length === 0 ||
+      !isPlaying ||
+      (isDirectVideoStream && videoRef.current?.paused)
+    ) {
+      return;
+    }
+    const lookupTime = isDirectVideoStream
+      ? videoRef.current?.currentTime ?? subClockSec
+      : subClockSec;
+    const activeDubLines = findActiveSubtitleCues(audioDubCues, lookupTime, subOffsetSec, subSpeedFactor);
+    if (activeDubLines.length === 0) return;
+
+    const first = activeDubLines[0];
+    const combinedText = activeDubLines.map((c) => c.text).join(' ');
+    const cueKey = `${activeAudioTrack.languageCode}::${first.start.toFixed(2)}::${combinedText}`;
+    if (lastSpokenCueKeyRef.current === cueKey) return;
+
+    lastSpokenCueKeyRef.current = cueKey;
+    if (!dubPlayerRef.current) {
+      dubPlayerRef.current = new LiveDubAudioPlayer({
+        onSpeakingChange: (speaking) => setIsDubSpeaking(speaking),
+      });
+    }
+    const cueWindowSec = Math.max(0.6, first.end - first.start);
+    void dubPlayerRef.current.speakCue(combinedText, activeAudioTrack.languageCode, {
+      volume: audioMixerPrefs.dubVolume,
+      playbackRate: playbackRate * audioMixerPrefs.voiceSpeedBoost,
+      cueDurationSec: cueWindowSec,
+    });
+    dubPlayerRef.current.prefetchUpcoming(audioDubCues, lookupTime, activeAudioTrack.languageCode, 5);
+  }, [
+    canPlayEpisodeMedia,
+    activeAudioTrack.languageCode,
+    activeAudioTrack.source,
+    audioDubCues,
+    audioMixerPrefs.dubVolume,
+    audioMixerPrefs.voiceSpeedBoost,
+    isDirectVideoStream,
+    isPlaying,
+    playbackRate,
+    subClockSec,
+    subOffsetSec,
+    subSpeedFactor,
   ]);
 
   const isStageFullscreen = isNativeFullscreen || pseudoFullscreen;
@@ -605,6 +1037,8 @@ export function VideoPlayerModal({
     timeRef.current = clamped;
     setCurrentTime(clamped);
     setSubClockSec(clamped);
+    dubPlayerRef.current?.stop();
+    lastSpokenCueKeyRef.current = '';
     if (Date.now() > remoteSyncGuardUntilRef.current) {
       setPlaybackSignal((prev) => ({ seq: prev.seq + 1, kind: 'seek' }));
     }
@@ -702,8 +1136,25 @@ export function VideoPlayerModal({
     const lookupTime = isDirectVideoStream
       ? videoRef.current?.currentTime ?? subClockSec
       : subClockSec;
-    return findActiveSubtitleCues(activeSubCues, lookupTime, subOffsetSec);
-  }, [activeSubCues, isDirectVideoStream, subClockSec, subOffsetSec, subtitlesEnabled]);
+    return findActiveSubtitleCues(activeSubCues, lookupTime, subOffsetSec, subSpeedFactor, 2);
+  }, [activeSubCues, isDirectVideoStream, subClockSec, subOffsetSec, subSpeedFactor, subtitlesEnabled]);
+
+  const subtitleSyncDiagnostic = useMemo(() => {
+    if (!activeSubCues.length || !isDirectVideoStream) return null;
+    const dur = videoDuration > 60 ? videoDuration : currentEpisode?.durationSeconds || 0;
+    return diagnoseSubtitleSync(activeSubCues, dur);
+  }, [activeSubCues, currentEpisode?.durationSeconds, isDirectVideoStream, videoDuration]);
+
+  const handleTryNextSubtitleTrack = useCallback(() => {
+    if (subTracks.length <= 1) return;
+    const currentIdx = activeSubTrack
+      ? subTracks.findIndex((t) => t.id === activeSubTrack.id)
+      : -1;
+    const nextTrack = subTracks[(currentIdx + 1) % subTracks.length];
+    if (nextTrack) {
+      void handleSelectSubtitleTrack(nextTrack, { persistPreference: false });
+    }
+  }, [activeSubTrack, handleSelectSubtitleTrack, subTracks]);
 
   // Native WebVTT <track> fallback: stays 'hidden' during normal & stageRef fullscreen (zero double subs)
   // and switches to 'showing' automatically if iOS/Android WebView ever forces native <video> fullscreen.
@@ -715,7 +1166,7 @@ export function VideoPlayerModal({
       setNativeVttBlobUrl('');
       return;
     }
-    const vttText = serializeCuesToVtt(activeSubCues, subOffsetSec);
+    const vttText = serializeCuesToVtt(activeSubCues, subOffsetSec, subSpeedFactor);
     if (!vttText) {
       setNativeVttBlobUrl('');
       return;
@@ -726,7 +1177,7 @@ export function VideoPlayerModal({
     return () => {
       URL.revokeObjectURL(url);
     };
-  }, [activeSubCues, isDirectVideoStream, subOffsetSec, subtitlesEnabled]);
+  }, [activeSubCues, isDirectVideoStream, subOffsetSec, subSpeedFactor, subtitlesEnabled]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -775,15 +1226,43 @@ export function VideoPlayerModal({
   const activeProvider: SankaProvider =
     currentEpisode?.sankaProvider || resolvedProvider || 'otakudesu';
 
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (bufferingTimerRef.current) {
+        window.clearTimeout(bufferingTimerRef.current);
+        bufferingTimerRef.current = 0;
+      }
+    };
+  }, []);
+
   // Reset per-episode failed stream tracking
   useEffect(() => {
+    if (bufferingTimerRef.current) {
+      window.clearTimeout(bufferingTimerRef.current);
+      bufferingTimerRef.current = 0;
+    }
+    stallSinceMsRef.current = 0;
+    stallRecoveryCountRef.current = 0;
+    lastPlayingTimeRef.current = -1;
+    setIsBuffering(false);
+    setVideoDuration(0);
+    setBufferedEnd(0);
     failedUrlsRef.current.clear();
     failedServerIdsRef.current.clear();
+    failedProvidersRef.current.clear();
+    mirrorProviderRef.current = activeProvider;
     failoverInFlightRef.current = false;
-  }, [item.id, currentEpisode?.number, streamReloadTick]);
+  }, [activeProvider, item.id, currentEpisode?.number, streamReloadTick]);
 
   // Resolve real full-episode stream (direct MP4/HLS, sankaEpisodeId mirror, or verified safe embed)
   useEffect(() => {
+    stallSinceMsRef.current = 0;
+    stallRecoveryCountRef.current = 0;
+    setIsBuffering(false);
+    setVideoDuration(0);
+    setBufferedEnd(0);
     setSankaStreamUrl(currentEpisode?.streamUrl || '');
     setFallbackYoutubeId(currentEpisode?.youtubeVideoId || '');
     setStreamKind(
@@ -827,13 +1306,20 @@ export function VideoPlayerModal({
     let active = true;
     setLoadingStream(true);
 
-    const titleResolveUrl = `/api/stream/resolve-by-title?${new URLSearchParams({
+    const wantsUncensored =
+      Boolean(ageVerified18) ||
+      Boolean(isAdultMediaItem(item)) ||
+      (item.genres || []).some((g) => /ecchi|hentai|erotica|adult|18\+|uncensored/i.test(String(g || '')));
+
+    const titleResolveParams = new URLSearchParams({
       title: item.title,
       nativeTitle: item.nativeTitle || '',
       aliases: (item.aliases || []).join('|'),
       ep: String(currentEpisode?.number || 1),
       mediaType: item.mediaType,
-    }).toString()}`;
+    });
+    if (wantsUncensored) titleResolveParams.set('includeAdult', '1');
+    const titleResolveUrl = `/api/stream/resolve-by-title?${titleResolveParams.toString()}`;
 
     const endpoint = currentEpisode?.sankaEpisodeId
       ? `/api/stream/episode?${new URLSearchParams({
@@ -842,7 +1328,7 @@ export function VideoPlayerModal({
         }).toString()}`
       : titleResolveUrl;
 
-    const applyStreamData = (sankaData: any): boolean => {
+    const applyStreamData = (sankaData: any, providerOverride?: SankaProvider): boolean => {
       const directUrl =
         typeof sankaData?.defaultStreamingUrl === 'string'
           ? sankaData.defaultStreamingUrl.trim()
@@ -858,6 +1344,8 @@ export function VideoPlayerModal({
       }
 
       if (safeDirectUrl) {
+        mirrorProviderRef.current =
+          (sankaData?.provider as SankaProvider) || providerOverride || activeProvider;
         setSankaStreamUrl(safeDirectUrl);
         setStreamKind(resolvedKind);
         if (typeof sankaData?.activeServerLabel === 'string' && sankaData.activeServerLabel) {
@@ -869,7 +1357,10 @@ export function VideoPlayerModal({
       return false;
     };
 
-    fetch(endpoint)
+    const resolveController = new AbortController();
+    const resolveTimeoutId = window.setTimeout(() => resolveController.abort(), 16000);
+
+    fetch(endpoint, { signal: resolveController.signal })
       .then((r) => (r.ok ? r.json() : null))
       .then(async (sankaData) => {
         if (!active) return;
@@ -877,11 +1368,11 @@ export function VideoPlayerModal({
         // If primary episode mirror failed OR returned only a third-party iframe, cross-resolve across all
         // providers by title + official aliases so we upgrade to a direct <video> HLS/MP4 stream whenever available!
         if (currentEpisode?.sankaEpisodeId && (!primaryApplied || sankaData?.streamKind !== 'video')) {
-          const altRes = await fetch(titleResolveUrl).catch(() => null);
+          const altRes = await fetch(titleResolveUrl, { signal: resolveController.signal }).catch(() => null);
           const altData = altRes && altRes.ok ? await altRes.json() : null;
           if (!active) return;
           if (altData && (!primaryApplied || altData.streamKind === 'video')) {
-            if (applyStreamData(altData)) return;
+            if (applyStreamData(altData, altData.provider as SankaProvider | undefined)) return;
           }
         }
         if (primaryApplied) return;
@@ -910,11 +1401,14 @@ export function VideoPlayerModal({
         }
       })
       .finally(() => {
+        window.clearTimeout(resolveTimeoutId);
         if (active) setLoadingStream(false);
       });
 
     return () => {
       active = false;
+      window.clearTimeout(resolveTimeoutId);
+      resolveController.abort();
     };
   }, [
     activeProvider,
@@ -968,45 +1462,117 @@ export function VideoPlayerModal({
     sankaStreamUrl,
   ]);
 
-  // Sync live Cast room if user is currently casting to Smart TV / device
+  // Sync live Cast room (legacy) and paired 6-digit TV session when episode/stream changes
   useEffect(() => {
-    if (!activeCastCode) return;
-    void fetch(`/api/cast/session/${encodeURIComponent(activeCastCode)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        episodeNumber: currentEpisode?.number || 1,
-        episodeTitle: currentEpisode?.title,
-        streamUrl: sankaStreamUrl || undefined,
-        streamKind: sankaStreamUrl
-          ? streamKind
-          : fallbackYoutubeId
-            ? 'youtube'
-            : 'iframe',
-        youtubeVideoId: !sankaStreamUrl ? fallbackYoutubeId || undefined : undefined,
-        isPlaying,
-      }),
-    }).catch(() => {});
+    if (activeCastCode) {
+      void fetch(`/api/cast/session/${encodeURIComponent(activeCastCode)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          episodeNumber: currentEpisode?.number || 1,
+          episodeTitle: currentEpisode?.title,
+          streamUrl: sankaStreamUrl || undefined,
+          streamKind: sankaStreamUrl
+            ? streamKind
+            : fallbackYoutubeId
+              ? 'youtube'
+              : 'iframe',
+          youtubeVideoId: !sankaStreamUrl ? fallbackYoutubeId || undefined : undefined,
+          isPlaying,
+        }),
+      }).catch(() => {});
+    }
+    if (activePairedCast && currentEpisode && (sankaStreamUrl || fallbackYoutubeId)) {
+      void fetch('/api/cast/command', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activePairedCast.senderToken}`,
+        },
+        body: JSON.stringify({
+          sessionId: activePairedCast.sessionId,
+          command: {
+            type: 'load-media',
+            media: {
+              mediaId: item.id,
+              title: item.title,
+              mediaType: item.mediaType,
+              coverUrl: item.coverUrl,
+              bannerUrl: item.bannerUrl,
+              episodeId: currentEpisode.sankaEpisodeId || `ep-${currentEpisode.number}`,
+              episodeNumber: currentEpisode.number,
+              episodeTitle: currentEpisode.title,
+              totalEpisodes: resolvedEpisodes.length,
+              streamUrl: sankaStreamUrl || undefined,
+              streamKind: sankaStreamUrl
+                ? streamKind
+                : fallbackYoutubeId
+                  ? 'youtube'
+                  : 'iframe',
+              youtubeVideoId: !sankaStreamUrl ? fallbackYoutubeId || undefined : undefined,
+              isPlaying,
+              subtitleLang: activeSubTrack?.languageCode || null,
+            },
+          },
+        }),
+      }).catch(() => {});
+    }
   }, [
     activeCastCode,
+    activePairedCast?.sessionId,
+    activePairedCast?.senderToken,
+    activeSubTrack?.languageCode,
+    currentEpisode?.sankaEpisodeId,
     currentEpisode?.number,
     currentEpisode?.title,
     fallbackYoutubeId,
     isPlaying,
+    item.bannerUrl,
+    item.coverUrl,
+    item.id,
+    item.mediaType,
+    item.title,
+    resolvedEpisodes.length,
     sankaStreamUrl,
     streamKind,
   ]);
 
+  // Aggregate Global Studio Dubs & Unofficial/Fan-Dubs across worldwide providers
+  useEffect(() => {
+    let active = true;
+    setExternalDubTracks([]);
+    if (!item.title) return;
+    const params = new URLSearchParams({
+      title: item.title,
+      nativeTitle: item.nativeTitle || '',
+      aliases: (item.aliases || []).join('|'),
+      ep: String(currentEpisode?.number || 1),
+      mediaType: item.mediaType,
+      provider: activeProvider,
+    });
+    fetch(`/api/stream/audio-tracks?${params.toString()}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !Array.isArray(data?.dubTracks)) return;
+        setExternalDubTracks(data.dubTracks as AudioTrackOption[]);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeProvider, currentEpisode?.number, item.aliases, item.mediaType, item.nativeTitle, item.title]);
+
   const handleSelectSankaServer = async (
     quality: string,
     serverTitle: string,
-    serverId: string
+    serverId: string,
+    providerOverride?: SankaProvider
   ) => {
     setStreamError(null);
     setLoadingStream(true);
     try {
       const params = new URLSearchParams({
-        provider: activeProvider,
+        provider: providerOverride || mirrorProviderRef.current || activeProvider,
         serverId,
       });
       const res = await fetch(`/api/stream/server?${params.toString()}`);
@@ -1033,7 +1599,259 @@ export function VideoPlayerModal({
     }
   };
 
-  // Automatic failover across mirrors if HTML5 <video> or HLS playback fails
+  // Select any Audio Track (Original, Native HLS Multi-Audio, Dub Mirror, or Live Synced Multi-Language Dub)
+  // Runs 100% independently of CC Subtitles so Audio + Subtitle can be paired simultaneously!
+  const handleSelectAudioTrack = useCallback(
+    async (track: AudioTrackOption, options?: { silent?: boolean }) => {
+      const reqSeq = ++audioPrepSeqRef.current;
+      setAudioTrackError(null);
+
+      // 1. Original Stream Audio
+      if (track.source === 'original') {
+        dubPlayerRef.current?.stop();
+        lastSpokenCueKeyRef.current = '';
+        setAudioDubCues([]);
+        setActiveAudioTrack(track);
+        handleUpdateAudioMixerPrefs({ preferredAudioLang: 'original' });
+        if (hlsRef.current && hlsRef.current.audioTracks && hlsRef.current.audioTracks.length > 0) {
+          hlsRef.current.audioTrack = 0;
+        }
+        if (!options?.silent) {
+          flashControlFeedback('Audio Track: Original');
+        }
+        return;
+      }
+
+      // 2. Embedded HLS Native Audio Track
+      if (track.source === 'hls-native' && typeof track.hlsTrackId === 'number') {
+        dubPlayerRef.current?.stop();
+        lastSpokenCueKeyRef.current = '';
+        setAudioDubCues([]);
+        if (hlsRef.current) {
+          hlsRef.current.audioTrack = track.hlsTrackId;
+        }
+        setActiveAudioTrack(track);
+        handleUpdateAudioMixerPrefs({ preferredAudioLang: track.languageCode });
+        if (!options?.silent) {
+          flashControlFeedback(`Audio Track: ${track.nativeLabel}`);
+        }
+        return;
+      }
+
+      // 3. Real Studio Dub or Unofficial Fan-Dub Server Mirror (across providers)
+      if (
+        (track.source === 'dub-mirror' || track.source === 'fan-dub') &&
+        track.mirrorQuality &&
+        track.mirrorServerTitle &&
+        track.mirrorServerId
+      ) {
+        dubPlayerRef.current?.stop();
+        lastSpokenCueKeyRef.current = '';
+        setAudioDubCues([]);
+        setPreparingAudioTrackId(track.id);
+        try {
+          await handleSelectSankaServer(
+            track.mirrorQuality,
+            track.mirrorServerTitle,
+            track.mirrorServerId,
+            (track.mirrorProvider as SankaProvider | undefined) || undefined
+          );
+          if (reqSeq !== audioPrepSeqRef.current) return;
+          setActiveAudioTrack(track);
+          handleUpdateAudioMixerPrefs({ preferredAudioLang: track.languageCode });
+          if (!options?.silent) {
+            flashControlFeedback(`Audio Track: ${track.nativeLabel}`);
+          }
+        } finally {
+          if (reqSeq === audioPrepSeqRef.current) {
+            setPreparingAudioTrackId(null);
+          }
+        }
+        return;
+      }
+
+      // 4. Live Synced Multi-Language Audio Track (Bangla, Hindi, English, Arabic, 100+ languages)
+      if (!dubPlayerRef.current) {
+        dubPlayerRef.current = new LiveDubAudioPlayer({
+          onSpeakingChange: (speaking) => setIsDubSpeaking(speaking),
+        });
+      }
+      // Unlock HTML5 Audio & WebAudio synchronously inside user tap BEFORE any async fetch!
+      if (!options?.silent) {
+        dubPlayerRef.current.unlockAudio();
+      }
+
+      const targetLang = track.languageCode.toLowerCase();
+      setPreparingAudioTrackId(track.id);
+      dubPlayerRef.current.stop();
+      lastSpokenCueKeyRef.current = '';
+
+      const activateDubCues = (cues: SubtitleCue[], statusWord: string) => {
+        const nowTime = isDirectVideoStreamRef.current
+          ? videoRef.current?.currentTime ?? 0
+          : subClockSecRef.current;
+        dubPlayerRef.current?.prefetchUpcoming(cues, nowTime, targetLang, 5);
+        setAudioDubCues(cues);
+        setActiveAudioTrack(track);
+        handleUpdateAudioMixerPrefs({ preferredAudioLang: targetLang });
+        if (!isDirectVideoStreamRef.current) setIframeSubRunning(true);
+        if (!options?.silent) {
+          flashControlFeedback(`Audio Track: ${track.nativeLabel} ${statusWord}`);
+        }
+      };
+
+      try {
+        // Fast path A: Reuse active subtitle cues if they already match the chosen audio language
+        if (
+          activeSubTrackRef.current?.languageCode.toLowerCase() === targetLang &&
+          activeSubCuesRef.current.length > 0
+        ) {
+          if (reqSeq !== audioPrepSeqRef.current) return;
+          activateDubCues(activeSubCuesRef.current, 'Active');
+          return;
+        }
+
+        // Ensure we have online tracks searched for this episode
+        let tracksPool = subTracksRef.current;
+        if (tracksPool.length === 0) {
+          tracksPool = await runOnlineSubtitleSearchRef.current(
+            parsedSubQuery.baseTitle,
+            parsedSubQuery.season,
+            parsedSubQuery.episode,
+            { autoPickPreferred: false }
+          );
+          if (reqSeq !== audioPrepSeqRef.current) return;
+        }
+
+        // Fast path B: Check if OpenSubtitles already has a native human script in the target audio language
+        // (fetched independently without modifying the on-screen CC subtitle track!)
+        const nativeTargetTracks = tracksPool.filter(
+          (t) => t.languageCode.toLowerCase() === targetLang
+        );
+        for (const candidate of nativeTargetTracks.slice(0, 3)) {
+          try {
+            const cues = await fetchCuesForTrack(candidate);
+            if (reqSeq !== audioPrepSeqRef.current) return;
+            if (cues.length > 0) {
+              activateDubCues(cues, 'Ready');
+              return;
+            }
+          } catch {
+            // Try next candidate
+          }
+        }
+
+        // Path C: Translate the best available episode dialogue script into the chosen audio language
+        let sourceCues: SubtitleCue[] =
+          originalSubCuesRef.current.length > 0
+            ? originalSubCuesRef.current
+            : activeSubCuesRef.current;
+
+        if (sourceCues.length === 0 && tracksPool.length > 0) {
+          const ordered = getOrderedSubtitleCandidates(tracksPool, 'en', 'en');
+          for (const cand of ordered.slice(0, 3)) {
+            try {
+              const fetched = await fetchCuesForTrack(cand);
+              if (reqSeq !== audioPrepSeqRef.current) return;
+              if (fetched.length > 0) {
+                sourceCues = fetched;
+                break;
+              }
+            } catch {
+              // try next
+            }
+          }
+        }
+
+        if (sourceCues.length === 0) {
+          throw new Error(
+            'No timed dialogue script found for this episode yet. Load or upload a subtitle (.srt/.vtt) in CC to play Multi-Language Audio.'
+          );
+        }
+
+        const trRes = await fetch('/api/subtitles/translate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            cues: sourceCues,
+            targetLang,
+            sourceLang: 'auto',
+          }),
+        });
+        const trData = await trRes.json().catch(() => null);
+        if (reqSeq !== audioPrepSeqRef.current) return;
+        if (!trRes.ok || !Array.isArray(trData?.cues) || trData.cues.length === 0) {
+          throw new Error(trData?.error || 'Could not prepare audio dialogue track.');
+        }
+
+        activateDubCues(trData.cues as SubtitleCue[], 'Active');
+      } catch (err) {
+        if (reqSeq !== audioPrepSeqRef.current) return;
+        setAudioTrackError(
+          err instanceof Error ? err.message : 'Failed to activate selected audio track.'
+        );
+      } finally {
+        if (reqSeq === audioPrepSeqRef.current) {
+          setPreparingAudioTrackId(null);
+        }
+      }
+    },
+    [
+      fetchCuesForTrack,
+      flashControlFeedback,
+      handleUpdateAudioMixerPrefs,
+      parsedSubQuery.baseTitle,
+      parsedSubQuery.episode,
+      parsedSubQuery.season,
+    ]
+  );
+
+  // Auto-restore user's preferred Audio Track (Studio Dub / HLS Multi-Audio / Multi-Language Audio) across episodes
+  const autoRestoredAudioEpRef = useRef<string>('');
+  useEffect(() => {
+    const pref = audioMixerPrefsRef.current.preferredAudioLang;
+    if (!pref || pref === 'original') return;
+    const epKey = `${item.id}:${parsedSubQuery.season}:${parsedSubQuery.episode}:${pref}`;
+    if (autoRestoredAudioEpRef.current === epKey) return;
+
+    const matchingNative = availableAudioTracks.find(
+      (t) =>
+        (t.source === 'hls-native' || t.source === 'dub-mirror' || t.source === 'fan-dub') &&
+        t.languageCode.toLowerCase() === pref.toLowerCase()
+    );
+    if (matchingNative) {
+      autoRestoredAudioEpRef.current = epKey;
+      if (activeAudioTrackRef.current.id !== matchingNative.id) {
+        void handleSelectAudioTrack(matchingNative, { silent: true });
+      }
+      return;
+    }
+
+    // For live multi-language audio tracks, wait until episode script search completes or CC cues exist
+    if (subSearching) return;
+    if (subTracks.length === 0 && activeSubCues.length === 0 && originalSubCuesRef.current.length === 0) {
+      return;
+    }
+    const matchingDub =
+      availableAudioTracks.find(
+        (t) => t.source === 'live-dub' && t.languageCode.toLowerCase() === pref.toLowerCase()
+      ) || makeLiveDubAudioTrack(pref);
+    autoRestoredAudioEpRef.current = epKey;
+    if (activeAudioTrackRef.current.id !== matchingDub.id) {
+      void handleSelectAudioTrack(matchingDub, { silent: true });
+    }
+  }, [
+    activeSubCues.length,
+    availableAudioTracks,
+    handleSelectAudioTrack,
+    item.id,
+    parsedSubQuery.episode,
+    parsedSubQuery.season,
+    subSearching,
+    subTracks.length,
+  ]);
+
+  // Automatic failover across mirrors & cross-provider sources if HTML5 <video> or HLS playback fails
   const handleVideoPlaybackFailure = useCallback(async () => {
     if (failoverInFlightRef.current) return;
     failoverInFlightRef.current = true;
@@ -1042,24 +1860,21 @@ export function VideoPlayerModal({
       failedUrlsRef.current.add(brokenUrl);
     }
 
+    const currentProvider = mirrorProviderRef.current || activeProvider;
+    let switchedMirror = false;
+
     try {
-      const flatMirrors = sankaQualities.flatMap((q) =>
-        (q.serverList || []).map((srv) => ({
-          quality: q.title,
-          serverTitle: srv.title.trim(),
-          serverId: srv.serverId,
-        }))
+      const untriedMirrors = collectUntriedMirrors(
+        sankaQualities,
+        activeServerLabel,
+        failedServerIdsRef.current
       );
 
-      for (const mirror of flatMirrors) {
-        const label = `${mirror.quality} · ${mirror.serverTitle}`;
-        if (label === activeServerLabel || failedServerIdsRef.current.has(mirror.serverId)) {
-          continue;
-        }
+      for (const mirror of untriedMirrors) {
         failedServerIdsRef.current.add(mirror.serverId);
         try {
           const params = new URLSearchParams({
-            provider: activeProvider,
+            provider: currentProvider,
             serverId: mirror.serverId,
           });
           const res = await fetch(`/api/stream/server?${params.toString()}`);
@@ -1073,10 +1888,12 @@ export function VideoPlayerModal({
             isEmbedStreamAllowed(nextUrl, nextKind) &&
             data?.embeddable !== false
           ) {
-            setActiveServerLabel(label);
+            if (!isMountedRef.current) return;
+            setActiveServerLabel(mirror.label);
             setStreamKind(nextKind);
             setSankaStreamUrl(nextUrl);
             setStreamError(null);
+            switchedMirror = true;
             flashControlFeedback(`Switched to mirror: ${mirror.serverTitle}`);
             return;
           }
@@ -1085,13 +1902,190 @@ export function VideoPlayerModal({
         }
       }
 
-      // If no working mirror remains, clear broken video URL so fallback or clean message renders
+      // All mirrors on the current provider failed; escalate to cross-provider resolution
+      if (currentProvider) failedProvidersRef.current.add(currentProvider);
+      if (activeProvider) failedProvidersRef.current.add(activeProvider);
+
+      if (!isMountedRef.current) return;
       setSankaStreamUrl('');
-      setStreamError('Direct stream failed to decode. Searching alternate verified mirrors...');
+      setStreamError(null);
+      setLoadingStream(true);
+
+      const wantsUncensored =
+        Boolean(ageVerified18) ||
+        Boolean(isAdultMediaItem(item)) ||
+        (item.genres || []).some((g) =>
+          /ecchi|hentai|erotica|adult|18\+|uncensored/i.test(String(g || ''))
+        );
+
+      const excludeProvider = buildExcludeProviderParam(failedProvidersRef.current);
+      const resolveParams = new URLSearchParams({
+        title: item.title,
+        nativeTitle: item.nativeTitle || '',
+        aliases: (item.aliases || []).join('|'),
+        ep: String(currentEpisode?.number || 1),
+        mediaType: item.mediaType,
+      });
+      if (excludeProvider) resolveParams.set('excludeProvider', excludeProvider);
+      if (wantsUncensored) resolveParams.set('includeAdult', '1');
+
+      const altRes = await fetch(`/api/stream/resolve-by-title?${resolveParams.toString()}`).catch(
+        () => null
+      );
+      const altData = altRes && altRes.ok ? await altRes.json() : null;
+      const altUrl =
+        typeof altData?.defaultStreamingUrl === 'string'
+          ? altData.defaultStreamingUrl.trim()
+          : '';
+      const altKind = altData?.streamKind === 'video' ? 'video' : 'iframe';
+
+      if (
+        altData?.found &&
+        altUrl &&
+        !failedUrlsRef.current.has(altUrl) &&
+        isEmbedStreamAllowed(altUrl, altKind) &&
+        altData?.streamEmbeddable !== false
+      ) {
+        if (!isMountedRef.current) return;
+        const nextProvider = (altData.provider as SankaProvider) || currentProvider;
+        mirrorProviderRef.current = nextProvider;
+        if (Array.isArray(altData.qualities)) {
+          setSankaQualities(altData.qualities);
+        }
+        const nextLabel =
+          typeof altData.activeServerLabel === 'string' && altData.activeServerLabel
+            ? altData.activeServerLabel
+            : `Global Mirror · ${String(nextProvider).toUpperCase()}`;
+        setActiveServerLabel(nextLabel);
+        setStreamKind(altKind);
+        setSankaStreamUrl(altUrl);
+        setStreamError(null);
+        switchedMirror = true;
+        flashControlFeedback(`Switched to alternate source: ${nextLabel}`);
+        return;
+      }
+
+      // Final fallback: verified full-episode YouTube stream
+      const ytParams = new URLSearchParams({
+        title: item.title,
+        aliases: (item.aliases || []).join('|'),
+        ep: String(currentEpisode?.number || 1),
+        mediaType: item.mediaType,
+      });
+      const ytRes = await fetch(`/api/anime-video?${ytParams.toString()}`).catch(() => null);
+      const ytData = ytRes && ytRes.ok ? await ytRes.json() : null;
+      if (typeof ytData?.youtubeVideoId === 'string' && ytData.youtubeVideoId) {
+        if (!isMountedRef.current) return;
+        setFallbackYoutubeId(ytData.youtubeVideoId);
+        setStreamError(null);
+        switchedMirror = true;
+        flashControlFeedback('Switched to verified YouTube stream');
+        return;
+      }
+
+      if (isMountedRef.current && !switchedMirror) {
+        setStreamError('All verified video mirrors failed to decode for this episode.');
+      }
     } finally {
+      if (isMountedRef.current) {
+        setLoadingStream(false);
+      }
       failoverInFlightRef.current = false;
     }
-  }, [activeProvider, activeServerLabel, flashControlFeedback, sankaQualities, sankaStreamUrl]);
+  }, [
+    activeProvider,
+    activeServerLabel,
+    ageVerified18,
+    currentEpisode?.number,
+    flashControlFeedback,
+    item,
+    sankaQualities,
+    sankaStreamUrl,
+  ]);
+
+  const handleVideoPlaybackFailureRef = useRef(handleVideoPlaybackFailure);
+  handleVideoPlaybackFailureRef.current = handleVideoPlaybackFailure;
+
+  // Automatic Stall Watchdog: recovers hung HLS streams or switches to a faster mirror if "Buffering stream..." stalls
+  useEffect(() => {
+    if (streamKind !== 'video' || !sankaStreamUrl || loadingStream || resolvingSeries) {
+      stallSinceMsRef.current = 0;
+      stallRecoveryCountRef.current = 0;
+      return;
+    }
+
+    stallSinceMsRef.current = 0;
+    stallRecoveryCountRef.current = 0;
+    const streamIsHls = isHlsStreamUrl(sankaStreamUrl);
+
+    const timer = window.setInterval(() => {
+      const vid = videoRef.current;
+      if (!vid || vid.paused || vid.ended || failoverInFlightRef.current) {
+        stallSinceMsRef.current = 0;
+        return;
+      }
+
+      const moved = normalizeProgressAdvance(lastPlayingTimeRef.current, vid.currentTime, 0.02);
+      if (moved) {
+        lastPlayingTimeRef.current = vid.currentTime;
+        stallSinceMsRef.current = 0;
+        stallRecoveryCountRef.current = 0;
+        setIsBuffering((prev) => (prev ? false : prev));
+        return;
+      }
+
+      const waitingForFrames = isBuffering || vid.readyState < 3;
+      if (!waitingForFrames) {
+        stallSinceMsRef.current = 0;
+        return;
+      }
+
+      if (!stallSinceMsRef.current) {
+        stallSinceMsRef.current = Date.now();
+        return;
+      }
+
+      const elapsed = Date.now() - stallSinceMsRef.current;
+      const action = evaluatePlaybackStallRecovery({
+        isStreamVideo: true,
+        hasStreamUrl: Boolean(sankaStreamUrl),
+        isLoadingStream: loadingStream,
+        isPaused: vid.paused,
+        isEnded: vid.ended,
+        isBuffering: waitingForFrames,
+        readyState: vid.readyState,
+        stallElapsedMs: elapsed,
+        recoveryAttempt: stallRecoveryCountRef.current,
+        isHls: streamIsHls,
+      });
+
+      if (action === 'hls-restart-load') {
+        stallRecoveryCountRef.current += 1;
+        flashControlFeedback(
+          uiLanguage === 'bn' ? 'স্ট্রীম রিকানেক্ট করা হচ্ছে...' : 'Reconnecting stream buffer...'
+        );
+        try {
+          hlsRef.current?.startLoad();
+        } catch {
+          // ignore
+        }
+      } else if (action === 'switch-mirror') {
+        stallSinceMsRef.current = 0;
+        stallRecoveryCountRef.current = 0;
+        setIsBuffering(false);
+        flashControlFeedback(
+          uiLanguage === 'bn'
+            ? 'সার্ভার ধীর — দ্রুত মিররে সুইচ হচ্ছে...'
+            : 'Slow mirror detected — switching server...'
+        );
+        void handleVideoPlaybackFailureRef.current();
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [isBuffering, loadingStream, resolvingSeries, sankaStreamUrl, streamKind, uiLanguage, flashControlFeedback]);
 
   // Attach hls.js with device-CacheStorage offline support for .m3u8 streams, and resolve direct offline MP4 blobs
   const isCurrentHls = streamKind === 'video' && isHlsStreamUrl(sankaStreamUrl);
@@ -1186,19 +2180,28 @@ export function VideoPlayerModal({
         enableWorker: true,
         lowLatencyMode: false,
         capLevelToPlayerSize: false,
-        abrEwmaDefaultEstimate: 5_000_000,
-        abrBandWidthFactor: 0.95,
-        abrBandWidthUpFactor: 0.85,
+        abrEwmaDefaultEstimate: 2_500_000,
+        abrBandWidthFactor: 0.9,
+        abrBandWidthUpFactor: 0.78,
         startLevel: -1,
-        maxBufferLength: 35,
-        maxMaxBufferLength: 90,
-        backBufferLength: 30,
-        fragLoadingMaxRetry: 5,
-        fragLoadingRetryDelay: 800,
+        maxBufferLength: 26,
+        maxMaxBufferLength: 55,
+        maxBufferSize: 36 * 1000 * 1000,
+        backBufferLength: 15,
+        maxBufferHole: 0.5,
+        nudgeOffset: 0.2,
+        nudgeMaxRetry: 5,
+        fragLoadingMaxRetry: 3,
+        fragLoadingRetryDelay: 400,
+        fragLoadingMaxRetryTimeout: 5000,
+        manifestLoadingMaxRetry: 2,
+        manifestLoadingRetryDelay: 500,
+        levelLoadingMaxRetry: 2,
         startFragPrefetch: true,
         loader: OfflineAwareHlsLoader as any,
       });
       hlsRef.current = hls;
+      let mediaErrorRecoveries = 0;
       const pickBestHlsLevel = (targetRes: VideoResolution) => {
         const levels = hls.levels || [];
         if (levels.length === 0) return;
@@ -1246,10 +2249,28 @@ export function VideoPlayerModal({
       };
       hls.loadSource(sankaStreamUrl);
       hls.attachMedia(video);
+      const syncHlsAudioTracks = () => {
+        const list = Array.isArray(hls.audioTracks)
+          ? hls.audioTracks.map((t: any, idx: number) => ({
+              id: typeof t?.id === 'number' ? t.id : idx,
+              name: String(t?.name || t?.lang || `Track ${idx + 1}`),
+              lang: typeof t?.lang === 'string' ? t.lang : undefined,
+              default: Boolean(t?.default),
+            }))
+          : [];
+        setHlsAudioTracks(list);
+      };
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         pickBestHlsLevel(resolution);
+        syncHlsAudioTracks();
+        if (activeSubCuesRef.current.length > 0) {
+          hls.subtitleDisplay = false;
+        }
         video.playbackRate = playbackRate;
         void video.play().catch(() => {});
+      });
+      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+        syncHlsAudioTracks();
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (data.fatal) {
@@ -1257,7 +2278,16 @@ export function VideoPlayerModal({
             hls.destroy();
             void handleVideoPlaybackFailure();
           } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
+            mediaErrorRecoveries += 1;
+            if (mediaErrorRecoveries === 1) {
+              hls.recoverMediaError();
+            } else if (mediaErrorRecoveries === 2) {
+              hls.swapAudioCodec();
+              hls.recoverMediaError();
+            } else {
+              hls.destroy();
+              void handleVideoPlaybackFailure();
+            }
           } else {
             hls.destroy();
             void handleVideoPlaybackFailure();
@@ -1265,6 +2295,7 @@ export function VideoPlayerModal({
         }
       });
       return () => {
+        setHlsAudioTracks([]);
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
       };
@@ -1463,9 +2494,17 @@ export function VideoPlayerModal({
   }, [currentEpisode.number, currentEpisode.durationSeconds, episodes.length]);
 
   useEffect(() => {
+    setMomentClips(loadMediaMomentClips(item.id));
+  }, [item.id]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (subDrawerOpen) {
+        if (momentsDrawerOpen) {
+          setMomentsDrawerOpen(false);
+        } else if (audioDrawerOpen) {
+          setAudioDrawerOpen(false);
+        } else if (subDrawerOpen) {
           setSubDrawerOpen(false);
         } else {
           onClose();
@@ -1474,7 +2513,45 @@ export function VideoPlayerModal({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, subDrawerOpen]);
+  }, [audioDrawerOpen, momentsDrawerOpen, onClose, subDrawerOpen]);
+
+  const handleToggleHardsubMask = useCallback(() => {
+    setHardsubMaskEnabled((prev) => {
+      const next = !prev;
+      saveHardsubMaskPref(next);
+      flashControlFeedback(next ? 'Hardsub Cover ON' : 'Hardsub Cover OFF');
+      return next;
+    });
+  }, [flashControlFeedback]);
+
+  const handleSaveMomentClip = useCallback(
+    (note: string) => {
+      const liveTime = videoRef.current ? videoRef.current.currentTime : currentTime;
+      const all = loadAllMomentClips();
+      const updatedAll = upsertMomentClip(all, {
+        mediaId: item.id,
+        mediaTitle: item.title,
+        episodeNumber: currentEpisode.number,
+        episodeTitle: currentEpisode.title,
+        timestampSeconds: liveTime,
+        note,
+      });
+      persistMomentClips(updatedAll);
+      setMomentClips(sortMomentClips(updatedAll.filter((c) => c.mediaId === item.id)));
+      flashControlFeedback(`Saved moment @ ${formatClipTimestamp(liveTime)}`);
+    },
+    [currentEpisode.number, currentEpisode.title, currentTime, flashControlFeedback, item.id, item.title]
+  );
+
+  const handleDeleteMomentClip = useCallback(
+    (clipId: string) => {
+      const updatedAll = removeMomentClip(loadAllMomentClips(), clipId);
+      persistMomentClips(updatedAll);
+      setMomentClips(sortMomentClips(updatedAll.filter((c) => c.mediaId === item.id)));
+      flashControlFeedback('Moment deleted');
+    },
+    [flashControlFeedback, item.id]
+  );
 
   const handleBookmarkTimestamp = async () => {
     const totalEps = Math.max(item.episodeCount || 0, episodes.length);
@@ -1496,13 +2573,31 @@ export function VideoPlayerModal({
     window.setTimeout(() => setBookmarkFeedback(null), 2500);
   };
 
-  const handleSelectEpisode = (nextNum: number) => {
+  const handleSelectEpisode = useCallback((nextNum: number) => {
     setUpNextCountdown(null);
     setEpNum(nextNum);
     setCurrentTime(0);
     setIsPlaying(true);
     setIsBuffering(false);
-  };
+  }, []);
+
+  const handleJumpToMomentClip = useCallback(
+    (clip: MomentClip) => {
+      setMomentsDrawerOpen(false);
+      if (clip.episodeNumber !== currentEpisode.number) {
+        handleSelectEpisode(clip.episodeNumber);
+        window.setTimeout(() => {
+          handleSeekTo(clip.timestampSeconds);
+        }, 700);
+      } else {
+        handleSeekTo(clip.timestampSeconds);
+      }
+      flashControlFeedback(
+        `Jumped to Ep ${clip.episodeNumber} · ${formatClipTimestamp(clip.timestampSeconds)}`
+      );
+    },
+    [currentEpisode.number, flashControlFeedback, handleSeekTo, handleSelectEpisode]
+  );
 
   const activeSkipSegment = useMemo(
     () => findActiveSkipSegment(currentTime, episodeSkipTimes),
@@ -1609,7 +2704,27 @@ export function VideoPlayerModal({
   const sagaEpisodes = activeSaga ? activeSaga.episodes : episodes;
   const totalEpChunks = Math.max(1, Math.ceil(sagaEpisodes.length / 24));
   const visibleEpisodes = sagaEpisodes.slice((epChunkPage - 1) * 24, epChunkPage * 24);
-  const episodeAllowed = isEpisodeAllowed(subscription.tier, currentEpisode.number, user?.email);
+  const epAdKey = makeEpisodeAdKey(item.id, currentEpisode.number);
+  const directVipAllowed = isEpisodeAllowed(
+    subscription.tier,
+    currentEpisode.number,
+    isSuperAdmin ? user?.email : null
+  );
+  const episodeAllowed =
+    directVipAllowed || isAdFreeUser || !adConfig.enabled || isContentAdUnlocked(epAdKey);
+
+  // Automatically open the unskippable ad modal when a Free user navigates to an unlocked episode
+  useEffect(() => {
+    if (!user || episodeAllowed || rewardedAdState.isOpen) return;
+    if (autoTriggeredAdKeyRef.current === epAdKey) return;
+    autoTriggeredAdKeyRef.current = epAdKey;
+    requestAdUnlock({
+      kind: 'episode',
+      itemKey: epAdKey,
+      itemLabel: `${item.title} — Episode ${currentEpisode.number}`,
+      itemLabelBn: `${item.title} — পর্ব ${currentEpisode.number}`,
+    });
+  }, [user, episodeAllowed, rewardedAdState.isOpen, epAdKey, item.title, currentEpisode.number, requestAdUnlock]);
 
   if (!user) {
     return (
@@ -1617,7 +2732,7 @@ export function VideoPlayerModal({
         role="dialog"
         aria-modal="true"
         aria-label={`Streaming player for ${item.title}`}
-        className="fixed inset-0 z-50 bg-[#050508]/98 backdrop-blur-2xl flex flex-col items-center justify-center p-4 animate-modal-in"
+        className="fixed inset-0 z-50 bg-[#050508] flex flex-col items-center justify-center p-4 animate-modal-in"
       >
         <AuthGateModal
           isOpen={true}
@@ -1633,8 +2748,8 @@ export function VideoPlayerModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={`Subscription required for ${item.title}`}
-        className="fixed inset-0 z-50 bg-[#050508]/95 backdrop-blur-2xl flex items-center justify-center p-4 animate-modal-in"
+        aria-label={`Pre-roll ad required for ${item.title} Episode ${currentEpisode.number}`}
+        className="fixed inset-0 z-50 bg-[#050508] flex items-center justify-center p-4 animate-modal-in"
       >
         <div className="relative w-full max-w-md rounded-3xl bg-[#0e0b16] border border-[#a855f7]/45 p-7 text-center space-y-5 shadow-[0_25px_80px_rgba(0,0,0,0.95)]">
           <button
@@ -1646,34 +2761,49 @@ export function VideoPlayerModal({
             <X className="w-4 h-4" />
           </button>
           <div className="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-[#d946ef] to-[#7c3aed] flex items-center justify-center text-white shadow-[0_0_24px_rgba(217,70,239,0.5)]">
-            <Lock className="w-7 h-7" />
+            <Play className="w-7 h-7 fill-current ml-0.5" />
           </div>
           <div className="space-y-2">
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#a855f7]/20 text-[#f0abfc] text-[11px] font-bold">
-              <Crown className="w-3.5 h-3.5" />
-              <span>VIP MEMBERSHIP REQUIRED</span>
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[11px] font-bold">
+              <Lock className="w-3.5 h-3.5" />
+              <span>FREE STARTER · 1 UNSKIPPABLE AD</span>
             </span>
             <h2 className="text-xl font-display font-extrabold text-white">
               {item.title} — Ep. {currentEpisode.number}
             </h2>
             <p className="text-xs sm:text-sm text-[#CBD0DA] leading-relaxed">
-              Free Explorer includes catalog browsing only. Upgrade to Soraka VIP (৳199/mo) or Otaku Legend (৳399/mo) to stream full episodes in HD/4K and cast to TV.
+              Watch 1 complete unskippable ad ({adConfig.countdownSeconds}s) to unlock and stream Episode {currentEpisode.number} for free, or upgrade to VIP for 100% ad-free HD/4K streaming.
             </p>
           </div>
           <div className="flex flex-col gap-2.5">
             <button
               type="button"
+              onClick={() =>
+                requestAdUnlock({
+                  kind: 'episode',
+                  itemKey: epAdKey,
+                  itemLabel: `${item.title} — Episode ${currentEpisode.number}`,
+                  itemLabelBn: `${item.title} — পর্ব ${currentEpisode.number}`,
+                })
+              }
+              className="soraka-btn-primary w-full py-3.5 rounded-xl text-sm font-bold flex items-center justify-center gap-2 min-h-[46px]"
+            >
+              <Play className="w-4 h-4 fill-current" />
+              <span>Watch Ad ({adConfig.countdownSeconds}s) & Start Episode {currentEpisode.number}</span>
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 onClose();
                 openPricingModal(
-                  `Upgrade to stream "${item.title}" Episode ${currentEpisode.number}.`,
+                  `Upgrade to Soraka VIP or Otaku Legend to watch "${item.title}" 100% ad-free.`,
                   'vip'
                 );
               }}
-              className="soraka-btn-primary w-full py-3.5 rounded-xl text-sm font-bold flex items-center justify-center gap-2 min-h-[46px]"
+              className="w-full py-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-xs font-bold text-amber-200 flex items-center justify-center gap-2 min-h-[44px]"
             >
-              <Crown className="w-4 h-4" />
-              <span>View Subscription Plans</span>
+              <Crown className="w-4 h-4 text-amber-300" />
+              <span>Upgrade to VIP — 100% Ad-Free</span>
             </button>
             <button
               type="button"
@@ -1693,7 +2823,7 @@ export function VideoPlayerModal({
       role="dialog"
       aria-modal="true"
       aria-label={`Streaming player for ${item.title}`}
-      className="fixed inset-0 z-50 bg-[#050508]/95 backdrop-blur-md flex flex-col overflow-y-auto animate-modal-in"
+      className="fixed inset-0 z-50 bg-[#050508] flex flex-col overflow-y-auto animate-modal-in"
     >
       {/* Top Player Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-2.5 px-4 sm:px-6 py-3 border-b border-[#a855f7]/20 bg-[#08060e]">
@@ -1707,6 +2837,26 @@ export function VideoPlayerModal({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            data-testid="audio-track-button"
+            onClick={() => setAudioDrawerOpen(true)}
+            aria-label="Open audio tracks and multi-language dubbing"
+            title="Audio Tracks (Bangla, Hindi, English, Original — runs alongside Subtitles)"
+            className={`px-2.5 py-2 text-xs font-bold rounded-lg border flex items-center gap-1.5 whitespace-nowrap min-h-[38px] transition-colors ${
+              activeAudioTrack.source !== 'original'
+                ? 'bg-[#a855f7]/30 border-[#d946ef] text-[#f0abfc] shadow-[0_0_16px_rgba(168,85,247,0.3)]'
+                : 'bg-[#141022] hover:bg-[#1e1833] text-[#e9d5ff] border-[#a855f7]/35'
+            }`}
+          >
+            <Headphones className="w-4 h-4 text-[#d946ef]" aria-hidden="true" />
+            <span>
+              {activeAudioTrack.source !== 'original'
+                ? `Audio · ${activeAudioTrack.nativeLabel}`
+                : 'Audio'}
+            </span>
+          </button>
+
           <button
             type="button"
             data-testid="cc-sub-button"
@@ -1797,8 +2947,10 @@ export function VideoPlayerModal({
                 mediaType: item.mediaType,
                 coverUrl: item.coverUrl,
                 bannerUrl: item.bannerUrl,
+                episodeId: currentEpisode.sankaEpisodeId || `ep-${currentEpisode.number}`,
                 episodeNumber: currentEpisode.number,
                 episodeTitle: currentEpisode.title,
+                totalEpisodes: resolvedEpisodes.length,
                 streamUrl: sankaStreamUrl || undefined,
                 streamKind: sankaStreamUrl
                   ? streamKind
@@ -1806,18 +2958,26 @@ export function VideoPlayerModal({
                     ? 'youtube'
                     : 'iframe',
                 youtubeVideoId: !sankaStreamUrl ? fallbackYoutubeId || undefined : undefined,
+                position: currentTime,
                 isPlaying,
+                subtitleLang: activeSubTrack?.languageCode || null,
               })
             }
             aria-label="Cast episode to Smart TV or mobile"
             className={`px-2.5 py-2 text-xs font-semibold rounded-lg border flex items-center gap-1.5 whitespace-nowrap min-h-[38px] transition-colors ${
-              activeCastCode
+              activePairedCast || activeCastCode
                 ? 'bg-[#a855f7]/25 border-[#d946ef] text-[#f0abfc]'
                 : 'bg-[#141022] hover:bg-[#1e1833] text-[#e9d5ff] border-white/[0.1]'
             }`}
           >
             <Cast className="w-3.5 h-3.5 text-[#d946ef]" aria-hidden="true" />
-            <span className="hidden lg:inline">{activeCastCode ? `Cast (${activeCastCode})` : 'Cast'}</span>
+            <span className="hidden lg:inline">
+              {activePairedCast
+                ? 'Casting'
+                : activeCastCode
+                  ? `Cast (${activeCastCode})`
+                  : 'Cast'}
+            </span>
           </button>
 
           <button
@@ -1910,13 +3070,60 @@ export function VideoPlayerModal({
                             setBufferedEnd(b.end(b.length - 1));
                           }
                         }}
-                        onLoadedData={() => setIsBuffering(false)}
-                        onCanPlay={() => setIsBuffering(false)}
-                        onPlaying={() => setIsBuffering(false)}
-                        onWaiting={() => setIsBuffering(true)}
-                        onStalled={() => setIsBuffering(true)}
+                        onLoadedData={(e) => {
+                          if (bufferingTimerRef.current) {
+                            window.clearTimeout(bufferingTimerRef.current);
+                            bufferingTimerRef.current = 0;
+                          }
+                          setIsBuffering(false);
+                          setSubClockSec(e.currentTarget.currentTime);
+                        }}
+                        onCanPlay={() => {
+                          if (bufferingTimerRef.current) {
+                            window.clearTimeout(bufferingTimerRef.current);
+                            bufferingTimerRef.current = 0;
+                          }
+                          setIsBuffering(false);
+                        }}
+                        onPlaying={(e) => {
+                          if (bufferingTimerRef.current) {
+                            window.clearTimeout(bufferingTimerRef.current);
+                            bufferingTimerRef.current = 0;
+                          }
+                          lastPlayingTimeRef.current = e.currentTarget.currentTime;
+                          setIsBuffering(false);
+                          setSubClockSec(e.currentTarget.currentTime);
+                        }}
+                        onWaiting={(e) => {
+                          const vid = e.currentTarget;
+                          if (vid.paused || vid.ended || vid.readyState >= 3) return;
+                          if (bufferingTimerRef.current) return;
+                          bufferingTimerRef.current = window.setTimeout(() => {
+                            bufferingTimerRef.current = 0;
+                            const cur = videoRef.current;
+                            if (cur && !cur.paused && !cur.ended && cur.readyState < 3) {
+                              setIsBuffering(true);
+                            }
+                          }, 450);
+                        }}
+                        onStalled={(e) => {
+                          const vid = e.currentTarget;
+                          if (vid.paused || vid.ended || vid.readyState >= 3) return;
+                          if (bufferingTimerRef.current) return;
+                          bufferingTimerRef.current = window.setTimeout(() => {
+                            bufferingTimerRef.current = 0;
+                            const cur = videoRef.current;
+                            if (cur && !cur.paused && !cur.ended && cur.readyState < 3) {
+                              setIsBuffering(true);
+                            }
+                          }, 850);
+                        }}
                         onPlay={(e) => {
                           e.currentTarget.playbackRate = playbackRate;
+                          if (bufferingTimerRef.current) {
+                            window.clearTimeout(bufferingTimerRef.current);
+                            bufferingTimerRef.current = 0;
+                          }
                           setIsBuffering(false);
                           setIsPlaying(true);
                           if (Date.now() > remoteSyncGuardUntilRef.current) {
@@ -1926,6 +3133,10 @@ export function VideoPlayerModal({
                           }
                         }}
                         onPause={(e) => {
+                          if (bufferingTimerRef.current) {
+                            window.clearTimeout(bufferingTimerRef.current);
+                            bufferingTimerRef.current = 0;
+                          }
                           setIsBuffering(false);
                           setIsPlaying(false);
                           if (Date.now() > remoteSyncGuardUntilRef.current) {
@@ -1935,26 +3146,59 @@ export function VideoPlayerModal({
                           }
                         }}
                         onSeeked={(e) => {
+                          if (bufferingTimerRef.current) {
+                            window.clearTimeout(bufferingTimerRef.current);
+                            bufferingTimerRef.current = 0;
+                          }
+                          setIsBuffering(false);
                           const seekTime = e.currentTarget.currentTime;
+                          lastPlayingTimeRef.current = seekTime;
                           timeRef.current = seekTime;
                           setCurrentTime(seekTime);
                           setSubClockSec(seekTime);
+                          dubPlayerRef.current?.stop();
+                          lastSpokenCueKeyRef.current = '';
                           if (Date.now() > remoteSyncGuardUntilRef.current) {
                             setPlaybackSignal((prev) => ({ seq: prev.seq + 1, kind: 'seek' }));
                           }
                         }}
                         onTimeUpdate={(e) => {
                           const t = e.currentTarget.currentTime;
-                          setCurrentTime(t);
-                          setSubClockSec(t);
+                          timeRef.current = t;
+                          if (t > lastPlayingTimeRef.current + 0.04) {
+                            lastPlayingTimeRef.current = t;
+                            if (bufferingTimerRef.current) {
+                              window.clearTimeout(bufferingTimerRef.current);
+                              bufferingTimerRef.current = 0;
+                            }
+                            setIsBuffering((prev) => (prev ? false : prev));
+                          }
+                          const nowMs = performance.now();
+                          if (nowMs - lastUiTimeUpdateMsRef.current >= 450) {
+                            lastUiTimeUpdateMsRef.current = nowMs;
+                            setCurrentTime(t);
+                          }
+                          if (subtitlesEnabledRef.current && nowMs - lastSubClockUpdateMsRef.current >= 180) {
+                            lastSubClockUpdateMsRef.current = nowMs;
+                            setSubClockSec(t);
+                          }
                         }}
                         onError={() => {
+                          if (bufferingTimerRef.current) {
+                            window.clearTimeout(bufferingTimerRef.current);
+                            bufferingTimerRef.current = 0;
+                          }
                           setIsBuffering(false);
                           void handleVideoPlaybackFailure();
                         }}
                         onEnded={() => {
+                          if (bufferingTimerRef.current) {
+                            window.clearTimeout(bufferingTimerRef.current);
+                            bufferingTimerRef.current = 0;
+                          }
                           setIsBuffering(false);
                           setIsPlaying(false);
+                          dubPlayerRef.current?.stop();
                           if (hasNextEpisode) {
                             if (autoNextEnabled) {
                               setUpNextCountdown(5);
@@ -1997,10 +3241,21 @@ export function VideoPlayerModal({
                         onToggleSubtitles={() => {
                           setSubtitlesEnabled((prev) => {
                             const next = !prev;
+                            if (next && activeSubCues.length === 0 && subTracks.length > 0) {
+                              const best = getOrderedSubtitleCandidates(
+                                subTracks,
+                                subPrefs.preferredLang === 'off' ? '' : subPrefs.preferredLang,
+                                uiLanguage === 'bn' ? 'bn' : 'en'
+                              )[0];
+                              if (best) void handleSelectSubtitleTrack(best);
+                            }
                             flashControlFeedback(next ? 'Subtitles ON (CC)' : 'Subtitles OFF');
                             return next;
                           });
                         }}
+                        activeAudioLabel={activeAudioTrack.nativeLabel}
+                        isCustomAudioActive={activeAudioTrack.source !== 'original'}
+                        onOpenAudioTracks={() => setAudioDrawerOpen(true)}
                         hasNextEpisode={hasNextEpisode}
                         onNextEpisode={
                           hasNextEpisode && nextEpisodeObj
@@ -2011,6 +3266,10 @@ export function VideoPlayerModal({
                         onToggleFullscreen={handleToggleFullscreen}
                         onSeekTo={handleSeekTo}
                         onHudVisibilityChange={setCustomHudVisible}
+                        hardsubMaskEnabled={hardsubMaskEnabled}
+                        onToggleHardsubMask={handleToggleHardsubMask}
+                        onOpenMoments={() => setMomentsDrawerOpen(true)}
+                        momentCount={momentClips.length}
                       />
                     </>
                   ) : (
@@ -2046,12 +3305,27 @@ export function VideoPlayerModal({
                     </>
                   )}
                   {isBuffering && streamKind === 'video' && (
-                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35 z-20">
-                      <div className="flex flex-col items-center gap-2 px-4 py-3 rounded-2xl bg-[#0e0b16]/85 border border-[#a855f7]/35">
-                        <div className="w-7 h-7 rounded-full border-2 border-[#d946ef] border-t-transparent animate-spin" />
-                        <span className="text-[11px] font-semibold text-[#e9d5ff]">
-                          Buffering stream...
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/32 z-20">
+                      <div className="pointer-events-auto flex flex-col items-center gap-2.5 px-5 py-3.5 rounded-2xl bg-[#0e0b16]/92 border border-white/15 shadow-2xl">
+                        <span
+                          aria-hidden="true"
+                          className="w-7 h-7 rounded-full border-[2.5px] border-white/20 border-t-[var(--soraka-accent-2)] animate-spin"
+                        />
+                        <span className="text-[11px] font-semibold text-white/95">
+                          {uiLanguage === 'bn' ? 'স্ট্রীম বাফার হচ্ছে...' : 'Buffering stream...'}
                         </span>
+                        <button
+                          type="button"
+                          data-testid="switch-faster-mirror-btn"
+                          onClick={() => {
+                            stallSinceMsRef.current = 0;
+                            setIsBuffering(false);
+                            void handleVideoPlaybackFailureRef.current();
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#a855f7]/25 hover:bg-[#a855f7]/45 border border-[#d946ef]/45 text-[10px] font-bold text-[#f0abfc] transition-colors"
+                        >
+                          {uiLanguage === 'bn' ? 'দ্রুত মিরর পরিবর্তন করুন' : 'Switch Faster Mirror'}
+                        </button>
                       </div>
                     </div>
                   )}
@@ -2197,16 +3471,32 @@ export function VideoPlayerModal({
                 </button>
               )}
 
+              {/* Sleek Zero-Blur Hardsub Cover Shade Bar (Masks burned-in foreign subtitles cleanly) */}
+              {hardsubMaskEnabled && (
+                <div
+                  data-testid="hardsub-mask-bar"
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 transition-opacity duration-200 ${
+                    isStageFullscreen ? 'h-[20%] min-h-[72px] max-h-[160px]' : 'h-[17%] min-h-[54px] max-h-[115px]'
+                  } bg-gradient-to-t from-black via-black/95 to-transparent`}
+                />
+              )}
+
               {/* Synced Online Subtitle Overlay (Stays 100% visible in Fullscreen!) */}
               {subtitlesEnabled && activeVisibleSubCues.length > 0 && (
                 <div
                   data-testid="subtitle-overlay"
                   aria-live="polite"
-                  className={`pointer-events-none absolute inset-x-0 z-30 flex flex-col items-center gap-1 px-4 sm:px-10 text-center transition-all duration-200 ${
-                    subPrefs.verticalPosition === 'raised'
+                  className={`pointer-events-none absolute inset-x-0 z-30 flex flex-col items-center gap-1 px-4 sm:px-10 text-center transition-[bottom] duration-200 ${
+                    subPrefs.verticalPosition === 'raised' ||
+                    isLikelyHardsubSource(`${activeProvider} ${activeServerLabel}`)
                       ? isStageFullscreen
-                        ? 'bottom-28 sm:bottom-32'
-                        : 'bottom-20 sm:bottom-24'
+                        ? customHudVisible
+                          ? 'bottom-28 sm:bottom-36'
+                          : 'bottom-16 sm:bottom-24'
+                        : customHudVisible
+                          ? 'bottom-24 sm:bottom-28'
+                          : 'bottom-14 sm:bottom-20'
                       : isDirectVideoStream
                         ? customHudVisible
                           ? isStageFullscreen
@@ -2248,7 +3538,7 @@ export function VideoPlayerModal({
                           ? 'bg-transparent [text-shadow:0_2px_6px_rgba(0,0,0,0.98),0_0_3px_#000,0_0_8px_#000]'
                           : subPrefs.bgOpacity === 'solid'
                             ? 'bg-black/95 shadow-lg'
-                            : 'bg-black/75 backdrop-blur-[2px] shadow-md'
+                            : 'bg-black/88 shadow-md'
                       }`}
                     >
                       {cue.text}
@@ -2256,6 +3546,42 @@ export function VideoPlayerModal({
                   ))}
                 </div>
               )}
+
+              {/* Near-End Floating Up Next Card (final 10 seconds of episode) */}
+              {upNextCountdown === null &&
+                hasNextEpisode &&
+                nextEpisodeObj &&
+                streamKind === 'video' &&
+                videoDuration > 45 &&
+                videoDuration - currentTime > 0.5 &&
+                videoDuration - currentTime <= 10 &&
+                nearEndDismissedForEp !== currentEpisode.number && (
+                  <div className="absolute bottom-20 right-4 sm:right-6 z-30 w-64 sm:w-72 rounded-2xl bg-[#0e0b16]/95 border border-[#d946ef]/50 p-3.5 shadow-[0_14px_40px_rgba(0,0,0,0.8)] space-y-2.5 animate-fade-in">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#d946ef]">
+                        Up Next · {Math.ceil(videoDuration - currentTime)}s
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setNearEndDismissedForEp(currentEpisode.number)}
+                        aria-label="Dismiss Up Next prompt"
+                        className="text-[#9BA1AE] hover:text-white p-0.5 rounded"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <p className="text-xs sm:text-sm font-bold text-white line-clamp-1">
+                      Episode {nextEpisodeObj.number}: {nextEpisodeObj.title}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectEpisode(nextEpisodeObj.number)}
+                      className="soraka-btn-primary w-full py-2 text-xs font-bold rounded-xl text-white"
+                    >
+                      Play Next Episode
+                    </button>
+                  </div>
+                )}
 
               {/* Auto-Next Countdown Overlay */}
               {upNextCountdown !== null && hasNextEpisode && nextEpisodeObj && (
@@ -2287,46 +3613,103 @@ export function VideoPlayerModal({
                 </div>
               )}
 
-              {/* Subtitle Drawer mounted inside Fullscreen stage when Fullscreen is active */}
+              {/* Subtitle & Audio Track Drawers mounted inside Fullscreen stage when Fullscreen is active */}
               {isStageFullscreen && (
-                <SubtitleDrawer
-                  containerMode="absolute"
-                  isOpen={subDrawerOpen}
-                  onClose={() => setSubDrawerOpen(false)}
-                  defaultTitle={parsedSubQuery.baseTitle}
-                  defaultSeason={parsedSubQuery.season}
-                  defaultEpisode={parsedSubQuery.episode}
-                  mediaType={item.mediaType}
-                  subtitlesEnabled={subtitlesEnabled}
-                  onToggleEnabled={(enabled) => {
-                    setSubtitlesEnabled(enabled);
-                    flashControlFeedback(enabled ? 'Subtitles Enabled (CC)' : 'Subtitles Hidden (CC OFF)');
-                  }}
-                  tracks={subTracks}
-                  availableLanguages={subLanguages}
-                  resolvedTitle={subResolvedTitle}
-                  searching={subSearching}
-                  searchError={subSearchError}
-                  activeTrack={activeSubTrack}
-                  activeCues={activeSubCues}
-                  loadingTrackId={loadingSubTrackId}
-                  translatingLang={translatingSubLang}
-                  offsetSeconds={subOffsetSec}
-                  onOffsetChange={(next) => setSubOffsetSec(next)}
-                  prefs={subPrefs}
-                  onUpdatePrefs={handleUpdateSubPrefs}
-                  onSearch={(q, s, e) => void runOnlineSubtitleSearch(q, s, e)}
-                  onSelectTrack={(track) => void handleSelectSubtitleTrack(track)}
-                  onTranslateActive={(lang) => void handleTranslateActiveSubtitle(lang)}
-                  onRestoreOriginal={handleRestoreOriginalSubtitle}
-                  hasOriginalTrack={Boolean(originalSubTrackRef.current && originalSubCuesRef.current.length > 0)}
-                  onUploadLocalFile={handleUploadLocalSubtitle}
-                />
+                <>
+                  <SubtitleDrawer
+                    containerMode="absolute"
+                    isOpen={subDrawerOpen}
+                    onClose={() => setSubDrawerOpen(false)}
+                    defaultTitle={parsedSubQuery.baseTitle}
+                    defaultSeason={parsedSubQuery.season}
+                    defaultEpisode={parsedSubQuery.episode}
+                    mediaType={item.mediaType}
+                    subtitlesEnabled={subtitlesEnabled}
+                    onToggleEnabled={(enabled) => {
+                      setSubtitlesEnabled(enabled);
+                      handleUpdateSubPrefs({
+                        preferredLang: enabled
+                          ? activeSubTrack?.languageCode || (uiLanguage === 'bn' ? 'bn' : 'en')
+                          : 'off',
+                      });
+                      if (enabled && activeSubCues.length === 0 && subTracks.length > 0) {
+                        const best = getOrderedSubtitleCandidates(
+                          subTracks,
+                          '',
+                          uiLanguage === 'bn' ? 'bn' : 'en'
+                        )[0];
+                        if (best) void handleSelectSubtitleTrack(best);
+                      }
+                      flashControlFeedback(enabled ? 'Subtitles Enabled (CC)' : 'Subtitles Hidden (CC OFF)');
+                    }}
+                    tracks={subTracks}
+                    availableLanguages={subLanguages}
+                    resolvedTitle={subResolvedTitle}
+                    searching={subSearching}
+                    searchError={subSearchError}
+                    activeTrack={activeSubTrack}
+                    activeCues={activeSubCues}
+                    loadingTrackId={loadingSubTrackId}
+                    translatingLang={translatingSubLang}
+                    offsetSeconds={subOffsetSec}
+                    onOffsetChange={handleSubOffsetChange}
+                    speedFactor={subSpeedFactor}
+                    onSpeedFactorChange={handleSubSpeedFactorChange}
+                    syncDiagnostic={subtitleSyncDiagnostic}
+                    onTryNextTrack={subTracks.length > 1 ? handleTryNextSubtitleTrack : undefined}
+                    isIframeMode={!isDirectVideoStream}
+                    iframeClockSec={subClockSec}
+                    iframeClockRunning={iframeSubRunning}
+                    onToggleIframeClock={() => setIframeSubRunning((v) => !v)}
+                    onResetIframeClock={(sec) => setSubClockSec(typeof sec === 'number' ? Math.max(0, sec) : 0)}
+                    prefs={subPrefs}
+                    onUpdatePrefs={handleUpdateSubPrefs}
+                    onSearch={(q, s, e) => void runOnlineSubtitleSearch(q, s, e)}
+                    onSelectTrack={(track) => void handleSelectSubtitleTrack(track)}
+                    onTranslateActive={(lang) => void handleTranslateActiveSubtitle(lang)}
+                    onRestoreOriginal={handleRestoreOriginalSubtitle}
+                    hasOriginalTrack={Boolean(originalSubTrackRef.current && originalSubCuesRef.current.length > 0)}
+                    onUploadLocalFile={handleUploadLocalSubtitle}
+                  />
+                  <AudioTrackDrawer
+                    containerMode="absolute"
+                    isOpen={audioDrawerOpen}
+                    onClose={() => setAudioDrawerOpen(false)}
+                    title={item.title}
+                    episodeLabel={`Ep. ${currentEpisode.number}`}
+                    tracks={availableAudioTracks}
+                    activeTrack={activeAudioTrack}
+                    preparingTrackId={preparingAudioTrackId}
+                    audioError={audioTrackError}
+                    dubCueCount={audioDubCues.length}
+                    isDubSpeaking={isDubSpeaking}
+                    subtitlesEnabled={subtitlesEnabled}
+                    activeSubtitleLabel={activeSubTrack?.languageNative || null}
+                    onOpenSubtitles={() => setSubDrawerOpen(true)}
+                    mixerPrefs={audioMixerPrefs}
+                    onUpdateMixerPrefs={handleUpdateAudioMixerPrefs}
+                    onSelectTrack={(track) => void handleSelectAudioTrack(track)}
+                  />
+                  <MomentClipsDrawer
+                    containerMode="absolute"
+                    isOpen={momentsDrawerOpen}
+                    onClose={() => setMomentsDrawerOpen(false)}
+                    mediaTitle={item.title}
+                    currentEpisodeNumber={currentEpisode.number}
+                    currentTime={currentTime}
+                    clips={momentClips}
+                    onSaveMoment={handleSaveMomentClip}
+                    onJumpToMoment={handleJumpToMomentClip}
+                    onDeleteMoment={handleDeleteMomentClip}
+                  />
+                </>
               )}
             </div>
 
-            {/* Compact Subtitle Sync Bar (shown when subtitles active on iframe embeds or when offset adjusted) */}
-            {activeSubTrack && activeSubCues.length > 0 && subtitlesEnabled && !isDirectVideoStream && (
+            {/* Compact Audio + Subtitle Sync Bar (shown on iframe embeds whenever CC Subtitles or Multi-Language Audio is active) */}
+            {!isDirectVideoStream &&
+              ((activeSubTrack && activeSubCues.length > 0 && subtitlesEnabled) ||
+                (activeAudioTrack.source === 'live-dub' && audioDubCues.length > 0)) && (
               <div
                 data-testid="iframe-subtitle-sync-bar"
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#120d21] border border-[#a855f7]/35 px-3 py-2 text-xs"
@@ -2335,7 +3718,7 @@ export function VideoPlayerModal({
                   <button
                     type="button"
                     onClick={() => setIframeSubRunning((v) => !v)}
-                    aria-label={iframeSubRunning ? 'Pause subtitle timer' : 'Play subtitle timer'}
+                    aria-label={iframeSubRunning ? 'Pause sync timer' : 'Play sync timer'}
                     className="p-1.5 rounded-lg bg-[#a855f7] hover:bg-[#9333ea] text-white shrink-0"
                   >
                     {iframeSubRunning ? (
@@ -2348,7 +3731,11 @@ export function VideoPlayerModal({
                     {formatDuration(subClockSec)}
                   </span>
                   <span className="text-[11px] text-[#CBD0DA] truncate">
-                    CC Sync · {activeSubTrack.languageNative}
+                    {activeAudioTrack.source === 'live-dub' && audioDubCues.length > 0 && activeSubTrack && subtitlesEnabled
+                      ? `Audio (${activeAudioTrack.nativeLabel}) + CC (${activeSubTrack.languageNative})`
+                      : activeAudioTrack.source === 'live-dub' && audioDubCues.length > 0
+                        ? `Audio Sync · ${activeAudioTrack.nativeLabel}`
+                        : `CC Sync · ${activeSubTrack?.languageNative || ''}`}
                     {subOffsetSec !== 0 ? ` (${subOffsetSec > 0 ? '+' : ''}${subOffsetSec.toFixed(1)}s)` : ''}
                   </span>
                 </div>
@@ -2367,12 +3754,21 @@ export function VideoPlayerModal({
                   <button
                     type="button"
                     onClick={() => setSubClockSec(0)}
-                    title="Reset subtitle timer to 00:00"
-                    aria-label="Reset subtitle timer"
+                    title="Reset timer to 00:00"
+                    aria-label="Reset sync timer"
                     className="p-1.5 rounded-md bg-[#1d1533] hover:bg-[#2a1f47] text-[#CBD0DA] border border-white/10"
                   >
                     <RotateCcw className="w-3 h-3" aria-hidden="true" />
                   </button>
+                  {activeAudioTrack.source === 'live-dub' && (
+                    <button
+                      type="button"
+                      onClick={() => setAudioDrawerOpen(true)}
+                      className="px-2.5 py-1 rounded-md bg-[#a855f7]/25 hover:bg-[#a855f7]/40 text-[11px] font-bold text-[#f0abfc] border border-[#a855f7]/40"
+                    >
+                      Audio
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setSubDrawerOpen(true)}
@@ -2657,40 +4053,93 @@ export function VideoPlayerModal({
         </div>
       </div>
 
-      {/* Online Subtitles (CC) Drawer (when not in stage fullscreen) */}
+      {/* Online Subtitles (CC) & Multi-Language Audio Track Drawers (Portaled when not in stage fullscreen) */}
       {!isStageFullscreen && (
-        <SubtitleDrawer
-          isOpen={subDrawerOpen}
-          onClose={() => setSubDrawerOpen(false)}
-          defaultTitle={parsedSubQuery.baseTitle}
-          defaultSeason={parsedSubQuery.season}
-          defaultEpisode={parsedSubQuery.episode}
-          mediaType={item.mediaType}
-          subtitlesEnabled={subtitlesEnabled}
-          onToggleEnabled={(enabled) => {
-            setSubtitlesEnabled(enabled);
-            flashControlFeedback(enabled ? 'Subtitles Enabled (CC)' : 'Subtitles Hidden (CC OFF)');
-          }}
-          tracks={subTracks}
-          availableLanguages={subLanguages}
-          resolvedTitle={subResolvedTitle}
-          searching={subSearching}
-          searchError={subSearchError}
-          activeTrack={activeSubTrack}
-          activeCues={activeSubCues}
-          loadingTrackId={loadingSubTrackId}
-          translatingLang={translatingSubLang}
-          offsetSeconds={subOffsetSec}
-          onOffsetChange={(next) => setSubOffsetSec(next)}
-          prefs={subPrefs}
-          onUpdatePrefs={handleUpdateSubPrefs}
-          onSearch={(q, s, e) => void runOnlineSubtitleSearch(q, s, e)}
-          onSelectTrack={(track) => void handleSelectSubtitleTrack(track)}
-          onTranslateActive={(lang) => void handleTranslateActiveSubtitle(lang)}
-          onRestoreOriginal={handleRestoreOriginalSubtitle}
-          hasOriginalTrack={Boolean(originalSubTrackRef.current && originalSubCuesRef.current.length > 0)}
-          onUploadLocalFile={handleUploadLocalSubtitle}
-        />
+        <>
+          <SubtitleDrawer
+            isOpen={subDrawerOpen}
+            onClose={() => setSubDrawerOpen(false)}
+            defaultTitle={parsedSubQuery.baseTitle}
+            defaultSeason={parsedSubQuery.season}
+            defaultEpisode={parsedSubQuery.episode}
+            mediaType={item.mediaType}
+            subtitlesEnabled={subtitlesEnabled}
+            onToggleEnabled={(enabled) => {
+              setSubtitlesEnabled(enabled);
+              handleUpdateSubPrefs({
+                preferredLang: enabled
+                  ? activeSubTrack?.languageCode || (uiLanguage === 'bn' ? 'bn' : 'en')
+                  : 'off',
+              });
+              if (enabled && activeSubCues.length === 0 && subTracks.length > 0) {
+                const best = getOrderedSubtitleCandidates(
+                  subTracks,
+                  '',
+                  uiLanguage === 'bn' ? 'bn' : 'en'
+                )[0];
+                if (best) void handleSelectSubtitleTrack(best);
+              }
+              flashControlFeedback(enabled ? 'Subtitles Enabled (CC)' : 'Subtitles Hidden (CC OFF)');
+            }}
+            tracks={subTracks}
+            availableLanguages={subLanguages}
+            resolvedTitle={subResolvedTitle}
+            searching={subSearching}
+            searchError={subSearchError}
+            activeTrack={activeSubTrack}
+            activeCues={activeSubCues}
+            loadingTrackId={loadingSubTrackId}
+            translatingLang={translatingSubLang}
+            offsetSeconds={subOffsetSec}
+            onOffsetChange={handleSubOffsetChange}
+            speedFactor={subSpeedFactor}
+            onSpeedFactorChange={handleSubSpeedFactorChange}
+            syncDiagnostic={subtitleSyncDiagnostic}
+            onTryNextTrack={subTracks.length > 1 ? handleTryNextSubtitleTrack : undefined}
+            isIframeMode={!isDirectVideoStream}
+            iframeClockSec={subClockSec}
+            iframeClockRunning={iframeSubRunning}
+            onToggleIframeClock={() => setIframeSubRunning((v) => !v)}
+            onResetIframeClock={(sec) => setSubClockSec(typeof sec === 'number' ? Math.max(0, sec) : 0)}
+            prefs={subPrefs}
+            onUpdatePrefs={handleUpdateSubPrefs}
+            onSearch={(q, s, e) => void runOnlineSubtitleSearch(q, s, e)}
+            onSelectTrack={(track) => void handleSelectSubtitleTrack(track)}
+            onTranslateActive={(lang) => void handleTranslateActiveSubtitle(lang)}
+            onRestoreOriginal={handleRestoreOriginalSubtitle}
+            hasOriginalTrack={Boolean(originalSubTrackRef.current && originalSubCuesRef.current.length > 0)}
+            onUploadLocalFile={handleUploadLocalSubtitle}
+          />
+          <AudioTrackDrawer
+            isOpen={audioDrawerOpen}
+            onClose={() => setAudioDrawerOpen(false)}
+            title={item.title}
+            episodeLabel={`Ep. ${currentEpisode.number}`}
+            tracks={availableAudioTracks}
+            activeTrack={activeAudioTrack}
+            preparingTrackId={preparingAudioTrackId}
+            audioError={audioTrackError}
+            dubCueCount={audioDubCues.length}
+            isDubSpeaking={isDubSpeaking}
+            subtitlesEnabled={subtitlesEnabled}
+            activeSubtitleLabel={activeSubTrack?.languageNative || null}
+            onOpenSubtitles={() => setSubDrawerOpen(true)}
+            mixerPrefs={audioMixerPrefs}
+            onUpdateMixerPrefs={handleUpdateAudioMixerPrefs}
+            onSelectTrack={(track) => void handleSelectAudioTrack(track)}
+          />
+          <MomentClipsDrawer
+            isOpen={momentsDrawerOpen}
+            onClose={() => setMomentsDrawerOpen(false)}
+            mediaTitle={item.title}
+            currentEpisodeNumber={currentEpisode.number}
+            currentTime={currentTime}
+            clips={momentClips}
+            onSaveMoment={handleSaveMomentClip}
+            onJumpToMoment={handleJumpToMomentClip}
+            onDeleteMoment={handleDeleteMomentClip}
+          />
+        </>
       )}
     </div>
   );

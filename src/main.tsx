@@ -57,8 +57,12 @@ if (typeof window !== 'undefined') {
   }
 }
 
+import { FestivalProvider } from './context/FestivalContext';
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <FestivalProvider>
+      <App />
+    </FestivalProvider>
   </StrictMode>
 );

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Globe, Lock, Search, ShieldAlert, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { Globe, Lock, ShieldAlert, ShieldCheck, Sparkles } from 'lucide-react';
 import { ALL_GENRES, WORLDWIDE_CATALOG } from '../data/catalog';
 import { useI18n } from '../context/I18nContext';
 import { usePlatform } from '../context/PlatformContext';
@@ -11,7 +11,13 @@ import type {
 } from '../types/media';
 import { filterHomepageSfwItems, isAdultMediaItem, isAdultSearchIntent } from '../utils/ageVerification';
 import { filterAndRankMedia } from '../utils/search';
+import {
+  createTimedSearchCache,
+  pickSurpriseMedia,
+  recordRecentSearch,
+} from '../utils/searchExperience';
 import { AgeVerificationModal } from './AgeVerificationModal';
+import { InstantSearchBar } from './InstantSearchBar';
 import { MediaCard } from './MediaCard';
 import { SmartDropdown } from './SmartDropdown';
 
@@ -20,7 +26,17 @@ interface SearchExploreViewProps {
   initialType?: MediaType | 'All';
   initialQuery?: string;
   onSelectMedia: (item: MediaItem) => void;
+  onOpenMatureHub?: () => void;
 }
+
+interface ClientSearchCacheEntry {
+  items: MediaItem[];
+  sourcesQueried: string[];
+  adultGateSuggested: boolean;
+  hiddenAdultCount: number;
+}
+
+const clientUniversalSearchCache = createTimedSearchCache<ClientSearchCacheEntry>(80, 5 * 60 * 1000);
 
 const WORLDWIDE_STANDARD_GENRES = Array.from(
   new Set([
@@ -49,6 +65,7 @@ export function SearchExploreView({
   initialType = 'All',
   initialQuery = '',
   onSelectMedia,
+  onOpenMatureHub,
 }: SearchExploreViewProps) {
   const { locale } = useI18n();
   const isBn = locale === 'bn';
@@ -58,20 +75,31 @@ export function SearchExploreView({
     registerMediaItems,
     ageVerified18,
     revokeAgeVerification18,
+    setMatureHubHidden,
     activeFamilyProfile,
   } = usePlatform();
   const isKidsMode = Boolean(activeFamilyProfile?.kidsSafe);
   const canIncludeAdult = ageVerified18 && !isKidsMode;
 
   const [query, setQuery] = useState(initialQuery);
+  const deferredQuery = useDeferredValue(query);
+  const trimmedQuery = deferredQuery.trim();
+  const hasSearchQuery = trimmedQuery.length >= 2;
+
   const [mode, setMode] = useState<SearchMode>(initialMode);
   const [mediaType, setMediaType] = useState<MediaType | 'All'>(initialType);
   const [origin, setOrigin] = useState<MediaOrigin | 'All'>('All');
   const [language, setLanguage] = useState<string>('All');
   const [genre, setGenre] = useState<string>('All');
-  const [universalResults, setUniversalResults] = useState<MediaItem[] | null>(null);
+  const [universalResults, setUniversalResults] = useState<{
+    queryKey: string;
+    items: MediaItem[];
+  } | null>(null);
   const [browseItems, setBrowseItems] = useState<MediaItem[]>([]);
-  const [sourcesQueried, setSourcesQueried] = useState<string[]>(['MAL / Shikimori Worldwide', 'soraka.tv Live Index']);
+  const [sourcesQueried, setSourcesQueried] = useState<string[]>([
+    'MAL / Shikimori Worldwide',
+    'soraka.tv Live Index',
+  ]);
   const [isSearching, setIsSearching] = useState(false);
   const [adultGateSuggested, setAdultGateSuggested] = useState(false);
   const [hiddenAdultCount, setHiddenAdultCount] = useState(0);
@@ -97,10 +125,25 @@ export function SearchExploreView({
     }
   }, [canIncludeAdult, genre]);
 
-  // Load worldwide popular SFW catalog when Search is opened with empty query
+  // Load worldwide popular catalog when Search is opened with empty/1-char query.
+  // Crucially depends on `hasSearchQuery` (boolean), NOT raw `query`, so typing a single
+  // character like "a" NEVER cancels or re-fetches the browse feed!
   useEffect(() => {
-    if (query.trim().length >= 2) return;
+    if (hasSearchQuery) return;
     const controller = new AbortController();
+    const wantsAdultBrowse =
+      canIncludeAdult && (ADULT_SEARCH_ONLY_GENRES.includes(genre) || genre === 'Ecchi');
+    const browseKey = `browse|${mode}|${mediaType}|${origin}|${genre}|${language}|${wantsAdultBrowse ? '18' : 'sfw'}`;
+    const cached = clientUniversalSearchCache.get(browseKey);
+    if (cached) {
+      setBrowseItems(cached.items);
+      setSourcesQueried(cached.sourcesQueried);
+      setAdultGateSuggested(cached.adultGateSuggested && !isKidsMode);
+      setHiddenAdultCount(0);
+      setIsSearching(false);
+      return;
+    }
+
     setIsSearching(true);
     const params = new URLSearchParams({
       browse: '1',
@@ -109,18 +152,27 @@ export function SearchExploreView({
       origin,
       genre,
       language,
-      includeAdult: '0',
+      includeAdult: wantsAdultBrowse ? '1' : '0',
     });
     fetch(`/api/universal-search?${params.toString()}`, { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (Array.isArray(data?.items)) {
-          const safe = filterHomepageSfwItems(data.items as MediaItem[]);
+          const safe = wantsAdultBrowse
+            ? (data.items as MediaItem[])
+            : filterHomepageSfwItems(data.items as MediaItem[]);
+          const sources = Array.isArray(data?.sourcesQueried)
+            ? (data.sourcesQueried as string[])
+            : ['MAL / Shikimori Worldwide', 'soraka.tv Live Index'];
           setBrowseItems(safe);
+          setSourcesQueried(sources);
           registerMediaItems(safe);
-        }
-        if (Array.isArray(data?.sourcesQueried)) {
-          setSourcesQueried(data.sourcesQueried);
+          clientUniversalSearchCache.set(browseKey, {
+            items: safe,
+            sourcesQueried: sources,
+            adultGateSuggested: Boolean(data?.adultGateSuggested),
+            hiddenAdultCount: 0,
+          });
         }
         setAdultGateSuggested(Boolean(data?.adultGateSuggested) && !isKidsMode);
         setHiddenAdultCount(0);
@@ -133,12 +185,25 @@ export function SearchExploreView({
       });
 
     return () => controller.abort();
-  }, [genre, isKidsMode, language, mediaType, mode, origin, query, registerMediaItems]);
+  }, [canIncludeAdult, genre, hasSearchQuery, isKidsMode, language, mediaType, mode, origin, registerMediaItems]);
 
-  // Query backend Worldwide Search when query >= 2 chars across AniList, MAL/Shikimori, Kitsu, MangaDex, Sanka & Komiku
+  const activeQueryKey = `${trimmedQuery.toLowerCase()}|${mode}|${mediaType}|${origin}|${genre}|${language}|${canIncludeAdult ? '1' : '0'}`;
+
+  // Query backend Worldwide Search when query >= 2 chars with instant client-side cache + smart debounce
   useEffect(() => {
-    if (query.trim().length < 2) {
+    if (!hasSearchQuery) {
       setUniversalResults(null);
+      setIsSearching(false);
+      return;
+    }
+
+    const cached = clientUniversalSearchCache.get(activeQueryKey);
+    if (cached) {
+      setUniversalResults({ queryKey: activeQueryKey, items: cached.items });
+      setSourcesQueried(cached.sourcesQueried);
+      setAdultGateSuggested(!canIncludeAdult && !isKidsMode && cached.adultGateSuggested);
+      setHiddenAdultCount(!canIncludeAdult && !isKidsMode ? cached.hiddenAdultCount : 0);
+      setIsSearching(false);
       return;
     }
 
@@ -147,7 +212,7 @@ export function SearchExploreView({
       setIsSearching(true);
       try {
         const params = new URLSearchParams({
-          q: query.trim(),
+          q: trimmedQuery,
           mode,
           type: mediaType,
           origin,
@@ -164,42 +229,53 @@ export function SearchExploreView({
             const safeItems: MediaItem[] = canIncludeAdult
               ? data.items
               : filterHomepageSfwItems(data.items);
-            setUniversalResults(safeItems);
+            const sources = Array.isArray(data?.sourcesQueried)
+              ? (data.sourcesQueried as string[])
+              : ['MAL / Shikimori Worldwide'];
+            const nextAdultGate = Boolean(data?.adultGateSuggested);
+            const nextHiddenCount = Number(data?.hiddenAdultCount || 0);
+
+            setUniversalResults({ queryKey: activeQueryKey, items: safeItems });
+            setSourcesQueried(sources);
+            setAdultGateSuggested(!canIncludeAdult && !isKidsMode && nextAdultGate);
+            setHiddenAdultCount(!canIncludeAdult && !isKidsMode ? nextHiddenCount : 0);
+            clientUniversalSearchCache.set(activeQueryKey, {
+              items: safeItems,
+              sourcesQueried: sources,
+              adultGateSuggested: nextAdultGate,
+              hiddenAdultCount: nextHiddenCount,
+            });
+            recordRecentSearch(trimmedQuery);
             // Register only SFW items into global extraCatalogItems so adult titles NEVER leak onto homepage/recommendations
             registerMediaItems(filterHomepageSfwItems(safeItems));
           }
-          if (Array.isArray(data?.sourcesQueried)) {
-            setSourcesQueried(data.sourcesQueried);
-          }
-          setAdultGateSuggested(
-            !canIncludeAdult && !isKidsMode && Boolean(data?.adultGateSuggested)
-          );
-          setHiddenAdultCount(
-            !canIncludeAdult && !isKidsMode ? Number(data?.hiddenAdultCount || 0) : 0
-          );
         }
       } catch {
         // Fallback to local instant filtering when aborted or offline
       } finally {
-        setIsSearching(false);
+        if (!controller.signal.aborted) {
+          setIsSearching(false);
+        }
       }
-    }, 200);
+    }, 300);
 
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     };
   }, [
+    activeQueryKey,
     canIncludeAdult,
     genre,
+    hasSearchQuery,
     isKidsMode,
     language,
     mediaType,
     mode,
     origin,
-    query,
     registerMediaItems,
     searchTick,
+    trimmedQuery,
   ]);
 
   const baseLiveCatalog = useMemo(() => {
@@ -213,18 +289,54 @@ export function SearchExploreView({
   }, [browseItems, extraCatalogItems]);
 
   const displayedItems = useMemo(() => {
-    if (query.trim().length >= 2 && universalResults) {
-      return canIncludeAdult ? universalResults : filterHomepageSfwItems(universalResults);
+    if (hasSearchQuery && universalResults && universalResults.queryKey === activeQueryKey) {
+      return canIncludeAdult
+        ? universalResults.items
+        : filterHomepageSfwItems(universalResults.items);
     }
     return filterAndRankMedia(baseLiveCatalog, {
-      query,
+      query: deferredQuery,
       mode,
       mediaType,
       origin,
       genre,
       language,
     });
-  }, [baseLiveCatalog, canIncludeAdult, genre, language, mediaType, mode, origin, query, universalResults]);
+  }, [
+    activeQueryKey,
+    baseLiveCatalog,
+    canIncludeAdult,
+    deferredQuery,
+    genre,
+    hasSearchQuery,
+    language,
+    mediaType,
+    mode,
+    origin,
+    universalResults,
+  ]);
+
+  const handleSurpriseMe = useCallback(() => {
+    const picked = pickSurpriseMedia(baseLiveCatalog, {
+      genre,
+      mediaTypes:
+        mediaType !== 'All'
+          ? [mediaType]
+          : mode === 'normal'
+            ? ['Anime', 'Donghua', 'Movie']
+            : undefined,
+    });
+    if (picked) {
+      onSelectMedia(picked);
+    }
+  }, [baseLiveCatalog, genre, mediaType, mode, onSelectMedia]);
+
+  const handleQuerySubmit = useCallback((submitted: string) => {
+    setQuery(submitted);
+    if (submitted.trim().length >= 2) {
+      setSearchTick((t) => t + 1);
+    }
+  }, []);
 
   const formatOptions: Array<MediaType | 'All'> =
     mode === 'normal'
@@ -261,11 +373,11 @@ export function SearchExploreView({
   const showAdultPromptBanner =
     !isKidsMode &&
     !canIncludeAdult &&
-    query.trim().length >= 2 &&
-    (isAdultSearchIntent(query, genre) || (adultGateSuggested && displayedItems.length < 4));
+    hasSearchQuery &&
+    (isAdultSearchIntent(trimmedQuery, genre) || (adultGateSuggested && displayedItems.length < 4));
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 pb-24 md:pb-16 space-y-6 animate-fade-in">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 pb-12 xl:pb-14 space-y-6 animate-fade-in">
       {/* Header & Mode Switcher */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div className="space-y-1.5">
@@ -285,16 +397,31 @@ export function SearchExploreView({
           {/* 18+ One-Time Verification Status Control (Search-Only) */}
           {!isKidsMode && (
             canIncludeAdult ? (
-              <button
-                type="button"
-                onClick={() => revokeAgeVerification18()}
-                aria-label="18+ search unlocked, click to lock"
-                title={isBn ? '১৮+ সার্চ আনলক আছে (লক করতে ট্যাপ করুন)' : '18+ Search Verified (click to lock)'}
-                className="px-3 py-2 text-xs font-semibold rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/35 flex items-center gap-1.5 min-h-[40px] transition-colors"
-              >
-                <ShieldCheck className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
-                <span>{isBn ? '১৮+ সার্চ চালু' : '18+ Search On'}</span>
-              </button>
+              <>
+                {onOpenMatureHub && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMatureHubHidden(false);
+                      onOpenMatureHub();
+                    }}
+                    className="px-3 py-2 text-xs font-semibold rounded-xl bg-[#a855f7]/20 hover:bg-[#a855f7]/35 text-[#f0abfc] border border-[#d946ef]/40 flex items-center gap-1.5 min-h-[40px] transition-colors"
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5 text-[#d946ef]" aria-hidden="true" />
+                    <span>{isBn ? '১৮+ হাব খুলুন' : 'Open 18+ Hub'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => revokeAgeVerification18()}
+                  aria-label="18+ search unlocked, click to lock"
+                  title={isBn ? '১৮+ সার্চ আনলক আছে (লক করতে ট্যাপ করুন)' : '18+ Search Verified (click to lock)'}
+                  className="px-3 py-2 text-xs font-semibold rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/35 flex items-center gap-1.5 min-h-[40px] transition-colors"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
+                  <span>{isBn ? '১৮+ সার্চ চালু' : '18+ Search On'}</span>
+                </button>
+              </>
             ) : (
               <button
                 type="button"
@@ -352,35 +479,24 @@ export function SearchExploreView({
         </div>
       </div>
 
-      {/* Search Input Bar */}
-      <div className="relative">
-        <Search
-          className="w-5 h-5 text-[#c084fc] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
-          aria-hidden="true"
-        />
-        <input
-          type="search"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          aria-label="Search anime, manga, manhwa, manhua, or native titles"
-          placeholder={
-            mode === 'universal'
-              ? 'Search ANY anime, manga, manhwa, or manhua (e.g. Jujutsu Kaisen, One Piece, Berserk, Solo Leveling)...'
-              : 'Search anime, donghua, or movies (e.g. Jujutsu Kaisen, Naruto, Demon Slayer)...'
-          }
-          className="w-full pl-12 pr-12 py-3.5 bg-[#0e0b16] border border-[#a855f7]/25 focus:border-[#a855f7] rounded-xl text-sm sm:text-base text-[#F4F5F7] placeholder-[#9BA1AE] focus:outline-none transition-colors [&::-webkit-search-cancel-button]:hidden"
-        />
-        {query && (
-          <button
-            type="button"
-            aria-label="Clear search query"
-            onClick={() => setQuery('')}
-            className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-[#9BA1AE] hover:text-white rounded-lg"
-          >
-            <X className="w-4 h-4" aria-hidden="true" />
-          </button>
-        )}
-      </div>
+      {/* Zero-Lag Isolated Search Input Bar with Instant Suggestions, Recent & Trending */}
+      <InstantSearchBar
+        variant="inline"
+        initialValue={query}
+        onQueryChange={setQuery}
+        onSubmitQuery={handleQuerySubmit}
+        onSelectSuggestion={onSelectMedia}
+        onSurpriseMe={handleSurpriseMe}
+        catalog={baseLiveCatalog}
+        includeAdult={canIncludeAdult}
+        isBn={isBn}
+        ariaLabel="Search anime, manga, manhwa, manhua, or native titles"
+        placeholder={
+          mode === 'universal'
+            ? 'Search ANY anime, manga, manhwa, or manhua (e.g. Jujutsu Kaisen, One Piece, Berserk, Solo Leveling)...'
+            : 'Search anime, donghua, or movies (e.g. Jujutsu Kaisen, Naruto, Demon Slayer)...'
+        }
+      />
 
       {/* One-Time 18+ Age Verification Prompt Banner (only shown when user explicitly searches 18+ keywords/titles) */}
       {showAdultPromptBanner && (
@@ -471,10 +587,17 @@ export function SearchExploreView({
 
       {/* Results Meta Line */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9BA1AE] border-b border-white/[0.06] pb-3">
-        <span className="font-mono-nums">
-          {isSearching
-            ? 'Searching worldwide sources...'
-            : `${displayedItems.length} result${displayedItems.length === 1 ? '' : 's'} found`}
+        <span className="font-mono-nums flex items-center gap-2">
+          {isSearching && (
+            <span className="inline-block w-3 h-3 rounded-full border-2 border-[#d946ef] border-t-transparent animate-spin" />
+          )}
+          <span>
+            {isSearching
+              ? displayedItems.length > 0
+                ? `${displayedItems.length} instant match${displayedItems.length === 1 ? '' : 'es'} · syncing worldwide...`
+                : 'Searching worldwide sources...'
+              : `${displayedItems.length} result${displayedItems.length === 1 ? '' : 's'} found`}
+          </span>
         </span>
         <span>Sources: {sourcesQueried.join(' · ')}</span>
       </div>
@@ -487,7 +610,11 @@ export function SearchExploreView({
               ? isBn
                 ? 'এই সার্চের ১৮+ রেজাল্ট দেখতে উপরে বয়স যাচাই করুন।'
                 : 'Complete one-time 18+ age verification above to unlock matching adult titles.'
-              : 'No titles matched your current filters.'}
+              : isSearching
+                ? isBn
+                  ? `"${trimmedQuery}" খোঁজা হচ্ছে...`
+                  : `Searching worldwide sources for "${trimmedQuery}"...`
+                : 'No titles matched your current filters.'}
           </p>
           <p className="text-sm text-[#9BA1AE]">
             {mode === 'normal'
@@ -529,11 +656,12 @@ export function SearchExploreView({
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-5">
-          {displayedItems.map((item) => (
+        <div className="soraka-card-grid grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4 sm:gap-5">
+          {displayedItems.map((item, idx) => (
             <MediaCard
               key={item.id}
               item={item}
+              index={idx}
               progress={progress[item.id]}
               onSelect={onSelectMedia}
             />

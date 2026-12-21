@@ -87,7 +87,7 @@ define(['./workbox-8d0d8005'], (function (workbox) { 'use strict';
     "revision": "bd739ca47058ea3f2f8a8b966a4da9f6"
   }, {
     "url": "index.html",
-    "revision": "ba436cfb294a26a6ecadcfe339c052ed"
+    "revision": "87d618bdad6105a8bb5789998beeaa50"
   }, {
     "url": "icon.svg",
     "revision": "f3d5b522aa1a0877a1d6e0cecbe82b25"
@@ -110,184 +110,79 @@ define(['./workbox-8d0d8005'], (function (workbox) { 'use strict';
     "url": "assets/workbox-window.prod.es5-Bd17z0YL.js",
     "revision": null
   }, {
+    "url": "assets/vendor-react-r35SDNOY.js",
+    "revision": null
+  }, {
+    "url": "assets/vendor-motion-oeHpbb1v.js",
+    "revision": null
+  }, {
+    "url": "assets/vendor-icons-qWXgg7sS.js",
+    "revision": null
+  }, {
+    "url": "assets/vendor-hls-3iQDLIyC.js",
+    "revision": null
+  }, {
+    "url": "assets/vendor-firebase-db-BM7XEzoe.js",
+    "revision": null
+  }, {
+    "url": "assets/vendor-firebase-auth-xvwNGgeu.js",
+    "revision": null
+  }, {
     "url": "assets/soraka-brand-logo-DVU1k8Fz.png",
     "revision": null
   }, {
-    "url": "assets/index-CyRyh9hb.js",
+    "url": "assets/rolldown-runtime-DoHqwKmD.js",
     "revision": null
   }, {
-    "url": "assets/index-BDhK5Q72.css",
+    "url": "assets/index-DskrNBN8.css",
     "revision": null
   }, {
-    "url": "assets/aistudio/file_00000000bf4482088128e176b3d45a7b_ab5159db.png",
+    "url": "assets/index-BNnTmuM5.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/file_000000007f508208967038ed10d1d6d7_b7bb98b5.png",
+    "url": "assets/episodeHelpers-D0ppIENn.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/file_00000000687082089bf9940954b8abef_6879c6e9.png",
+    "url": "assets/VideoPlayerModal-BuWhNgwZ.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/file_000000004b28820894aceba859d6990d_2284d123.png",
+    "url": "assets/SmartDropdown-x3MOpPxz.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/cf62c95fbc8e84bd60b36a0b07b4c258_c7167780.png",
+    "url": "assets/SearchExploreView-DOpoFiKI.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261213-165742_e6a80a22.png",
+    "url": "assets/ReleaseScheduleView-nx9R8vUy.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261213-163151_3dcec123.png",
+    "url": "assets/MediaDetailView-CbqFfwnH.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261213-141811_e17bb4e1.png",
+    "url": "assets/MatureHubView-BQXv_imK.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261213-141801_c181ec70.png",
+    "url": "assets/MangaReaderModal-BaHLcy6g.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261213-141227_3f8ebe7a.png",
+    "url": "assets/MangaHomeView-Dy-i-irw.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261213-135932_90f8b047.png",
+    "url": "assets/LibraryProfileView-DmBHfIBf.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261212-172736_60927e78.png",
+    "url": "assets/InfiniteAnimeMediaPicker-DpG88o_6.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261212-144814_26528820.png",
+    "url": "assets/CustomizationStudioModal-cruWvg2R.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261210-143335_34404406.png",
+    "url": "assets/CastReceiverView-BpKhj-sU.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261210-143327_29fb39ff.png",
+    "url": "assets/AnimeIntelligenceHub-D4KTS2--.js",
     "revision": null
   }, {
-    "url": "assets/aistudio/Screenshot_20261208-193131_cd140312.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261208-175840_378f1b57.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261208-175831_69e6b38a.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261208-175056_4e43671b.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261205-154036_daed3c6e.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261205-153800_c999162b.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261205-153621_8f5834d1.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261205-153555_501ddb1d.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261204-160242_8f9b3e3a.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261204-151007_01d001b7.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261204-145919_869cc30e.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261204-145850_fc1b21fe.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-172911_5c424e62.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-152525_c9d3e51b.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-133515_1cda580b.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-133437_315fdf63.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-133323_54123ad2.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-133257_d38b0c95.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-003322_514d32fc.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-003311_56fdbcb2.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-003304_9d03cc88.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-003051_02989e56.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002943_6d57e5a8.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002630_ad986a06.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002623_570bb435.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002617_d74bf8d3.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002614_45f651ee.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002609_db637203.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002553_a59300fd.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002542_9ee13792.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002531_5796e83d.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002413_b333297a.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002312_5e74f5ef.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002305_ef60f777.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002253_728b6b2b.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002136_d47b15fa.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002125_9725403a.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261203-002059_99f0a0bc.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261202-181137_2b188fa8.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/Screenshot_20261202-135310_55cfa199.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/50753778dfcee2d9e0f0234a42dc8ae3abe2da78d5c33072ac8887299e21d368_2284d123.png",
-    "revision": null
-  }, {
-    "url": "assets/aistudio/37d48c91be91916a7deb0462aa3a405e_922331d1.png",
+    "url": "assets/AdminDashboardView-wUtNIo_6.js",
     "revision": null
   }, {
     "url": "apple-touch-icon.png",
@@ -311,6 +206,15 @@ define(['./workbox-8d0d8005'], (function (workbox) { 'use strict';
     "url": "pwa-maskable-512x512.png",
     "revision": "ff8e2bb2f909735649dd7ae564192635"
   }, {
+    "url": "assets/aistudio/file_00000000687082089bf9940954b8abef_6879c6e9.png",
+    "revision": "59a544431a902e882155b8ef5914f9fc"
+  }, {
+    "url": "assets/aistudio/file_000000007f508208967038ed10d1d6d7_b7bb98b5.png",
+    "revision": "08002c24211f31b1a796e3c99aa01185"
+  }, {
+    "url": "assets/aistudio/file_00000000bf4482088128e176b3d45a7b_ab5159db.png",
+    "revision": "6ab3d0fce92c870f0597915698ba48cc"
+  }, {
     "url": "manifest.webmanifest",
     "revision": "328fbd47455a1c24dd5b390b93ebdf10"
   }], {});
@@ -318,12 +222,12 @@ define(['./workbox-8d0d8005'], (function (workbox) { 'use strict';
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
     denylist: [/^\/api\//]
   }));
-  workbox.registerRoute(/^\/api\/(home-feed|manga-feed|schedule)/i, new workbox.NetworkFirst({
+  workbox.registerRoute(/^\/api\/(home-feed|manga-feed|schedule|mature-hub|infinite-feed)/i, new workbox.NetworkFirst({
     "cacheName": "soraka-feeds-cache",
-    "networkTimeoutSeconds": 5,
+    "networkTimeoutSeconds": 15,
     plugins: [new workbox.ExpirationPlugin({
-      maxEntries: 20,
-      maxAgeSeconds: 21600
+      maxEntries: 30,
+      maxAgeSeconds: 43200
     }), new workbox.CacheableResponsePlugin({
       statuses: [0, 200]
     })]

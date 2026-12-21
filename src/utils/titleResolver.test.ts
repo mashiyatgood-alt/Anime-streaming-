@@ -11,6 +11,7 @@ import {
   isDoujinshiOrFanworkItem,
   filterSearchNoiseAndDoujinshi,
 } from './titleResolver';
+import { scoreTitleMatch, pickBestArtworkCandidate } from './sankaMapper';
 
 test('expandTitleVariants extracts canonical Romaji base title from colon subtitles like Fighting Spirit -> Hajime no Ippo', () => {
   const variants = expandTitleVariants(
@@ -108,4 +109,28 @@ test('filterSearchNoiseAndDoujinshi strips fan-made Doujinshi/explicit parody sp
   // Explicit user request for doujinshi still allows them
   const explicitDoujin = filterSearchNoiseAndDoujinshi(sample, 'SPY x FAMILY doujinshi', true, true);
   assert.equal(explicitDoujin.some((x) => x.id === '2'), true);
+});
+
+test('Overflow strictly rejects Haikyuu!! Unofficial Fanbook and buried substring cover mismatches', () => {
+  const fanbook = 'Haikyuu!! - Overflow: Unofficial Fanbook Miya Atsumu x Hinata Shoyo';
+  assert.ok(scoreTitleMatch('Overflow', fanbook) < 40);
+  assert.ok(scoreTitleMatch('Overflow', 'Overflowing the Full Cup of Water') < 40);
+  assert.ok(scoreCandidateAgainstVariants(['Overflow'], [fanbook]) < 20);
+  assert.ok(scoreCandidateAgainstVariants(['Overflow'], ['Overflowing the Full Cup of Water']) < 40);
+  assert.equal(scoreTitleMatch('Overflow', 'Overflow'), 100);
+  assert.ok(scoreTitleMatch('Overflow', 'Overflow (Uncensored)') >= 85);
+
+  const picked = pickBestArtworkCandidate(
+    'Overflow',
+    [
+      { title: fanbook },
+      { title: 'Overflow Official Manga' },
+    ],
+    (x) => [x.title],
+    62
+  );
+  assert.equal(picked?.item.title, 'Overflow Official Manga');
+
+  const onlyFanbook = pickBestArtworkCandidate('Overflow', [{ title: fanbook }], (x) => [x.title], 62);
+  assert.equal(onlyFanbook, null);
 });

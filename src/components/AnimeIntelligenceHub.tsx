@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Award,
   BookOpen,
@@ -10,6 +11,7 @@ import {
   Lightbulb,
   Megaphone,
   Play,
+  Radio,
   RefreshCw,
   Search,
   Sparkles,
@@ -33,6 +35,8 @@ interface IntelligencePayload {
   updatedAtMs: number;
   articles: AnimeNewsArticle[];
   upcomingHighlights: MediaItem[];
+  liveSources?: string[];
+  isRealtime?: boolean;
 }
 
 export function AnimeIntelligenceHub({ onOpenTitle, onSelectMedia }: AnimeIntelligenceHubProps) {
@@ -45,6 +49,7 @@ export function AnimeIntelligenceHub({ onOpenTitle, onSelectMedia }: AnimeIntell
   const [selectedArticle, setSelectedArticle] = useState<AnimeNewsArticle | null>(null);
   const [pollVotes, setPollVotes] = useState<Record<string, 'A' | 'B'>>({});
   const [ttsSpeaking, setTtsSpeaking] = useState(false);
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const modalScrollRef = useRef<HTMLDivElement | null>(null);
   const modalOverlayRef = useRef<HTMLDivElement | null>(null);
 
@@ -59,6 +64,7 @@ export function AnimeIntelligenceHub({ onOpenTitle, onSelectMedia }: AnimeIntell
       if (res.ok) {
         const data = (await res.json()) as IntelligencePayload;
         setPayload(data);
+        setNowTickMs(Date.now());
       }
     } catch {
       // Retain existing state on network hiccup
@@ -70,11 +76,17 @@ export function AnimeIntelligenceHub({ onOpenTitle, onSelectMedia }: AnimeIntell
 
   useEffect(() => {
     void fetchHubData(false);
-    // 5-minute automated live refresh
+    // 90-second real-time live refresh
     const autoSyncTimer = window.setInterval(() => {
       void fetchHubData(true);
-    }, 5 * 60 * 1000);
-    return () => window.clearInterval(autoSyncTimer);
+    }, 90 * 1000);
+    const clockTick = window.setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 15 * 1000);
+    return () => {
+      window.clearInterval(autoSyncTimer);
+      window.clearInterval(clockTick);
+    };
   }, [fetchHubData]);
 
   useLayoutEffect(() => {
@@ -91,12 +103,26 @@ export function AnimeIntelligenceHub({ onOpenTitle, onSelectMedia }: AnimeIntell
 
   useEffect(() => {
     if (!selectedArticle) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setSelectedArticle(null);
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKey);
+    };
   }, [selectedArticle]);
+
+  const relativeUpdatedLabel = useMemo(() => {
+    if (!payload?.updatedAtMs) return locale === 'bn' ? 'লাইভ সিঙ্ক হচ্ছে...' : 'Syncing live...';
+    const diffSec = Math.max(0, Math.floor((nowTickMs - payload.updatedAtMs) / 1000));
+    if (diffSec < 30) return locale === 'bn' ? 'এইমাত্র আপডেট হয়েছে' : 'Updated just now';
+    if (diffSec < 60) return locale === 'bn' ? `${diffSec} সেকেন্ড আগে আপডেট` : `Updated ${diffSec}s ago`;
+    const mins = Math.floor(diffSec / 60);
+    return locale === 'bn' ? `${mins} মিনিট আগে আপডেট` : `Updated ${mins}m ago`;
+  }, [locale, nowTickMs, payload?.updatedAtMs]);
 
   const categories: Array<{
     id: AnimeNewsCategory;
@@ -166,17 +192,22 @@ export function AnimeIntelligenceHub({ onOpenTitle, onSelectMedia }: AnimeIntell
   };
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 pb-24 md:pb-16 space-y-8 animate-fade-in">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 pb-12 xl:pb-14 space-y-8 animate-fade-in">
       {/* Header Banner */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-        <div className="space-y-2 max-w-2xl">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-[#a855f7]/20 border border-[#a855f7]/40 text-[11px] font-bold uppercase tracking-wider text-[#f0abfc]">
-            <Sparkles className="w-3.5 h-3.5 text-[#d946ef]" aria-hidden="true" />
-            <span>
-              {locale === 'bn'
-                ? 'অটোমেটেড অ্যানিমে নিউজ, ফ্যাক্টস, মিথ ও থিওরি হাব'
-                : 'Automated Anime Intelligence, News & Theories Hub'}
-            </span>
+        <div className="space-y-2.5 max-w-2xl">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/35 text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+              <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" aria-hidden="true" />
+              <span>
+                {locale === 'bn' ? 'রিয়েল-টাইম লাইভ ফিড' : 'Real-Time Live Pulse'} · {relativeUpdatedLabel}
+              </span>
+            </div>
+            {payload?.liveSources && payload.liveSources.length > 0 && (
+              <span className="text-[11px] font-semibold text-[#c084fc] bg-[#a855f7]/15 border border-[#a855f7]/30 px-2.5 py-1 rounded-lg">
+                {payload.liveSources.join(' · ')}
+              </span>
+            )}
           </div>
           <h1 className="font-display text-2xl sm:text-4xl font-black text-white tracking-tight">
             {locale === 'bn'
@@ -185,8 +216,8 @@ export function AnimeIntelligenceHub({ onOpenTitle, onSelectMedia }: AnimeIntell
           </h1>
           <p className="text-xs sm:text-sm text-[#9BA1AE] leading-relaxed">
             {locale === 'bn'
-              ? 'বিশ্বজুড়ে অ্যানিমে জগতের তাজা আপডেট, এক্সক্লুসিভ ইভেন্ট, অজানা ফ্যাক্টস, জনপ্রিয় মিথ এবং রহস্যময় কনস্পিরেসি থিওরি — সম্পূর্ণ স্বয়ংক্রিয়ভাবে প্রতি ঘণ্টায় আপডেট হয়।'
-              : 'Auto-synced breaking anime broadcasts, convention events, hidden studio facts, folklore myth-busting, and mind-bending lore conspiracy theories.'}
+              ? 'বিশ্বজুড়ে অ্যানিমে ও মাঙ্গা জগতের রিয়েল-টাইম ব্রেকিং নিউজ, সঠিক সিরিজের অফিসিয়াল আর্টওয়ার্ক, অজানা ফ্যাক্টস, মিথ এবং কনস্পিরেসি থিওরি — প্রতি ৯০ সেকেন্ডে স্বয়ংক্রিয়ভাবে লাইভ আপডেট হয়।'
+              : 'Real-time breaking anime & manga dispatches, verified series-matched artwork, hidden studio facts, myth-busting, and lore theories — auto-synced live every 90 seconds.'}
           </p>
         </div>
 
@@ -200,7 +231,7 @@ export function AnimeIntelligenceHub({ onOpenTitle, onSelectMedia }: AnimeIntell
             className={`w-4 h-4 text-[#d946ef] ${refreshing ? 'animate-spin' : ''}`}
             aria-hidden="true"
           />
-          <span>{refreshing ? (locale === 'bn' ? 'স্ক্যান হচ্ছে...' : 'Crawling Web...') : locale === 'bn' ? 'লাইভ ফিড রিফ্রেশ করুন' : 'Refresh Live Intel'}</span>
+          <span>{refreshing ? (locale === 'bn' ? 'লাইভ আপডেট হচ্ছে...' : 'Syncing Live...') : locale === 'bn' ? 'লাইভ ফিড রিফ্রেশ করুন' : 'Refresh Live Intel'}</span>
         </button>
       </div>
 
@@ -440,28 +471,30 @@ export function AnimeIntelligenceHub({ onOpenTitle, onSelectMedia }: AnimeIntell
         </div>
       )}
 
-      {/* Reader Modal with TTS, Poll & Series Link */}
-      {selectedArticle && (
-        <div
-          ref={modalOverlayRef}
-          role="dialog"
-          aria-modal="true"
-          aria-label={selectedArticle.title}
-          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md overflow-y-auto p-3 sm:p-6 flex justify-center items-start sm:items-center"
-          onClick={() => {
-            if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-              window.speechSynthesis.cancel();
-            }
-            setTtsSpeaking(false);
-            setSelectedArticle(null);
-          }}
-        >
+      {/* Reader Modal (Portal-mounted so it always centers in viewport cleanly) */}
+      {selectedArticle &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            ref={modalScrollRef}
-            tabIndex={-1}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-3xl bg-[#0e0b16] border border-[#a855f7]/45 shadow-[0_24px_90px_rgba(0,0,0,0.85)] animate-fade-in my-auto outline-none focus:outline-none"
+            ref={modalOverlayRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={selectedArticle.title}
+            className="fixed inset-0 z-[99995] bg-black/85 backdrop-blur-md p-3 sm:p-6 flex justify-center items-center"
+            onClick={() => {
+              if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
+              }
+              setTtsSpeaking(false);
+              setSelectedArticle(null);
+            }}
           >
+            <div
+              ref={modalScrollRef}
+              tabIndex={-1}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-3xl bg-[#0e0b16] border border-[#a855f7]/45 shadow-[0_24px_90px_rgba(0,0,0,0.85)] animate-modal-in outline-none focus:outline-none"
+            >
             <div className="relative h-56 sm:h-64 bg-[#120e1e]">
               <MediaPoster
                 src={selectedArticle.imageUrl}
@@ -615,9 +648,10 @@ export function AnimeIntelligenceHub({ onOpenTitle, onSelectMedia }: AnimeIntell
                 )}
               </div>
             </div>
-          </div>
-        </div>
-      )}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

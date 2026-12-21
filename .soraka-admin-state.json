@@ -2,110 +2,611 @@
   "users": {
     "mashiyatcat@gmail.com": {
       "email": "mashiyatcat@gmail.com",
-      "displayName": "Verify Otaku",
-      "tier": "ultimate",
-      "status": "whitelisted",
-      "lastSeenMs": 1797238794782,
-      "note": "Root Super Admin",
-      "role": "super_admin"
-    },
-    "mashiyatuse@gmail.com": {
-      "email": "mashiyatuse@gmail.com",
-      "displayName": "Mashiyat",
+      "displayName": "Mashiyat Cat",
       "tier": "ultimate",
       "status": "whitelisted",
       "role": "super_admin",
-      "lastSeenMs": 1797152525275,
+      "lastSeenMs": 1797850742798,
+      "note": "Root Super Admin",
+      "uid": "vialFIdfBCQ2YKJp7ITs6LZHrr62",
+      "photoUrl": "https://lh3.googleusercontent.com/a/ACg8ocJ9dqURPfjK-tM1lVeMscqdJ84wPTqcDu7BNjTZlViYvbT8lQ=s96-c",
+      "provider": "google",
+      "platform": "mobile_web"
+    },
+    "mashiyatuse@gmail.com": {
+      "email": "mashiyatuse@gmail.com",
+      "displayName": "Mashiyat (Super Admin)",
+      "tier": "ultimate",
+      "status": "whitelisted",
+      "role": "super_admin",
+      "lastSeenMs": 1797419046985,
       "note": "Verified Super Admin"
     },
-    "tanvir@soraka.test": {
-      "email": "tanvir@soraka.test",
-      "displayName": "Tanvir",
+    "demo.verify@soraka.test": {
+      "uid": "local_demoverifysora_8yger6",
+      "email": "demo.verify@soraka.test",
+      "displayName": "Demo Viewer",
+      "provider": "local_email",
+      "platform": "web",
       "tier": "free",
       "status": "active",
-      "lastSeenMs": 1797063451762
+      "role": "member",
+      "lastSeenMs": 1797424528572,
+      "createdAtMs": 1797424528572
     },
-    "viewer.test@example.com": {
-      "email": "viewer.test@example.com",
+    "demo.verify3@soraka.test": {
+      "uid": "local_demoverify3sor_k5p5z1",
+      "email": "demo.verify3@soraka.test",
+      "displayName": "Demo Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797424806907,
+      "createdAtMs": 1797424806907
+    },
+    "audiotest@soraka.tv": {
+      "uid": "local_audiotestsorak_fikl6w",
+      "email": "audiotest@soraka.tv",
+      "displayName": "Audio Test",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797501003717,
+      "createdAtMs": 1797499533512
+    },
+    "verifier1797501184796@soraka.tv": {
+      "uid": "local_verifier179750_14edk7v",
+      "email": "verifier1797501184796@soraka.tv",
+      "displayName": "Audio Verifier",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797501226215,
+      "createdAtMs": 1797501186270
+    },
+    "verifier1797501268856@soraka.tv": {
+      "uid": "local_verifier179750_9gi363",
+      "email": "verifier1797501268856@soraka.tv",
+      "displayName": "Audio Verifier",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797501310074,
+      "createdAtMs": 1797501270058
+    },
+    "verifier1797501361478@soraka.tv": {
+      "uid": "local_verifier179750_1uw9btf",
+      "email": "verifier1797501361478@soraka.tv",
+      "displayName": "Audio Verifier",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797501433010,
+      "createdAtMs": 1797501363014
+    },
+    "mob1797501469720@soraka.tv": {
+      "uid": "local_mob17975014697_10j8p3a",
+      "email": "mob1797501469720@soraka.tv",
+      "displayName": "Mobile Tester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797501491493,
+      "createdAtMs": 1797501471502
+    },
+    "viewer_1797501862266@soraka.local": {
+      "uid": "local_viewer17975018_1i8ez7w",
+      "email": "viewer_1797501862266@soraka.local",
       "displayName": "Test Viewer",
-      "tier": "free",
-      "status": "active",
-      "lastSeenMs": 1797065590118
-    },
-    "viewer2@example.com": {
-      "email": "viewer2@example.com",
-      "displayName": "Viewer Two",
-      "tier": "free",
-      "status": "active",
-      "lastSeenMs": 1797065776386
-    },
-    "viewer.subtest@example.com": {
-      "email": "viewer.subtest@example.com",
-      "displayName": "Sub Tester",
-      "tier": "free",
-      "status": "active",
-      "lastSeenMs": 1797068299879
-    },
-    "live.tester@example.com": {
-      "email": "live.tester@example.com",
-      "displayName": "Live Test Viewer",
-      "tier": "vip",
-      "status": "active",
-      "role": "moderator",
-      "lastSeenMs": 1797149296893
-    },
-    "normal.viewer@example.com": {
-      "email": "normal.viewer@example.com",
-      "displayName": "Normal Viewer",
+      "provider": "local_email",
+      "platform": "web",
       "tier": "free",
       "status": "active",
       "role": "member",
-      "lastSeenMs": 1797149302975
+      "lastSeenMs": 1797501893449,
+      "createdAtMs": 1797501863454
     },
-    "tester@soraka.tv": {
-      "email": "tester@soraka.tv",
-      "displayName": "Soraka Verifier",
+    "viewer_1797501935824@soraka.local": {
+      "uid": "local_viewer17975019_cx8k0z",
+      "email": "viewer_1797501935824@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
       "tier": "free",
       "status": "active",
       "role": "member",
-      "lastSeenMs": 1797156231182
+      "lastSeenMs": 1797501967179,
+      "createdAtMs": 1797501937110
     },
-    "qa@soraka.tv": {
-      "email": "qa@soraka.tv",
-      "displayName": "QA Legend",
+    "viewer_1797502003824@soraka.local": {
+      "uid": "local_viewer17975020_17gvjd2",
+      "email": "viewer_1797502003824@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
       "tier": "free",
       "status": "active",
       "role": "member",
-      "lastSeenMs": 1797236425977
+      "lastSeenMs": 1797502036271,
+      "createdAtMs": 1797502006275
     },
-    "verify@soraka.tv": {
-      "email": "verify@soraka.tv",
-      "displayName": "Verify Otaku",
+    "viewer_1797502083956@soraka.local": {
+      "uid": "local_viewer17975020_1c63tj0",
+      "email": "viewer_1797502083956@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
       "tier": "free",
       "status": "active",
       "role": "member",
-      "lastSeenMs": 1797238673472
+      "lastSeenMs": 1797502135457,
+      "createdAtMs": 1797502085456
+    },
+    "viewer_1797502184616@soraka.local": {
+      "uid": "local_viewer17975021_1jox1rd",
+      "email": "viewer_1797502184616@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797502296104,
+      "createdAtMs": 1797502185927
+    },
+    "viewer_1797502349298@soraka.local": {
+      "uid": "local_viewer17975023_zdzuqu",
+      "email": "viewer_1797502349298@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797502351609,
+      "createdAtMs": 1797502351609
+    },
+    "viewer_1797502392228@soraka.local": {
+      "uid": "local_viewer17975023_imlan",
+      "email": "viewer_1797502392228@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797502423325,
+      "createdAtMs": 1797502393324
+    },
+    "viewer_1797502466535@soraka.local": {
+      "uid": "local_viewer17975024_14ue1js",
+      "email": "viewer_1797502466535@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797502517788,
+      "createdAtMs": 1797502467785
+    },
+    "viewer_1797502558965@soraka.local": {
+      "uid": "local_viewer17975025_14q75jx",
+      "email": "viewer_1797502558965@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797502620106,
+      "createdAtMs": 1797502560104
+    },
+    "viewer_1797502658656@soraka.local": {
+      "uid": "local_viewer17975026_1llq2mp",
+      "email": "viewer_1797502658656@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797502799831,
+      "createdAtMs": 1797502659837
+    },
+    "viewer_1797502859513@soraka.local": {
+      "uid": "local_viewer17975028_fohr7a",
+      "email": "viewer_1797502859513@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797502970787,
+      "createdAtMs": 1797502860785
+    },
+    "viewer_1797503013951@soraka.local": {
+      "uid": "local_viewer17975030_tow6xf",
+      "email": "viewer_1797503013951@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797503115184,
+      "createdAtMs": 1797503015183
+    },
+    "viewer_1797503159860@soraka.local": {
+      "uid": "local_viewer17975031_1i7cy9b",
+      "email": "viewer_1797503159860@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797503212573,
+      "createdAtMs": 1797503162502
+    },
+    "viewer_1797505246833@soraka.local": {
+      "uid": "local_viewer17975052_9g3tw",
+      "email": "viewer_1797505246833@soraka.local",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797505288430,
+      "createdAtMs": 1797505248478
+    },
+    "viewer1797684879752@example.com": {
+      "uid": "local_viewer17976848_19wvb1g",
+      "email": "viewer1797684879752@example.com",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797684931606,
+      "createdAtMs": 1797684881620
+    },
+    "viewer1797684964667@example.com": {
+      "uid": "local_viewer17976849_83fcic",
+      "email": "viewer1797684964667@example.com",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797684986005,
+      "createdAtMs": 1797684966008
+    },
+    "viewer1797685015426@example.com": {
+      "uid": "local_viewer17976850_1db0xaf",
+      "email": "viewer1797685015426@example.com",
+      "displayName": "Test Viewer",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797685047123,
+      "createdAtMs": 1797685017131
+    },
+    "reader1797685079126@example.com": {
+      "uid": "local_reader17976850_e7oe3t",
+      "email": "reader1797685079126@example.com",
+      "displayName": "Test Reader",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797685160320,
+      "createdAtMs": 1797685080313
+    },
+    "reader1797685197409@example.com": {
+      "uid": "local_reader17976851_1v2hrqg",
+      "email": "reader1797685197409@example.com",
+      "displayName": "Test Reader",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797685209319,
+      "createdAtMs": 1797685199313
+    },
+    "tester.1797686793701@example.com": {
+      "uid": "local_tester17976867_iq7nvw",
+      "email": "tester.1797686793701@example.com",
+      "displayName": "Soraka Tester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797686825515,
+      "createdAtMs": 1797686795540
+    },
+    "tester.1797686890579@example.com": {
+      "uid": "local_tester17976868_ckjrzp",
+      "email": "tester.1797686890579@example.com",
+      "displayName": "Soraka Tester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797686901839,
+      "createdAtMs": 1797686891838
+    },
+    "tester.1797686984013@example.com": {
+      "uid": "local_tester17976869_6t7gu0",
+      "email": "tester.1797686984013@example.com",
+      "displayName": "Soraka Tester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797686995234,
+      "createdAtMs": 1797686985233
+    },
+    "tester.1797687034829@example.com": {
+      "uid": "local_tester17976870_4vbyi",
+      "email": "tester.1797687034829@example.com",
+      "displayName": "Soraka Tester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797687085863,
+      "createdAtMs": 1797687035876
+    },
+    "tester.1797687124290@example.com": {
+      "uid": "local_tester17976871_1rykvo6",
+      "email": "tester.1797687124290@example.com",
+      "displayName": "Soraka Tester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797687146161,
+      "createdAtMs": 1797687126101
+    },
+    "tester.1797687177529@example.com": {
+      "uid": "local_tester17976871_d636nj",
+      "email": "tester.1797687177529@example.com",
+      "displayName": "Soraka Tester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797687198988,
+      "createdAtMs": 1797687178987
+    },
+    "tester.1797687258859@example.com": {
+      "uid": "local_tester17976872_f99twh",
+      "email": "tester.1797687258859@example.com",
+      "displayName": "Soraka Tester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797687290301,
+      "createdAtMs": 1797687260285
+    },
+    "tester.1797687323684@example.com": {
+      "uid": "local_tester17976873_3ejufi",
+      "email": "tester.1797687323684@example.com",
+      "displayName": "Soraka Tester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797687345516,
+      "createdAtMs": 1797687325514
+    },
+    "tester.1797688955075@example.com": {
+      "uid": "local_tester17976889_xhhmlk",
+      "email": "tester.1797688955075@example.com",
+      "displayName": "Soraka Tester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797688956625,
+      "createdAtMs": 1797688956625
+    },
+    "preview.1797689244843@example.com": {
+      "uid": "local_preview1797689_1o4sr92",
+      "email": "preview.1797689244843@example.com",
+      "displayName": "PreviewTester",
+      "provider": "local_email",
+      "platform": "web",
+      "tier": "free",
+      "status": "active",
+      "role": "member",
+      "lastSeenMs": 1797689246016,
+      "createdAtMs": 1797689246016
     }
   },
   "payments": [],
   "adConfig": {
     "enabled": true,
-    "vipSkipsAds": false,
+    "vipSkipsAds": true,
     "countdownSeconds": 12,
     "ecpmUsd": 4.5,
     "adsensePublisherId": "",
     "adsenseSlotId": "",
     "directAdUrl": "",
     "sponsorTitle": "soraka.tv Creator Studio & Partner Network",
-    "sponsorDescription": "Watch this short partner showcase to unlock premium Discord-style UI themes, animated avatar rings, and custom badges free.",
+    "sponsorDescription": "Watch this complete partner ad to start your Anime episode or Manga chapter for free. VIP & Otaku Legend subscribers always enjoy 100% ad-free streaming.",
     "sponsorCtaText": "Visit Official Partner",
     "sponsorCtaUrl": ""
   },
   "adStats": {
-    "totalImpressions": 0,
-    "totalCompletedViews": 0,
-    "totalUnlocks": 0,
-    "lastUpdatedMs": 1797063410303
+    "totalImpressions": 26,
+    "totalCompletedViews": 20,
+    "totalUnlocks": 20,
+    "lastUpdatedMs": 1797687346511
   },
-  "customizations": {}
+  "customizations": {
+    "guest": {
+      "siteTheme": {
+        "templateId": "custom",
+        "bgColor": "#0b0803",
+        "surfaceColor": "#171106",
+        "surfaceAltColor": "#261c0b",
+        "accentColor": "#f59e0b",
+        "accentSecondaryColor": "#fbbf24",
+        "accentTertiaryColor": "#d97706",
+        "textColor": "#fffbeb",
+        "mutedTextColor": "#fcd34d",
+        "surfaceStyle": "midnight",
+        "radiusPreset": "balanced",
+        "glowIntensity": "vivid",
+        "ambienceEffect": "stars",
+        "fontDisplay": "Orbitron",
+        "fontBody": "Plus Jakarta Sans",
+        "fontScale": "normal",
+        "cardDensity": "cozy",
+        "navbarStyle": "classic",
+        "glassBlur": 14,
+        "customWallpaperUrl": "",
+        "wallpaperBlur": 6,
+        "wallpaperDim": 72,
+        "eyeComfortWarmth": 0,
+        "reduceMotion": false
+      },
+      "discordProfile": {
+        "bannerGradientFrom": "#7c3aed",
+        "bannerGradientTo": "#d946ef",
+        "cardPrimaryColor": "#141022",
+        "cardAccentColor": "#26143d",
+        "presenceStatus": "online",
+        "statusEmoji": "✨",
+        "statusText": "Streaming anime on soraka.tv",
+        "pronouns": "Otaku",
+        "bio": "Anime & Manga enthusiast exploring new worlds on soraka.tv.",
+        "avatarDecoration": "none",
+        "profileEffect": "none",
+        "badges": [
+          "early-supporter"
+        ]
+      },
+      "unlockedItems": [
+        "tpl:soraka-obsidian",
+        "dec:none",
+        "fx:none",
+        "badge:early-supporter"
+      ],
+      "savedPresets": [],
+      "adsWatchedCount": 0,
+      "adCredits": 0,
+      "updatedAtMs": 1797435214337
+    },
+    "mashiyatcat@gmail.com": {
+      "siteTheme": {
+        "templateId": "custom",
+        "bgColor": "#0c0408",
+        "surfaceColor": "#190811",
+        "surfaceAltColor": "#280d1c",
+        "accentColor": "#f43f5e",
+        "accentSecondaryColor": "#fb7185",
+        "accentTertiaryColor": "#be123c",
+        "textColor": "#fff1f2",
+        "mutedTextColor": "#fda4af",
+        "surfaceStyle": "obsidian",
+        "radiusPreset": "balanced",
+        "glowIntensity": "vivid",
+        "ambienceEffect": "embers",
+        "fontDisplay": "Bebas Neue",
+        "fontBody": "Poppins",
+        "fontScale": "normal",
+        "cardDensity": "cozy",
+        "navbarStyle": "classic",
+        "glassBlur": 14,
+        "customWallpaperUrl": "",
+        "wallpaperBlur": 6,
+        "wallpaperDim": 72,
+        "eyeComfortWarmth": 0,
+        "reduceMotion": false
+      },
+      "discordProfile": {
+        "bannerGradientFrom": "#7c3aed",
+        "bannerGradientTo": "#d946ef",
+        "cardPrimaryColor": "#141022",
+        "cardAccentColor": "#26143d",
+        "presenceStatus": "online",
+        "statusEmoji": "✨",
+        "statusText": "Streaming anime on soraka.tv",
+        "pronouns": "Otaku",
+        "bio": "Anime & Manga enthusiast exploring new worlds on soraka.tv.",
+        "avatarDecoration": "none",
+        "profileEffect": "none",
+        "badges": [
+          "early-supporter"
+        ],
+        "customPhotoUrl": "https://s4.anilist.co/file/anilistcdn/character/large/b121889-ABsurpy5SjOW.png",
+        "customBannerUrl": "https://s4.anilist.co/file/anilistcdn/media/anime/banner/20605-RCJ7M71zLmrh.jpg"
+      },
+      "unlockedItems": [
+        "tpl:soraka-obsidian",
+        "dec:none",
+        "fx:none",
+        "badge:early-supporter"
+      ],
+      "savedPresets": [],
+      "adsWatchedCount": 0,
+      "adCredits": 0,
+      "updatedAtMs": 1797843342825
+    }
+  },
+  "catalogOverrides": {
+    "anilist-156220-The-Hole-is-Open": {
+      "mediaId": "anilist-156220-The-Hole-is-Open",
+      "title": "The Hole is Open",
+      "mediaType": "Manhwa",
+      "origin": "Korean",
+      "policy": "mature_only",
+      "year": 2022,
+      "genres": [
+        "Drama",
+        "Hentai",
+        "Romance"
+      ],
+      "synopsis": "Ja-Kang inherited his grandfather's store. In the secret room, there is a secret 'hole'?! (Source: DAYcomics)",
+      "coverUrl": "https://s4.anilist.co/file/anilistcdn/media/manga/cover/large/bx156220-XIyzoDYiGUGJ.jpg",
+      "bannerUrl": "https://s4.anilist.co/file/anilistcdn/media/manga/banner/156220-gA9L2wO4sNKw.jpg",
+      "isAdult": true,
+      "contentRating": "adult",
+      "updatedAtMs": 1797850725219,
+      "updatedBy": "admin"
+    }
+  }
 }

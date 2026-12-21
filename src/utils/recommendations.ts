@@ -106,7 +106,18 @@ export function computePersonalizedRecommendations(
       };
     });
 
-  return scored
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit);
+  const sorted = scored.sort((a, b) => b.score - a.score);
+  const seenTitles = new Set<string>();
+  const deduped: RecommendationResult[] = [];
+  for (const entry of sorted) {
+    const normTitle = entry.item.title
+      .toLowerCase()
+      .replace(/[^a-z0-9\u0980-\u09ff\u3040-\u30ff\u4e00-\u9faf]+/g, '');
+    const key = `${normTitle}|${entry.item.mediaType}`;
+    if (seenTitles.has(key)) continue;
+    seenTitles.add(key);
+    deduped.push(entry);
+    if (deduped.length >= limit) break;
+  }
+  return deduped;
 }

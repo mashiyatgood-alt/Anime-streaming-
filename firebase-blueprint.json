@@ -83,6 +83,36 @@
       },
       "required": ["uid", "email", "createdAt", "updatedAt"]
     },
+    "UserCustomizationPrivate": {
+      "title": "UserCustomizationPrivate",
+      "description": "Owner-only cloud synced theme, DIY presets, and customization configuration.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "payloadJson": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32000
+        },
+        "updatedAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "payloadJson", "updatedAtMs", "createdAt", "updatedAt"]
+    },
     "LibraryItem": {
       "title": "LibraryItem",
       "description": "User watchlist, favorite, or liked anime/manga/manhwa entry.",
@@ -319,6 +349,139 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ManagedUserEntry": {
+      "title": "ManagedUserEntry",
+      "description": "Cross-device cloud user directory record for admin visibility, tier/status sync, and RBAC.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["google", "email", "android_google", "local_email", "admin_added"]
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["web", "mobile_web", "android_apk"]
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["free", "vip", "ultimate"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "whitelisted", "blocked", "banned"]
+        },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "admin", "moderator", "staff", "member"]
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "lastSeenMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "photoUrl",
+        "provider",
+        "platform",
+        "tier",
+        "status",
+        "role",
+        "note",
+        "lastSeenMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminAdConfig": {
+      "title": "AdminAdConfig",
+      "description": "Global rewarded ad network and Google AdSense configuration managed by Super Admins.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "adsensePublisherId": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "adsenseSlotId": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "directAdUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "sponsorTitle": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "sponsorCtaUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "countdownSeconds": {
+          "type": "number"
+        },
+        "ecpmUsd": {
+          "type": "number"
+        },
+        "vipSkipsAds": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "enabled",
+        "adsensePublisherId",
+        "adsenseSlotId",
+        "directAdUrl",
+        "sponsorTitle",
+        "sponsorCtaUrl",
+        "countdownSeconds",
+        "ecpmUsd",
+        "vipSkipsAds",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -328,7 +491,7 @@
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
-      "description": "Isolated user PII (email) strictly restricted to the owning user."
+      "description": "Isolated user private documents ('info' for email PII and 'customization' for synced theme state) strictly restricted to the owning user."
     },
     "/users/{userId}/library/{mediaId}": {
       "schema": { "$ref": "#/entities/LibraryItem" },
@@ -341,6 +504,14 @@
     "/reviews/{reviewId}": {
       "schema": { "$ref": "#/entities/MediaReview" },
       "description": "Community ratings, reviews, and comments on media titles."
+    },
+    "/managed_users/{userId}": {
+      "schema": { "$ref": "#/entities/ManagedUserEntry" },
+      "description": "Cloud-synced user directory accessible to the owning user and verified admins."
+    },
+    "/app_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AdminAdConfig" },
+      "description": "Global application monetization & AdSense settings managed by Super Admins."
     }
   }
 }

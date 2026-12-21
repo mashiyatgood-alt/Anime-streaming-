@@ -14,11 +14,34 @@ interface MediaPosterProps {
 }
 
 const EAGER_PROXY_RE =
-  /^(http:\/\/|https?:\/\/[^/]*(otakudesu|samehadaku|komiku|desustream|shikimori|mangadex|wp\.com|blogspot|blogger)\.)/i;
+  /^(http:\/\/|https?:\/\/[^/]*(otakudesu|samehadaku|komiku|desustream|shikimori|mangadex|weebcentral|compsci88|planeptune|lowee|leanbox|lastation|mangapill|readdetectiveconan|mangakatana|mkcdn|wp\.com|blogspot|blogger)\.|https?:\/\/.*(?:missing_original|missing_preview|noimage\.))/i;
 
-function getInitialImageSource(rawSrc: string, title = ''): { url: string; usedProxy: boolean } {
+function getInitialImageSource(
+  rawSrc: string,
+  title = '',
+  mediaType = 'Anime'
+): { url: string; usedProxy: boolean } {
   const trimmed = String(rawSrc || '').trim();
-  if (!trimmed) return { url: '', usedProxy: true };
+  if (!trimmed) {
+    if (title.trim().length >= 2) {
+      return {
+        url: `/api/artwork/${encodeURIComponent(title.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48) || 'poster')}.svg?title=${encodeURIComponent(title.trim())}&mediaType=${encodeURIComponent(mediaType)}`,
+        usedProxy: true,
+      };
+    }
+    return { url: '', usedProxy: true };
+  }
+  if (trimmed.startsWith('/api/artwork/')) {
+    const hasTitle = /[?&]title=/.test(trimmed);
+    if (!hasTitle && title.trim().length >= 2) {
+      const sep = trimmed.includes('?') ? '&' : '?';
+      return {
+        url: `${trimmed}${sep}title=${encodeURIComponent(title.trim())}&mediaType=${encodeURIComponent(mediaType)}`,
+        usedProxy: true,
+      };
+    }
+    return { url: trimmed, usedProxy: true };
+  }
   if (
     trimmed.startsWith('/api/') ||
     trimmed.startsWith('data:') ||
@@ -29,7 +52,7 @@ function getInitialImageSource(rawSrc: string, title = ''): { url: string; usedP
   }
   if (EAGER_PROXY_RE.test(trimmed)) {
     return {
-      url: `/api/image-proxy?url=${encodeURIComponent(trimmed)}&title=${encodeURIComponent(title)}`,
+      url: `/api/image-proxy?url=${encodeURIComponent(trimmed)}&title=${encodeURIComponent(title)}&mediaType=${encodeURIComponent(mediaType)}`,
       usedProxy: true,
     };
   }
@@ -49,7 +72,7 @@ export function MediaPoster({
 }: MediaPosterProps) {
   const effectiveLookupTitle = String(lookupTitle || title || '').trim();
   const effectiveInitialRaw = String(src || '').trim() || String(fallbackSrc || '').trim();
-  const initial = getInitialImageSource(effectiveInitialRaw, effectiveLookupTitle);
+  const initial = getInitialImageSource(effectiveInitialRaw, effectiveLookupTitle, mediaType);
   const [activeRawSrc, setActiveRawSrc] = useState(effectiveInitialRaw);
   const [imgSrc, setImgSrc] = useState(initial.url);
   const [triedProxy, setTriedProxy] = useState(initial.usedProxy);
@@ -57,30 +80,32 @@ export function MediaPoster({
     !fallbackSrc || String(src || '').trim() === String(fallbackSrc || '').trim()
   );
   const [failed, setFailed] = useState(!initial.url);
+  const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
     const cleanPrimary = String(src || '').trim();
     const cleanFallback = String(fallbackSrc || '').trim();
     const startRaw = cleanPrimary || cleanFallback;
-    const next = getInitialImageSource(startRaw, effectiveLookupTitle);
+    const next = getInitialImageSource(startRaw, effectiveLookupTitle, mediaType);
     setActiveRawSrc(startRaw);
     setImgSrc(next.url);
     setTriedProxy(next.usedProxy);
     setTriedFallback(!cleanFallback || startRaw === cleanFallback);
     setFailed(!next.url);
-  }, [src, fallbackSrc, effectiveLookupTitle]);
+    setLoaded(false);
+  }, [src, fallbackSrc, effectiveLookupTitle, mediaType]);
 
   const handleError = () => {
     if (!triedProxy && /^https?:\/\//i.test(activeRawSrc)) {
       setTriedProxy(true);
       setImgSrc(
-        `/api/image-proxy?url=${encodeURIComponent(activeRawSrc)}&title=${encodeURIComponent(effectiveLookupTitle)}`
+        `/api/image-proxy?url=${encodeURIComponent(activeRawSrc)}&title=${encodeURIComponent(effectiveLookupTitle)}&mediaType=${encodeURIComponent(mediaType)}`
       );
       return;
     }
     const cleanFallback = String(fallbackSrc || '').trim();
     if (!triedFallback && cleanFallback && cleanFallback !== activeRawSrc) {
-      const next = getInitialImageSource(cleanFallback, effectiveLookupTitle);
+      const next = getInitialImageSource(cleanFallback, effectiveLookupTitle, mediaType);
       setTriedFallback(true);
       setActiveRawSrc(cleanFallback);
       setTriedProxy(next.usedProxy);
@@ -120,13 +145,16 @@ export function MediaPoster({
       alt={alt}
       referrerPolicy="no-referrer"
       loading={eager ? 'eager' : 'lazy'}
+      decoding="async"
       onError={handleError}
       onLoad={(e) => {
         if (e.currentTarget.naturalWidth === 0) {
           handleError();
+        } else {
+          setLoaded(true);
         }
       }}
-      className={className}
+      className={`${className} transition-opacity duration-300 ${loaded || eager ? 'opacity-100' : 'opacity-85'}`}
     />
   );
 }

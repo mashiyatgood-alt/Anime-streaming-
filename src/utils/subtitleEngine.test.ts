@@ -2,16 +2,21 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   DEFAULT_SUBTITLE_PREFS,
+  diagnoseSubtitleSync,
   findActiveSubtitleCues,
   getCachedSubtitleCues,
   getSubtitleLanguagePriority,
   loadSubtitlePrefs,
+  loadSubtitleSyncSetting,
   normalizeSubtitleLanguage,
   parseAssSubtitles,
   parseSeasonAndEpisode,
   parseSrtOrVttSubtitles,
+  sanitizeSubtitleCues,
   saveCachedSubtitleCues,
   saveSubtitlePrefs,
+  saveSubtitleSyncSetting,
+  scoreSubtitleTrackForStreaming,
   serializeCuesToSrt,
   serializeCuesToVtt,
 } from './subtitleEngine.ts';
@@ -173,5 +178,85 @@ describe('subtitleEngine', () => {
     assert.ok(vttOut.includes('00:00:02.000 --> 00:00:04.750'));
     assert.ok(vttOut.includes('00:01:05.500 --> 00:01:11.000'));
     assert.ok(vttOut.includes('বাংলা সাবটাইটেল'));
+  });
+
+  it('filters ASS karaoke, signs, vector drawings, and merges rapid duplicate cues', () => {
+    const ass = [
+      '[Script Info]',
+      'Title: Test',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 0,0:00:01.00,0:00:03.00,Signs,,0,0,0,,{\\pos(100,200)}Chapter Title Sign',
+      'Dialogue: 0,0:00:02.00,0:00:04.00,Karaoke,,0,0,0,karaoke,{\\k20}La {\\k30}La {\\k40}La',
+      'Dialogue: 0,0:00:05.00,0:00:07.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0 100 50 0 50{\\p0}',
+      'Dialogue: 0,0:00:10.00,0:00:10.08,Default,,0,0,0,,Flicker',
+      'Dialogue: 0,0:00:12.00,0:00:13.00,Default,,0,0,0,,Hello!',
+      'Dialogue: 0,0:00:13.05,0:00:14.20,Default,,0,0,0,,Hello!',
+      'Dialogue: 0,0:00:15.00,0:00:17.00,Default,,0,0,0,,Second line',
+      'Dialogue: 0,0:00:18.00,0:00:20.00,Default,,0,0,0,,Third line',
+    ].join('\n');
+    const cues = parseAssSubtitles(ass);
+    assert.equal(cues.length, 3);
+    assert.equal(cues[0].text, 'Hello!');
+    assert.equal(cues[0].start, 12);
+    assert.equal(cues[0].end, 14.2);
+    assert.equal(cues[1].text, 'Second line');
+    assert.equal(cues[2].text, 'Third line');
+
+    const deduped = sanitizeSubtitleCues([
+      { start: 1, end: 3, text: 'Same' },
+      { start: 1, end: 3, text: 'Same' },
+    ]);
+    assert.equal(deduped.length, 1);
+  });
+
+  it('aligns cues with FPS speedFactor and caps overlapping lines to prevent screen spam', () => {
+    const cues = [
+      { start: 100, end: 104, text: 'Line 1' },
+      { start: 100, end: 104, text: 'Line 2' },
+      { start: 100, end: 104, text: 'Line 3' },
+    ];
+    // At speedFactor = 25/23.976 (~1.0427), cue at 100s plays at ~104.27s
+    const active = findActiveSubtitleCues(cues, 105, 0, 25 / 23.976, 2);
+    assert.equal(active.length, 2);
+    assert.deepEqual(
+      active.map((c) => c.text),
+      ['Line 2', 'Line 3']
+    );
+  });
+
+  it('diagnoses FPS drift, cut mismatch, sparse signs-only, scores streaming releases, and persists sync', () => {
+    const sparse = Array.from({ length: 10 }, (_, i) => ({
+      start: i * 100,
+      end: i * 100 + 3,
+      text: `Sign ${i}`,
+    }));
+    assert.equal(diagnoseSubtitleSync(sparse, 1440).status, 'sparse_signs_only');
+
+    const palDrift = Array.from({ length: 60 }, (_, i) => ({
+      start: i * 24,
+      end: i * 24 + 2,
+      text: `Line ${i}`,
+    }));
+    // cueSpan ~ 1418s, video 1360s -> ratio ~ 0.959 (25 -> 23.976 fps)
+    assert.equal(diagnoseSubtitleSync(palDrift, 1360).status, 'fps_mismatch');
+    assert.equal(diagnoseSubtitleSync(palDrift, 1420).status, 'ok');
+    assert.equal(diagnoseSubtitleSync(palDrift, 1800).status, 'cut_mismatch');
+
+    const webScore = scoreSubtitleTrackForStreaming({
+      fileName: 'Anime.S01E01.1080p.CR.WEB-DL.SubsPlease.srt',
+      isBestMatch: true,
+    });
+    const forcedScore = scoreSubtitleTrackForStreaming({
+      fileName: 'Anime.S01E01.Forced.SignsOnly.srt',
+      isBestMatch: true,
+    });
+    assert.ok(webScore > forcedScore);
+
+    const store = createMemoryStorage();
+    saveSubtitleSyncSetting('series-1', -2.5, 23.976 / 25, store);
+    const loaded = loadSubtitleSyncSetting('series-1', store);
+    assert.equal(loaded.offsetSec, -2.5);
+    assert.ok(Math.abs(loaded.speedFactor - 23.976 / 25) < 0.001);
   });
 });

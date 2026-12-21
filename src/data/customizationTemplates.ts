@@ -1,8 +1,213 @@
 export type UiSurfaceStyle = 'obsidian' | 'glass' | 'amoled' | 'midnight' | 'sakura-dusk';
 export type UiRadiusPreset = 'sharp' | 'balanced' | 'pill';
 export type UiGlowIntensity = 'subtle' | 'vivid' | 'hyper';
-export type UiAmbienceEffect = 'none' | 'aurora' | 'stars' | 'cybergrid' | 'sakura';
+export type UiAmbienceEffect =
+  | 'none'
+  | 'aurora'
+  | 'stars'
+  | 'cybergrid'
+  | 'sakura'
+  | 'embers'
+  | 'rain';
+export type UiFontScale = 'compact' | 'normal' | 'large';
+export type UiCardDensity = 'compact' | 'cozy' | 'cinematic';
+export type UiNavbarStyle = 'floating' | 'classic' | 'minimal';
 export type DiscordPresenceStatus = 'online' | 'idle' | 'dnd' | 'invisible';
+
+export type UiFontFamily =
+  | 'Outfit'
+  | 'Plus Jakarta Sans'
+  | 'Space Grotesk'
+  | 'Syne'
+  | 'Orbitron'
+  | 'Cinzel'
+  | 'Bebas Neue'
+  | 'Oswald'
+  | 'Playfair Display'
+  | 'Chakra Petch'
+  | 'Poppins'
+  | 'Montserrat'
+  | 'Rubik'
+  | 'Righteous'
+  | 'JetBrains Mono'
+  | 'Hind Siliguri'
+  | 'Noto Sans Bengali'
+  | 'Tiro Bangla';
+
+export interface UiFontOption {
+  id: UiFontFamily;
+  label: string;
+  labelBn: string;
+  category: 'display' | 'sans' | 'serif' | 'mono' | 'bengali';
+  cssStack: string;
+  googleFamilyParam: string;
+  sampleText: string;
+}
+
+export const UI_FONT_OPTIONS: UiFontOption[] = [
+  {
+    id: 'Outfit',
+    label: 'Outfit',
+    labelBn: 'আউটফিট (ডিফল্ট)',
+    category: 'display',
+    cssStack: "'Outfit', system-ui, sans-serif",
+    googleFamilyParam: 'Outfit:wght@400;500;600;700;800;900',
+    sampleText: 'SOLO LEVELING • অ্যানিমে',
+  },
+  {
+    id: 'Plus Jakarta Sans',
+    label: 'Plus Jakarta Sans',
+    labelBn: 'প্লাস জাকার্তা স্যান্স',
+    category: 'sans',
+    cssStack: "'Plus Jakarta Sans', system-ui, sans-serif",
+    googleFamilyParam: 'Plus+Jakarta+Sans:wght@400;500;600;700;800',
+    sampleText: 'Clean Cinema Streaming UI',
+  },
+  {
+    id: 'Space Grotesk',
+    label: 'Space Grotesk',
+    labelBn: 'স্পেস গ্রোটেস্ক',
+    category: 'display',
+    cssStack: "'Space Grotesk', system-ui, sans-serif",
+    googleFamilyParam: 'Space+Grotesk:wght@400;500;600;700',
+    sampleText: 'NEO TOKYO ARCHIVE 2099',
+  },
+  {
+    id: 'Syne',
+    label: 'Syne',
+    labelBn: 'সাইন স্টুডিও',
+    category: 'display',
+    cssStack: "'Syne', system-ui, sans-serif",
+    googleFamilyParam: 'Syne:wght@500;600;700;800',
+    sampleText: 'AVANT-GARDE ANIME',
+  },
+  {
+    id: 'Orbitron',
+    label: 'Orbitron',
+    labelBn: 'অরবিট্রন সাইবার',
+    category: 'display',
+    cssStack: "'Orbitron', system-ui, sans-serif",
+    googleFamilyParam: 'Orbitron:wght@500;600;700;800;900',
+    sampleText: 'CYBER MECHA SYSTEM',
+  },
+  {
+    id: 'Chakra Petch',
+    label: 'Chakra Petch',
+    labelBn: 'চক্র পেচ (ট্যাকটিক্যাল)',
+    category: 'display',
+    cssStack: "'Chakra Petch', system-ui, sans-serif",
+    googleFamilyParam: 'Chakra+Petch:wght@400;500;600;700',
+    sampleText: 'SHADOW MONARCH HUD',
+  },
+  {
+    id: 'Cinzel',
+    label: 'Cinzel',
+    labelBn: 'সিনজেল ফ্যান্টাসি',
+    category: 'serif',
+    cssStack: "'Cinzel', Georgia, serif",
+    googleFamilyParam: 'Cinzel:wght@500;600;700;800;900',
+    sampleText: 'ROYAL FANTASY SAGA',
+  },
+  {
+    id: 'Playfair Display',
+    label: 'Playfair Display',
+    labelBn: 'প্লেফেয়ার ক্লাসিক',
+    category: 'serif',
+    cssStack: "'Playfair Display', Georgia, serif",
+    googleFamilyParam: 'Playfair+Display:wght@500;600;700;800;900',
+    sampleText: 'Sakura Twilight Chronicle',
+  },
+  {
+    id: 'Bebas Neue',
+    label: 'Bebas Neue',
+    labelBn: 'বেবাস বোল্ড মাঙ্গা',
+    category: 'display',
+    cssStack: "'Bebas Neue', 'Outfit', sans-serif",
+    googleFamilyParam: 'Bebas+Neue',
+    sampleText: 'SHONEN JUMP PREMIERE',
+  },
+  {
+    id: 'Oswald',
+    label: 'Oswald',
+    labelBn: 'অসওয়াল্ড কন্ডেন্সড',
+    category: 'display',
+    cssStack: "'Oswald', 'Outfit', sans-serif",
+    googleFamilyParam: 'Oswald:wght@400;500;600;700',
+    sampleText: 'DOMAIN EXPANSION',
+  },
+  {
+    id: 'Righteous',
+    label: 'Righteous',
+    labelBn: 'রাইটিয়াস আর্কেড',
+    category: 'display',
+    cssStack: "'Righteous', system-ui, sans-serif",
+    googleFamilyParam: 'Righteous',
+    sampleText: 'RETRO ANIME CLUB',
+  },
+  {
+    id: 'Poppins',
+    label: 'Poppins',
+    labelBn: 'পপিন্স স্মুথ',
+    category: 'sans',
+    cssStack: "'Poppins', system-ui, sans-serif",
+    googleFamilyParam: 'Poppins:wght@400;500;600;700;800',
+    sampleText: 'Smooth Modern Rounded UI',
+  },
+  {
+    id: 'Montserrat',
+    label: 'Montserrat',
+    labelBn: 'মন্টসেরাট সিনেমা',
+    category: 'sans',
+    cssStack: "'Montserrat', system-ui, sans-serif",
+    googleFamilyParam: 'Montserrat:wght@400;500;600;700;800;900',
+    sampleText: 'WORLDWIDE STREAMING',
+  },
+  {
+    id: 'Rubik',
+    label: 'Rubik',
+    labelBn: 'রুবিক সফট',
+    category: 'sans',
+    cssStack: "'Rubik', system-ui, sans-serif",
+    googleFamilyParam: 'Rubik:wght@400;500;600;700;800',
+    sampleText: 'Soft Friendly Subtitles',
+  },
+  {
+    id: 'JetBrains Mono',
+    label: 'JetBrains Mono',
+    labelBn: 'জেটব্রেইনস মোনো',
+    category: 'mono',
+    cssStack: "'JetBrains Mono', monospace",
+    googleFamilyParam: 'JetBrains+Mono:wght@400;500;600;700',
+    sampleText: 'EP_01 // 1080P_SUB',
+  },
+  {
+    id: 'Hind Siliguri',
+    label: 'Hind Siliguri (বাংলা)',
+    labelBn: 'হিন্দ শিলিগুড়ি (বাংলা মডার্ন)',
+    category: 'bengali',
+    cssStack: "'Hind Siliguri', 'Outfit', sans-serif",
+    googleFamilyParam: 'Hind+Siliguri:wght@400;500;600;700',
+    sampleText: 'সোরাকা টিভি • অ্যানিমে ও মাঙ্গা',
+  },
+  {
+    id: 'Noto Sans Bengali',
+    label: 'Noto Sans Bengali (বাংলা)',
+    labelBn: 'নোটো স্যান্স বাংলা (ক্লিন)',
+    category: 'bengali',
+    cssStack: "'Noto Sans Bengali', 'Plus Jakarta Sans', sans-serif",
+    googleFamilyParam: 'Noto+Sans+Bengali:wght@400;500;600;700;800',
+    sampleText: 'সেরা অ্যানিমে স্ট্রিমিং বাংলায়',
+  },
+  {
+    id: 'Tiro Bangla',
+    label: 'Tiro Bangla (বাংলা ক্লাসিক)',
+    labelBn: 'তিরো বাংলা (সাহিত্য ক্লাসিক)',
+    category: 'bengali',
+    cssStack: "'Tiro Bangla', Georgia, serif",
+    googleFamilyParam: 'Tiro+Bangla',
+    sampleText: 'অ্যানিমে, মাঙ্গা ও গল্পের জগৎ',
+  },
+];
 
 export type AvatarDecorationId =
   | 'none'
@@ -47,7 +252,24 @@ export interface SiteThemeConfig {
   radiusPreset: UiRadiusPreset;
   glowIntensity: UiGlowIntensity;
   ambienceEffect: UiAmbienceEffect;
-  fontDisplay: 'Outfit' | 'Plus Jakarta Sans' | 'Oswald' | 'Playfair Display';
+  fontDisplay: UiFontFamily;
+  fontBody: UiFontFamily;
+  fontScale: UiFontScale;
+  cardDensity: UiCardDensity;
+  navbarStyle: UiNavbarStyle;
+  glassBlur: number;
+  customWallpaperUrl: string;
+  wallpaperBlur: number;
+  wallpaperDim: number;
+  eyeComfortWarmth: number;
+  reduceMotion: boolean;
+}
+
+export interface SavedThemePreset {
+  id: string;
+  name: string;
+  createdAtMs: number;
+  siteTheme: SiteThemeConfig;
 }
 
 export interface DiscordProfileConfig {
@@ -63,12 +285,15 @@ export interface DiscordProfileConfig {
   avatarDecoration: AvatarDecorationId;
   profileEffect: ProfileEffectId;
   badges: ProfileBadgeId[];
+  customPhotoUrl?: string;
+  customBannerUrl?: string;
 }
 
 export interface UserCustomizationState {
   siteTheme: SiteThemeConfig;
   discordProfile: DiscordProfileConfig;
   unlockedItems: string[];
+  savedPresets?: SavedThemePreset[];
   adsWatchedCount: number;
   adCredits: number;
   updatedAtMs: number;
@@ -151,6 +376,16 @@ export const DEFAULT_SITE_THEME: SiteThemeConfig = {
   glowIntensity: 'vivid',
   ambienceEffect: 'none',
   fontDisplay: 'Outfit',
+  fontBody: 'Plus Jakarta Sans',
+  fontScale: 'normal',
+  cardDensity: 'cozy',
+  navbarStyle: 'classic',
+  glassBlur: 14,
+  customWallpaperUrl: '',
+  wallpaperBlur: 6,
+  wallpaperDim: 72,
+  eyeComfortWarmth: 0,
+  reduceMotion: false,
 };
 
 export const DEFAULT_DISCORD_PROFILE: DiscordProfileConfig = {
@@ -172,6 +407,7 @@ export const DEFAULT_USER_CUSTOMIZATION_STATE: UserCustomizationState = {
   siteTheme: DEFAULT_SITE_THEME,
   discordProfile: DEFAULT_DISCORD_PROFILE,
   unlockedItems: ['tpl:soraka-obsidian', 'dec:none', 'fx:none', 'badge:early-supporter'],
+  savedPresets: [],
   adsWatchedCount: 0,
   adCredits: 0,
   updatedAtMs: 0,
@@ -179,7 +415,7 @@ export const DEFAULT_USER_CUSTOMIZATION_STATE: UserCustomizationState = {
 
 export const DEFAULT_AD_CONFIG: AdNetworkConfig = {
   enabled: true,
-  vipSkipsAds: false,
+  vipSkipsAds: true,
   countdownSeconds: 12,
   ecpmUsd: 4.5,
   adsensePublisherId: '',
@@ -187,7 +423,7 @@ export const DEFAULT_AD_CONFIG: AdNetworkConfig = {
   directAdUrl: '',
   sponsorTitle: 'soraka.tv Creator Studio & Partner Network',
   sponsorDescription:
-    'Watch this short partner showcase to unlock premium Discord-style UI themes, animated avatar rings, and custom badges free.',
+    'Watch this complete partner ad to start your Anime episode or Manga chapter for free. VIP & Otaku Legend subscribers always enjoy 100% ad-free streaming.',
   sponsorCtaText: 'Visit Official Partner',
   sponsorCtaUrl: '',
 };
@@ -219,11 +455,12 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
     taglineBn: 'ব্লার্পল ও নাইট্রো গ্র্যাডিয়েন্ট সম্পূর্ণ সাইট ও প্রোফাইল প্যাক',
     unlockKey: 'tpl:discord-nitro-prism',
     siteTheme: {
+      ...DEFAULT_SITE_THEME,
       templateId: 'discord-nitro-prism',
       bgColor: '#0b0d18',
       surfaceColor: '#14172b',
       surfaceAltColor: '#1d223d',
-      accentColor: '#5865F2',
+      accentColor: '#5865f2',
       accentSecondaryColor: '#eb459e',
       accentTertiaryColor: '#9b59b6',
       textColor: '#f2f3f5',
@@ -232,10 +469,12 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
       radiusPreset: 'balanced',
       glowIntensity: 'hyper',
       ambienceEffect: 'aurora',
-      fontDisplay: 'Outfit',
+      fontDisplay: 'Space Grotesk',
+      fontBody: 'Plus Jakarta Sans',
+      glassBlur: 20,
     },
     discordProfilePatch: {
-      bannerGradientFrom: '#5865F2',
+      bannerGradientFrom: '#5865f2',
       bannerGradientTo: '#eb459e',
       cardPrimaryColor: '#18192c',
       cardAccentColor: '#3b1d4e',
@@ -251,6 +490,7 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
     taglineBn: 'অ্যাবিসাল ইনডিগো ও সোভেরেইন ভায়োলেট অরা থিম',
     unlockKey: 'tpl:shadow-monarch',
     siteTheme: {
+      ...DEFAULT_SITE_THEME,
       templateId: 'shadow-monarch',
       bgColor: '#04050d',
       surfaceColor: '#090c1c',
@@ -264,7 +504,8 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
       radiusPreset: 'sharp',
       glowIntensity: 'hyper',
       ambienceEffect: 'stars',
-      fontDisplay: 'Oswald',
+      fontDisplay: 'Chakra Petch',
+      fontBody: 'Plus Jakarta Sans',
     },
     discordProfilePatch: {
       bannerGradientFrom: '#1e1b4b',
@@ -283,6 +524,7 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
     taglineBn: 'ডার্ক ক্রিমসন ও কার্সড এনার্জি ডোমেইন প্যাক',
     unlockKey: 'tpl:cursed-domain',
     siteTheme: {
+      ...DEFAULT_SITE_THEME,
       templateId: 'cursed-domain',
       bgColor: '#09040a',
       surfaceColor: '#140812',
@@ -295,8 +537,9 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
       surfaceStyle: 'obsidian',
       radiusPreset: 'balanced',
       glowIntensity: 'vivid',
-      ambienceEffect: 'aurora',
-      fontDisplay: 'Outfit',
+      ambienceEffect: 'embers',
+      fontDisplay: 'Oswald',
+      fontBody: 'Poppins',
     },
     discordProfilePatch: {
       bannerGradientFrom: '#9f1239',
@@ -315,6 +558,7 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
     taglineBn: 'সফট সাকুরা পিঙ্ক ও টোয়াইলাইট প্লাম অ্যানিমেটেড থিম',
     unlockKey: 'tpl:sakura-tokyo-dusk',
     siteTheme: {
+      ...DEFAULT_SITE_THEME,
       templateId: 'sakura-tokyo-dusk',
       bgColor: '#120814',
       surfaceColor: '#1f1023',
@@ -329,6 +573,7 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
       glowIntensity: 'vivid',
       ambienceEffect: 'sakura',
       fontDisplay: 'Playfair Display',
+      fontBody: 'Poppins',
     },
     discordProfilePatch: {
       bannerGradientFrom: '#db2777',
@@ -347,6 +592,7 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
     taglineBn: 'সাইবার পাঙ্ক নিয়ন গ্রিড ও ফিউচারিস্টিক হাড থিম',
     unlockKey: 'tpl:cyberpunk-edgerunners',
     siteTheme: {
+      ...DEFAULT_SITE_THEME,
       templateId: 'cyberpunk-edgerunners',
       bgColor: '#05080f',
       surfaceColor: '#0b1220',
@@ -360,7 +606,8 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
       radiusPreset: 'sharp',
       glowIntensity: 'hyper',
       ambienceEffect: 'cybergrid',
-      fontDisplay: 'Oswald',
+      fontDisplay: 'Orbitron',
+      fontBody: 'Space Grotesk',
     },
     discordProfilePatch: {
       bannerGradientFrom: '#06b6d4',
@@ -379,6 +626,7 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
     taglineBn: 'চাঁদের আলোর নীল-সিলভার গ্লাস থিম',
     unlockKey: 'tpl:moonlight-hashira',
     siteTheme: {
+      ...DEFAULT_SITE_THEME,
       templateId: 'moonlight-hashira',
       bgColor: '#060a14',
       surfaceColor: '#0e1628',
@@ -391,8 +639,10 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
       surfaceStyle: 'glass',
       radiusPreset: 'balanced',
       glowIntensity: 'subtle',
-      ambienceEffect: 'stars',
-      fontDisplay: 'Plus Jakarta Sans',
+      ambienceEffect: 'rain',
+      fontDisplay: 'Cinzel',
+      fontBody: 'Plus Jakarta Sans',
+      glassBlur: 22,
     },
     discordProfilePatch: {
       bannerGradientFrom: '#0284c7',
@@ -411,6 +661,7 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
     taglineBn: 'ডংহুয়া এমারেল্ড ও জেড গ্রিন প্রিমিয়াম থিম',
     unlockKey: 'tpl:celestial-jade',
     siteTheme: {
+      ...DEFAULT_SITE_THEME,
       templateId: 'celestial-jade',
       bgColor: '#030b08',
       surfaceColor: '#071711',
@@ -424,7 +675,8 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
       radiusPreset: 'balanced',
       glowIntensity: 'vivid',
       ambienceEffect: 'aurora',
-      fontDisplay: 'Outfit',
+      fontDisplay: 'Syne',
+      fontBody: 'Montserrat',
     },
     discordProfilePatch: {
       bannerGradientFrom: '#059669',
@@ -443,6 +695,7 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
     taglineBn: 'লাল ও কালোর ইক্লিপ্স কনট্রাস্ট প্রোফাইল ও ইউআই প্যাক',
     unlockKey: 'tpl:akatsuki-eclipse',
     siteTheme: {
+      ...DEFAULT_SITE_THEME,
       templateId: 'akatsuki-eclipse',
       bgColor: '#070405',
       surfaceColor: '#12080a',
@@ -455,8 +708,9 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
       surfaceStyle: 'amoled',
       radiusPreset: 'balanced',
       glowIntensity: 'hyper',
-      ambienceEffect: 'none',
-      fontDisplay: 'Outfit',
+      ambienceEffect: 'embers',
+      fontDisplay: 'Bebas Neue',
+      fontBody: 'Rubik',
     },
     discordProfilePatch: {
       bannerGradientFrom: '#7f1d1d',
@@ -475,6 +729,7 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
     taglineBn: 'পিউর #000000 ব্ল্যাক ও গোল্ড প্রিমিয়াম থিম',
     unlockKey: 'tpl:amoled-pure-pitch',
     siteTheme: {
+      ...DEFAULT_SITE_THEME,
       templateId: 'amoled-pure-pitch',
       bgColor: '#000000',
       surfaceColor: '#08080a',
@@ -488,7 +743,8 @@ export const CUSTOMIZATION_TEMPLATES: CustomizationTemplate[] = [
       radiusPreset: 'sharp',
       glowIntensity: 'subtle',
       ambienceEffect: 'none',
-      fontDisplay: 'Plus Jakarta Sans',
+      fontDisplay: 'Montserrat',
+      fontBody: 'Plus Jakarta Sans',
     },
     discordProfilePatch: {
       bannerGradientFrom: '#78350f',

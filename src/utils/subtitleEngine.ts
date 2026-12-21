@@ -38,8 +38,29 @@ export const DEFAULT_SUBTITLE_PREFS: SubtitleStylePrefs = {
 };
 
 const SUB_PREFS_KEY = 'soraka_subtitle_prefs_v1';
-const SUB_CACHE_PREFIX = 'soraka_sub_cache_v1::';
+const SUB_SYNC_MAP_KEY = 'soraka_subtitle_sync_map_v1';
+const SUB_CACHE_PREFIX = 'soraka_sub_cache_v2::';
 const MAX_LOCAL_CACHE_ENTRIES = 16;
+const MAX_SYNC_MAP_ENTRIES = 60;
+
+export interface SubtitleSyncSetting {
+  offsetSec: number;
+  speedFactor: number; // 1.0 normal, e.g. 23.976/25 ≈ 0.95904, 25/23.976 ≈ 1.04271
+  updatedAtMs: number;
+}
+
+export const SUBTITLE_FPS_PRESETS: ReadonlyArray<{
+  id: string;
+  label: string;
+  labelBn: string;
+  speedFactor: number;
+}> = [
+  { id: '1.0', label: '1.00× (Normal)', labelBn: '1.00× (স্বাভাবিক)', speedFactor: 1.0 },
+  { id: '25-to-23976', label: '25 → 23.976 fps', labelBn: '25 → 23.976 fps (ধীরে)', speedFactor: 23.976 / 25 },
+  { id: '23976-to-25', label: '23.976 → 25 fps', labelBn: '23.976 → 25 fps (দ্রুত)', speedFactor: 25 / 23.976 },
+  { id: '24-to-23976', label: '24 → 23.976 fps', labelBn: '24 → 23.976 fps', speedFactor: 23.976 / 24 },
+  { id: '23976-to-24', label: '23.976 → 24 fps', labelBn: '23.976 → 24 fps', speedFactor: 24 / 23.976 },
+] as const;
 
 interface LanguageMeta {
   code: string;
@@ -226,12 +247,82 @@ function cleanSubtitleText(raw: string): string {
     .trim();
 }
 
+const ASS_NON_DIALOGUE_STYLE_RE =
+  /\b(sign|signs|karaoke|kara|kfx|romaji|kanji|credit|credits|title|note|notes|typeset|ts|logo|watermark|sfx|banner|caption_bg|screen|overlay|op|ed|opening|ending|lyric|lyrics|song|songs|eyecatch|next\s*ep|preview_bg|box|border|mask)\b/i;
+
+const ASS_VECTOR_DRAWING_RE = /\{\\p[1-9][^}]*\}[\s\S]*?(?:\{\\p0[^}]*\}|$)/gi;
+const RAW_VECTOR_PATH_RE = /^\s*m\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?(?:\s+[lbcs]\s+-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?)+)+\s*$/i;
+
+function isVectorGarbageText(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  if (RAW_VECTOR_PATH_RE.test(t)) return true;
+  if (/^m\s+-?\d+\s+-?\d+\s+[lb]/i.test(t) && t.length > 18) return true;
+  return false;
+}
+
+/**
+ * Cleans parsed subtitle cues to prevent rapid flashing / garbage sign spam:
+ * - Drops vector drawing commands and zero-duration glitches
+ * - Merges consecutive identical text cues (common in ASS fade/shake typesetting)
+ * - Deduplicates identical overlapping cues at the same timestamp
+ * - Filters extreme micro-cues (< 0.15s) that flicker faster than human vision
+ */
+export function sanitizeSubtitleCues(rawCues: SubtitleCue[]): SubtitleCue[] {
+  if (!Array.isArray(rawCues) || rawCues.length === 0) return [];
+  const valid = rawCues
+    .filter(
+      (c) =>
+        Number.isFinite(c?.start) &&
+        Number.isFinite(c?.end) &&
+        c.start >= 0 &&
+        c.end > c.start &&
+        typeof c.text === 'string' &&
+        !isVectorGarbageText(c.text)
+    )
+    .map((c) => ({
+      start: Math.max(0, c.start),
+      end: Math.min(c.end, c.start + 25), // cap runaway 5-min stuck credits/watermarks
+      text: c.text.trim(),
+    }))
+    .filter((c) => c.text.length > 0 && c.end - c.start >= 0.15)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  if (valid.length === 0) return [];
+
+  const merged: SubtitleCue[] = [];
+  for (const cue of valid) {
+    const normText = cue.text.replace(/\s+/g, ' ').trim().toLowerCase();
+    // Deduplicate against recent identical cues (frame-by-frame ASS fade/move copies)
+    let foundMatch = false;
+    for (let i = merged.length - 1; i >= Math.max(0, merged.length - 4); i -= 1) {
+      const prev = merged[i];
+      const prevNorm = prev.text.replace(/\s+/g, ' ').trim().toLowerCase();
+      if (prevNorm === normText && cue.start <= prev.end + 0.35) {
+        if (cue.end > prev.end) {
+          prev.end = cue.end;
+        }
+        foundMatch = true;
+        break;
+      }
+    }
+    if (!foundMatch) {
+      merged.push({ ...cue });
+    }
+  }
+
+  return merged;
+}
+
 export function parseAssSubtitles(raw: string): SubtitleCue[] {
   const lines = String(raw || '').replace(/^\uFEFF/, '').split(/\r?\n/);
-  const cues: SubtitleCue[] = [];
+  const dialogueCues: SubtitleCue[] = [];
+  const fallbackAllCues: SubtitleCue[] = [];
   let textFieldIndex = 9;
   let startFieldIndex = 1;
   let endFieldIndex = 2;
+  let styleFieldIndex = 3;
+  let effectFieldIndex = 8;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -242,9 +333,13 @@ export function parseAssSubtitles(raw: string): SubtitleCue[] {
         .map((c) => c.trim().toLowerCase());
       const sIdx = cols.indexOf('start');
       const eIdx = cols.indexOf('end');
+      const stIdx = cols.indexOf('style');
+      const efIdx = cols.indexOf('effect');
       const tIdx = cols.indexOf('text');
       if (sIdx >= 0) startFieldIndex = sIdx;
       if (eIdx >= 0) endFieldIndex = eIdx;
+      if (stIdx >= 0) styleFieldIndex = stIdx;
+      if (efIdx >= 0) effectFieldIndex = efIdx;
       if (tIdx >= 0) textFieldIndex = tIdx;
       continue;
     }
@@ -265,13 +360,33 @@ export function parseAssSubtitles(raw: string): SubtitleCue[] {
     if (fields.length <= Math.max(startFieldIndex, endFieldIndex, textFieldIndex)) continue;
     const start = parseTimestampToSeconds(fields[startFieldIndex]);
     const end = parseTimestampToSeconds(fields[endFieldIndex]);
-    const text = cleanSubtitleText(fields[textFieldIndex]);
-    if (start !== null && end !== null && end > start && text) {
-      cues.push({ start, end, text });
+    const styleName = fields[styleFieldIndex] || '';
+    const effectName = fields[effectFieldIndex] || '';
+    const rawTextField = String(fields[textFieldIndex] || '').replace(ASS_VECTOR_DRAWING_RE, '');
+    const text = cleanSubtitleText(rawTextField);
+    if (start === null || end === null || end <= start || !text || isVectorGarbageText(text)) {
+      continue;
+    }
+
+    const cue: SubtitleCue = { start, end, text };
+    fallbackAllCues.push(cue);
+
+    const isNonDialogue =
+      ASS_NON_DIALOGUE_STYLE_RE.test(styleName) ||
+      /\b(karaoke|fx|scroll|banner)\b/i.test(effectName) ||
+      /\{\\k[fo]?\d+/i.test(rawTextField); // karaoke syllable timing tags
+    if (!isNonDialogue) {
+      dialogueCues.push(cue);
     }
   }
 
-  return cues.sort((a, b) => a.start - b.start);
+  // Prefer filtered dialogue cues unless the entire file used custom style names matching the blocklist
+  const chosen =
+    dialogueCues.length >= 10 || dialogueCues.length >= Math.floor(fallbackAllCues.length * 0.4)
+      ? dialogueCues
+      : fallbackAllCues;
+
+  return sanitizeSubtitleCues(chosen);
 }
 
 export function parseSrtOrVttSubtitles(raw: string): SubtitleCue[] {
@@ -320,28 +435,183 @@ export function parseSrtOrVttSubtitles(raw: string): SubtitleCue[] {
     cues.push({ start, end, text });
   }
 
-  return cues.sort((a, b) => a.start - b.start);
+  return sanitizeSubtitleCues(cues);
 }
 
 export function findActiveSubtitleCues(
   cues: SubtitleCue[],
   currentTimeSeconds: number,
-  offsetSeconds = 0
+  offsetSeconds = 0,
+  speedFactor = 1.0,
+  maxLines = 2
 ): SubtitleCue[] {
   if (!Array.isArray(cues) || cues.length === 0) return [];
-  // Positive offset delays subtitles (+0.5s means cues appear 0.5s later, so effective lookup time is currentTime - offset)
-  const effectiveTime = currentTimeSeconds - offsetSeconds;
+  const safeSpeed = Number.isFinite(speedFactor) && speedFactor > 0.5 && speedFactor < 2.0 ? speedFactor : 1.0;
+  // Positive offset delays subtitles (+0.5s means cues appear 0.5s later -> lookup at currentTime - offset).
+  // Dividing by safeSpeed aligns cues when subtitle FPS differs from video FPS (e.g. 25fps subs on 23.976fps video).
+  const effectiveTime = (currentTimeSeconds - offsetSeconds) / safeSpeed;
   if (!Number.isFinite(effectiveTime) || effectiveTime < 0) return [];
 
   const active: SubtitleCue[] = [];
+  const seenText = new Set<string>();
   for (let i = 0; i < cues.length; i++) {
     const c = cues[i];
     if (c.start > effectiveTime) break;
     if (effectiveTime >= c.start && effectiveTime <= c.end) {
-      active.push(c);
+      const norm = c.text.replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!seenText.has(norm)) {
+        seenText.add(norm);
+        active.push(c);
+      }
     }
   }
+  if (maxLines > 0 && active.length > maxLines) {
+    // Keep the most recent cues so screen never floods with overlapping signs
+    return active.slice(-maxLines);
+  }
   return active;
+}
+
+export interface SubtitleSyncDiagnostic {
+  status: 'ok' | 'fps_mismatch' | 'cut_mismatch' | 'sparse_signs_only';
+  suggestedSpeedFactor?: number;
+  message?: string;
+  cueSpanSec: number;
+  cueCount: number;
+}
+
+export function diagnoseSubtitleSync(
+  cues: SubtitleCue[],
+  videoDurationSec: number
+): SubtitleSyncDiagnostic {
+  if (!Array.isArray(cues) || cues.length === 0) {
+    return { status: 'ok', cueSpanSec: 0, cueCount: 0 };
+  }
+  const cueSpanSec = Math.max(...cues.map((c) => c.end));
+  if (cues.length <= 22 && videoDurationSec >= 300) {
+    return {
+      status: 'sparse_signs_only',
+      cueSpanSec,
+      cueCount: cues.length,
+      message: 'This subtitle file looks like signs/forced-only (very few lines). Try picking another track.',
+    };
+  }
+  if (videoDurationSec >= 180 && cueSpanSec >= 180) {
+    const ratio = videoDurationSec / cueSpanSec;
+    // Detect classic 25fps <-> 23.976fps PAL/NTSC drift (~4.27%)
+    if (Math.abs(ratio - 23.976 / 25) < 0.015) {
+      return {
+        status: 'fps_mismatch',
+        suggestedSpeedFactor: 23.976 / 25,
+        cueSpanSec,
+        cueCount: cues.length,
+        message: 'Detected 25 → 23.976 fps speed drift. Tap Auto-Fit FPS to resync voice and text.',
+      };
+    }
+    if (Math.abs(ratio - 25 / 23.976) < 0.015) {
+      return {
+        status: 'fps_mismatch',
+        suggestedSpeedFactor: 25 / 23.976,
+        cueSpanSec,
+        cueCount: cues.length,
+        message: 'Detected 23.976 → 25 fps speed drift. Tap Auto-Fit FPS to resync voice and text.',
+      };
+    }
+    // Major cut mismatch (> 12% duration difference between video and subtitle file)
+    if (ratio < 0.88 || ratio > 1.14) {
+      return {
+        status: 'cut_mismatch',
+        cueSpanSec,
+        cueCount: cues.length,
+        message: 'Subtitle length differs significantly from this video cut (TV vs Blu-ray/OVA). Try another track.',
+      };
+    }
+  }
+  return { status: 'ok', cueSpanSec, cueCount: cues.length };
+}
+
+export function scoreSubtitleTrackForStreaming(track: {
+  title?: string;
+  fileName?: string;
+  releaseGroup?: string;
+  isBestMatch?: boolean;
+}): number {
+  const blob = `${track.fileName || ''} ${track.title || ''} ${track.releaseGroup || ''}`.toLowerCase();
+  let score = track.isBestMatch ? 30 : 0;
+  // Boost common streaming-synced anime release cuts
+  if (/\b(web[-_. ]?dl|web[-_. ]?rip|web|crunchyroll|cr|subsplease|erai[-_. ]?raws|nf|netflix|hidive|amzn|dsnp)\b/.test(blob)) {
+    score += 22;
+  }
+  if (/\b(1080p|720p|hevc|x264|x265)\b/.test(blob)) {
+    score += 6;
+  }
+  // Penalize signs-only, forced, commentary, or hearing-impaired/SDH tracks that break dialogue flow
+  if (/\b(forced|signs?\s*(?:only|&|and)\s*songs?|songs?\s*only|signs?\s*only|commentary|trailer|preview|sample)\b/.test(blob)) {
+    score -= 45;
+  }
+  if (/\b(sdh|hi|hearing[\s_-]?impaired)\b/.test(blob)) {
+    score -= 8;
+  }
+  return score;
+}
+
+export function loadSubtitleSyncSetting(seriesKey: string, storage?: Storage): SubtitleSyncSetting {
+  const store = storage || (typeof window !== 'undefined' ? window.localStorage : null);
+  const fallback: SubtitleSyncSetting = { offsetSec: 0, speedFactor: 1.0, updatedAtMs: 0 };
+  if (!store || !seriesKey) return fallback;
+  try {
+    const raw = store.getItem(SUB_SYNC_MAP_KEY);
+    if (!raw) return fallback;
+    const map = JSON.parse(raw);
+    const entry = map?.[seriesKey];
+    if (!entry) return fallback;
+    const offsetSec = Number.isFinite(entry.offsetSec)
+      ? Math.max(-180, Math.min(180, Math.round(entry.offsetSec * 10) / 10))
+      : 0;
+    const speedFactor =
+      Number.isFinite(entry.speedFactor) && entry.speedFactor > 0.5 && entry.speedFactor < 2.0
+        ? entry.speedFactor
+        : 1.0;
+    return { offsetSec, speedFactor, updatedAtMs: Number(entry.updatedAtMs) || 0 };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveSubtitleSyncSetting(
+  seriesKey: string,
+  offsetSec: number,
+  speedFactor = 1.0,
+  storage?: Storage
+): void {
+  const store = storage || (typeof window !== 'undefined' ? window.localStorage : null);
+  if (!store || !seriesKey) return;
+  try {
+    const raw = store.getItem(SUB_SYNC_MAP_KEY);
+    const map: Record<string, SubtitleSyncSetting> = raw ? JSON.parse(raw) || {} : {};
+    const safeOffset = Math.max(-180, Math.min(180, Math.round((Number(offsetSec) || 0) * 10) / 10));
+    const safeSpeed =
+      Number.isFinite(speedFactor) && speedFactor > 0.5 && speedFactor < 2.0 ? speedFactor : 1.0;
+    if (safeOffset === 0 && Math.abs(safeSpeed - 1.0) < 0.001) {
+      delete map[seriesKey];
+    } else {
+      map[seriesKey] = {
+        offsetSec: safeOffset,
+        speedFactor: safeSpeed,
+        updatedAtMs: Date.now(),
+      };
+    }
+    const keys = Object.keys(map);
+    if (keys.length > MAX_SYNC_MAP_ENTRIES) {
+      keys
+        .sort((a, b) => (map[a]?.updatedAtMs || 0) - (map[b]?.updatedAtMs || 0))
+        .slice(0, keys.length - MAX_SYNC_MAP_ENTRIES)
+        .forEach((k) => delete map[k]);
+    }
+    store.setItem(SUB_SYNC_MAP_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function formatSrtTimestamp(seconds: number): string {
@@ -354,11 +624,16 @@ function formatSrtTimestamp(seconds: number): string {
   return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
 }
 
-export function serializeCuesToSrt(cues: SubtitleCue[], offsetSeconds = 0): string {
+export function serializeCuesToSrt(
+  cues: SubtitleCue[],
+  offsetSeconds = 0,
+  speedFactor = 1.0
+): string {
+  const safeSpeed = Number.isFinite(speedFactor) && speedFactor > 0.5 && speedFactor < 2.0 ? speedFactor : 1.0;
   return cues
     .map((cue, idx) => {
-      const start = Math.max(0, cue.start + offsetSeconds);
-      const end = Math.max(start + 0.1, cue.end + offsetSeconds);
+      const start = Math.max(0, cue.start * safeSpeed + offsetSeconds);
+      const end = Math.max(start + 0.1, cue.end * safeSpeed + offsetSeconds);
       return `${idx + 1}\n${formatSrtTimestamp(start)} --> ${formatSrtTimestamp(end)}\n${cue.text}`;
     })
     .join('\n\n');
@@ -374,11 +649,16 @@ function formatVttTimestamp(seconds: number): string {
   return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
 }
 
-export function serializeCuesToVtt(cues: SubtitleCue[], offsetSeconds = 0): string {
+export function serializeCuesToVtt(
+  cues: SubtitleCue[],
+  offsetSeconds = 0,
+  speedFactor = 1.0
+): string {
+  const safeSpeed = Number.isFinite(speedFactor) && speedFactor > 0.5 && speedFactor < 2.0 ? speedFactor : 1.0;
   const body = cues
     .map((cue) => {
-      const start = Math.max(0, cue.start + offsetSeconds);
-      const end = Math.max(start + 0.1, cue.end + offsetSeconds);
+      const start = Math.max(0, cue.start * safeSpeed + offsetSeconds);
+      const end = Math.max(start + 0.1, cue.end * safeSpeed + offsetSeconds);
       return `${formatVttTimestamp(start)} --> ${formatVttTimestamp(end)}\n${cue.text}`;
     })
     .join('\n\n');

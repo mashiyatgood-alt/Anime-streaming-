@@ -1,13 +1,17 @@
 export type AuthGatedAction = 'watch' | 'read' | 'select' | 'library' | 'search';
 
+/**
+ * Guests can freely scroll, explore, and search the entire platform without any
+ * automatic pop-up timer. The Sign In / Create Account gate only appears when an
+ * unauthenticated user actively clicks an anime, movie, episode, manga, or library action.
+ */
 export function shouldShowAuthGate(
   user: unknown,
   hasInteracted: boolean,
-  elapsedSeconds: number
+  _elapsedSeconds = 0
 ): boolean {
   if (Boolean(user)) return false;
-  if (hasInteracted) return true;
-  return elapsedSeconds >= 4;
+  return Boolean(hasInteracted);
 }
 
 export function formatAuthGateReason(
@@ -19,11 +23,11 @@ export function formatAuthGateReason(
   if (locale === 'bn') {
     switch (action) {
       case 'watch':
-        return `"${title || 'এই এনিমে'}"${extraNumber ? ` পর্ব ${extraNumber}` : ''} দেখতে সাইন ইন বা সাইন আপ বাধ্যতামূলক।`;
+        return `"${title || 'এই এনিমে'}"${extraNumber ? ` পর্ব ${extraNumber}` : ''} দেখতে সাইন ইন বা অ্যাকাউন্ট তৈরি করা বাধ্যতামূলক।`;
       case 'read':
-        return `"${title || 'এই মাঙ্গা'}"${extraNumber ? ` চ্যাপ্টার ${extraNumber}` : ''} পড়তে সাইন ইন বা সাইন আপ বাধ্যতামূলক।`;
+        return `"${title || 'এই মাঙ্গা'}"${extraNumber ? ` চ্যাপ্টার ${extraNumber}` : ''} পড়তে সাইন ইন বা অ্যাকাউন্ট তৈরি করা বাধ্যতামূলক।`;
       case 'select':
-        return `"${title || 'কন্টেন্ট'}" দেখতে, পড়তে ও রিভিউ দেখতে সাইন ইন বা সাইন আপ করুন।`;
+        return `"${title || 'এই অ্যানিমে/মুভি'}" দেখতে সাইন ইন করুন অথবা নতুন অ্যাকাউন্ট তৈরি করুন।`;
       case 'library':
         return 'আপনার লাইব্রেরি ও বুকমার্ক ব্যবহার করতে সাইন ইন করুন।';
       case 'search':
@@ -33,11 +37,11 @@ export function formatAuthGateReason(
 
   switch (action) {
     case 'watch':
-      return `Sign in or sign up is required to stream "${title || 'anime'}"${extraNumber ? ` Episode ${extraNumber}` : ''} in HD.`;
+      return `Sign in or create an account to stream "${title || 'anime'}"${extraNumber ? ` Episode ${extraNumber}` : ''} in HD.`;
     case 'read':
-      return `Sign in or sign up is required to read "${title || 'manga'}"${extraNumber ? ` Chapter ${extraNumber}` : ''}.`;
+      return `Sign in or create an account to read "${title || 'manga'}"${extraNumber ? ` Chapter ${extraNumber}` : ''}.`;
     case 'select':
-      return `Sign in or sign up to stream, read, or review "${title || 'content'}".`;
+      return `Sign in or create an account to watch or read "${title || 'this title'}".`;
     case 'library':
       return 'Sign in to access your cloud library and saved bookmarks.';
     case 'search':

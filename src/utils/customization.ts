@@ -7,22 +7,48 @@ import {
   DEFAULT_USER_CUSTOMIZATION_STATE,
   PROFILE_BADGE_OPTIONS,
   PROFILE_EFFECT_OPTIONS,
+  UI_FONT_OPTIONS,
   type AdNetworkConfig,
   type AvatarDecorationId,
   type CustomizationTemplate,
   type DiscordProfileConfig,
   type ProfileBadgeId,
   type ProfileEffectId,
+  type SavedThemePreset,
   type SiteThemeConfig,
+  type UiFontFamily,
   type UserCustomizationState,
 } from '../data/customizationTemplates';
+import {
+  MAX_CUSTOM_AVATAR_URL_CHARS,
+  MAX_CUSTOM_BANNER_URL_CHARS,
+  fitProfileMediaToPayloadBudget,
+  mergeProfileMediaUrl,
+  sanitizeProfileMediaUrl,
+} from './profileMedia';
+import { isFrameBlockedStreamUrl } from './sankaMapper';
 
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+const VALID_FONT_SET = new Set<string>(UI_FONT_OPTIONS.map((f) => f.id));
+const FONT_OPTION_MAP = new Map<UiFontFamily, (typeof UI_FONT_OPTIONS)[number]>(
+  UI_FONT_OPTIONS.map((f) => [f.id, f])
+);
+const LOADED_GOOGLE_FONTS = new Set<string>(['Outfit', 'Plus Jakarta Sans', 'JetBrains Mono']);
 
 export function sanitizeHexColor(value: unknown, fallback: string): string {
   if (typeof value !== 'string') return fallback;
   const trimmed = value.trim();
   return HEX_COLOR_RE.test(trimmed) ? trimmed.toLowerCase() : fallback;
+}
+
+export function sanitizeWallpaperUrl(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 2000) return '';
+  if (/^https?:\/\//i.test(trimmed) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)) {
+    return trimmed;
+  }
+  return '';
 }
 
 export function hexToRgbTuple(hex: string): string {
@@ -31,6 +57,46 @@ export function hexToRgbTuple(hex: string): string {
   const g = parseInt(clean.slice(2, 4), 16);
   const b = parseInt(clean.slice(4, 6), 16);
   return `${r}, ${g}, ${b}`;
+}
+
+export function getFontCssStack(fontId: UiFontFamily, fallback: UiFontFamily = 'Outfit'): string {
+  return (
+    FONT_OPTION_MAP.get(fontId)?.cssStack ||
+    FONT_OPTION_MAP.get(fallback)?.cssStack ||
+    "'Outfit', system-ui, sans-serif"
+  );
+}
+
+export function loadGoogleFontFamily(fontId: UiFontFamily): void {
+  if (typeof document === 'undefined') return;
+  const option = FONT_OPTION_MAP.get(fontId);
+  if (!option || LOADED_GOOGLE_FONTS.has(option.id)) return;
+  const existing = document.querySelector(`link[data-soraka-font="${option.id}"]`);
+  if (existing) {
+    LOADED_GOOGLE_FONTS.add(option.id);
+    return;
+  }
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = `https://fonts.googleapis.com/css2?family=${option.googleFamilyParam}&display=swap`;
+  link.setAttribute('data-soraka-font', option.id);
+  document.head.appendChild(link);
+  LOADED_GOOGLE_FONTS.add(option.id);
+}
+
+export function hasCustomSiteThemePalette(theme: SiteThemeConfig): boolean {
+  const eq = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  return !(
+    eq(theme.bgColor, DEFAULT_SITE_THEME.bgColor) &&
+    eq(theme.surfaceColor, DEFAULT_SITE_THEME.surfaceColor) &&
+    eq(theme.surfaceAltColor, DEFAULT_SITE_THEME.surfaceAltColor) &&
+    eq(theme.accentColor, DEFAULT_SITE_THEME.accentColor) &&
+    eq(theme.accentSecondaryColor, DEFAULT_SITE_THEME.accentSecondaryColor) &&
+    eq(theme.accentTertiaryColor, DEFAULT_SITE_THEME.accentTertiaryColor) &&
+    eq(theme.textColor, DEFAULT_SITE_THEME.textColor) &&
+    eq(theme.mutedTextColor, DEFAULT_SITE_THEME.mutedTextColor) &&
+    !theme.customWallpaperUrl
+  );
 }
 
 export function resolveEffectiveThemeCssVars(
@@ -48,61 +114,193 @@ export function resolveEffectiveThemeCssVars(
       : theme.glowIntensity === 'hyper'
         ? '0.58'
         : '0.35';
-  const fontDisplayStack =
-    theme.fontDisplay === 'Oswald'
-      ? "'Oswald', 'Outfit', sans-serif"
-      : theme.fontDisplay === 'Playfair Display'
-        ? "'Playfair Display', Georgia, serif"
-        : theme.fontDisplay === 'Plus Jakarta Sans'
-          ? "'Plus Jakarta Sans', system-ui, sans-serif"
-          : "'Outfit', system-ui, sans-serif";
 
-  const accentRgb = hexToRgbTuple(theme.accentColor);
-  const accent2Rgb = hexToRgbTuple(theme.accentSecondaryColor);
-  const surfaceRgb = hexToRgbTuple(theme.surfaceColor);
+  const safeBg = sanitizeHexColor(theme.bgColor, DEFAULT_SITE_THEME.bgColor);
+  const safeSurface = sanitizeHexColor(theme.surfaceColor, DEFAULT_SITE_THEME.surfaceColor);
+  const safeSurface2 = sanitizeHexColor(theme.surfaceAltColor, DEFAULT_SITE_THEME.surfaceAltColor);
+  const safeAccent = sanitizeHexColor(theme.accentColor, DEFAULT_SITE_THEME.accentColor);
+  const safeAccent2 = sanitizeHexColor(
+    theme.accentSecondaryColor,
+    DEFAULT_SITE_THEME.accentSecondaryColor
+  );
+  const safeAccent3 = sanitizeHexColor(
+    theme.accentTertiaryColor,
+    DEFAULT_SITE_THEME.accentTertiaryColor
+  );
+  const safeText = sanitizeHexColor(theme.textColor, DEFAULT_SITE_THEME.textColor);
+  const safeMuted = sanitizeHexColor(theme.mutedTextColor, DEFAULT_SITE_THEME.mutedTextColor);
+
+  const fontDisplayStack = getFontCssStack(theme.fontDisplay, 'Outfit');
+  const fontBodyStack = getFontCssStack(theme.fontBody, 'Plus Jakarta Sans');
+  const glassBlurPx = `${Math.max(0, Math.min(32, Math.round(Number(theme.glassBlur ?? 14))))}px`;
+  const wallpaperBlurPx = `${Math.max(0, Math.min(24, Math.round(Number(theme.wallpaperBlur ?? 6))))}px`;
+  const wallpaperDimAlpha = String(
+    Math.max(0.2, Math.min(0.95, Number(theme.wallpaperDim ?? 72) / 100)).toFixed(2)
+  );
+  const eyeWarmthAlpha = String(
+    Math.max(0, Math.min(0.4, Number(theme.eyeComfortWarmth ?? 0) / 100)).toFixed(2)
+  );
 
   return {
-    '--soraka-bg': sanitizeHexColor(theme.bgColor, DEFAULT_SITE_THEME.bgColor),
-    '--soraka-surface': sanitizeHexColor(theme.surfaceColor, DEFAULT_SITE_THEME.surfaceColor),
-    '--soraka-surface-2': sanitizeHexColor(
-      theme.surfaceAltColor,
-      DEFAULT_SITE_THEME.surfaceAltColor
-    ),
-    '--soraka-surface-rgb': surfaceRgb,
-    '--soraka-accent': sanitizeHexColor(theme.accentColor, DEFAULT_SITE_THEME.accentColor),
-    '--soraka-accent-2': sanitizeHexColor(
-      theme.accentSecondaryColor,
-      DEFAULT_SITE_THEME.accentSecondaryColor
-    ),
-    '--soraka-accent-3': sanitizeHexColor(
-      theme.accentTertiaryColor,
-      DEFAULT_SITE_THEME.accentTertiaryColor
-    ),
-    '--soraka-accent-rgb': accentRgb,
-    '--soraka-accent-2-rgb': accent2Rgb,
-    '--soraka-text': sanitizeHexColor(theme.textColor, DEFAULT_SITE_THEME.textColor),
-    '--soraka-muted': sanitizeHexColor(
-      theme.mutedTextColor,
-      DEFAULT_SITE_THEME.mutedTextColor
-    ),
+    '--soraka-bg': safeBg,
+    '--soraka-bg-rgb': hexToRgbTuple(safeBg),
+    '--soraka-surface': safeSurface,
+    '--soraka-surface-2': safeSurface2,
+    '--soraka-surface-rgb': hexToRgbTuple(safeSurface),
+    '--soraka-surface-2-rgb': hexToRgbTuple(safeSurface2),
+    '--soraka-accent': safeAccent,
+    '--soraka-accent-2': safeAccent2,
+    '--soraka-accent-3': safeAccent3,
+    '--soraka-accent-rgb': hexToRgbTuple(safeAccent),
+    '--soraka-accent-2-rgb': hexToRgbTuple(safeAccent2),
+    '--soraka-accent-3-rgb': hexToRgbTuple(safeAccent3),
+    '--soraka-text': safeText,
+    '--soraka-muted': safeMuted,
     '--soraka-radius': radiusValue,
     '--soraka-glow-alpha': glowSpread,
-    '--color-soraka-dark': sanitizeHexColor(theme.bgColor, DEFAULT_SITE_THEME.bgColor),
-    '--color-soraka-card': sanitizeHexColor(theme.surfaceColor, DEFAULT_SITE_THEME.surfaceColor),
-    '--color-soraka-purple': sanitizeHexColor(
-      theme.accentColor,
-      DEFAULT_SITE_THEME.accentColor
-    ),
-    '--color-soraka-pink': sanitizeHexColor(
-      theme.accentSecondaryColor,
-      DEFAULT_SITE_THEME.accentSecondaryColor
-    ),
-    '--color-soraka-violet': sanitizeHexColor(
-      theme.accentTertiaryColor,
-      DEFAULT_SITE_THEME.accentTertiaryColor
-    ),
+    '--soraka-glass-blur': glassBlurPx,
+    '--soraka-wallpaper-blur': wallpaperBlurPx,
+    '--soraka-wallpaper-dim': wallpaperDimAlpha,
+    '--soraka-eye-warmth': eyeWarmthAlpha,
+    '--color-soraka-dark': safeBg,
+    '--color-soraka-card': safeSurface,
+    '--color-soraka-purple': safeAccent,
+    '--color-soraka-pink': safeAccent2,
+    '--color-soraka-violet': safeAccent3,
     '--font-display': fontDisplayStack,
+    '--font-sans': fontBodyStack,
   };
+}
+
+const SURPRISE_ANIME_PALETTES: Array<Partial<SiteThemeConfig>> = [
+  {
+    bgColor: '#040a0e',
+    surfaceColor: '#091620',
+    surfaceAltColor: '#102434',
+    accentColor: '#06b6d4',
+    accentSecondaryColor: '#38bdf8',
+    accentTertiaryColor: '#0284c7',
+    textColor: '#ecfeff',
+    mutedTextColor: '#94a3b8',
+    ambienceEffect: 'rain',
+    fontDisplay: 'Orbitron',
+    fontBody: 'Space Grotesk',
+    surfaceStyle: 'glass',
+  },
+  {
+    bgColor: '#0c0408',
+    surfaceColor: '#190811',
+    surfaceAltColor: '#280d1c',
+    accentColor: '#f43f5e',
+    accentSecondaryColor: '#fb7185',
+    accentTertiaryColor: '#be123c',
+    textColor: '#fff1f2',
+    mutedTextColor: '#fda4af',
+    ambienceEffect: 'embers',
+    fontDisplay: 'Bebas Neue',
+    fontBody: 'Poppins',
+    surfaceStyle: 'obsidian',
+  },
+  {
+    bgColor: '#030d09',
+    surfaceColor: '#071b13',
+    surfaceAltColor: '#0e2d20',
+    accentColor: '#10b981',
+    accentSecondaryColor: '#34d399',
+    accentTertiaryColor: '#059669',
+    textColor: '#ecfdf5',
+    mutedTextColor: '#a7f3d0',
+    ambienceEffect: 'aurora',
+    fontDisplay: 'Syne',
+    fontBody: 'Montserrat',
+    surfaceStyle: 'obsidian',
+  },
+  {
+    bgColor: '#0b0803',
+    surfaceColor: '#171106',
+    surfaceAltColor: '#261c0b',
+    accentColor: '#f59e0b',
+    accentSecondaryColor: '#fbbf24',
+    accentTertiaryColor: '#d97706',
+    textColor: '#fffbeb',
+    mutedTextColor: '#fcd34d',
+    ambienceEffect: 'stars',
+    fontDisplay: 'Cinzel',
+    fontBody: 'Plus Jakarta Sans',
+    surfaceStyle: 'midnight',
+  },
+  {
+    bgColor: '#070612',
+    surfaceColor: '#110e24',
+    surfaceAltColor: '#1b163a',
+    accentColor: '#818cf8',
+    accentSecondaryColor: '#c084fc',
+    accentTertiaryColor: '#4f46e5',
+    textColor: '#eef2ff',
+    mutedTextColor: '#c7d2fe',
+    ambienceEffect: 'cybergrid',
+    fontDisplay: 'Chakra Petch',
+    fontBody: 'Rubik',
+    surfaceStyle: 'glass',
+  },
+  {
+    bgColor: '#120711',
+    surfaceColor: '#210e20',
+    surfaceAltColor: '#311530',
+    accentColor: '#f472b6',
+    accentSecondaryColor: '#e879f9',
+    accentTertiaryColor: '#db2777',
+    textColor: '#fdf2f8',
+    mutedTextColor: '#f5d0fe',
+    ambienceEffect: 'sakura',
+    fontDisplay: 'Playfair Display',
+    fontBody: 'Poppins',
+    surfaceStyle: 'sakura-dusk',
+  },
+];
+
+export function generateRandomAnimeTheme(currentTheme?: SiteThemeConfig): SiteThemeConfig {
+  const candidates = SURPRISE_ANIME_PALETTES.filter(
+    (p) => !currentTheme || p.accentColor?.toLowerCase() !== currentTheme.accentColor.toLowerCase()
+  );
+  const pool = candidates.length > 0 ? candidates : SURPRISE_ANIME_PALETTES;
+  const picked = pool[Math.floor(Math.random() * pool.length)];
+  return {
+    ...DEFAULT_SITE_THEME,
+    ...(currentTheme || {}),
+    ...picked,
+    templateId: 'custom',
+  };
+}
+
+export function exportThemeConfigJson(theme: SiteThemeConfig): string {
+  return JSON.stringify(
+    {
+      format: 'soraka-theme-v2',
+      exportedAt: new Date().toISOString(),
+      siteTheme: theme,
+    },
+    null,
+    2
+  );
+}
+
+export function importThemeConfigJson(rawJson: string): SiteThemeConfig | null {
+  try {
+    const parsed = JSON.parse(rawJson);
+    const candidate =
+      parsed && typeof parsed === 'object' && parsed.siteTheme
+        ? parsed.siteTheme
+        : parsed;
+    if (!candidate || typeof candidate !== 'object') return null;
+    const sanitized = sanitizeCustomizationState({ siteTheme: candidate });
+    return {
+      ...sanitized.siteTheme,
+      templateId: 'custom',
+    };
+  } catch {
+    return null;
+  }
 }
 
 export const FREE_UNLOCK_KEYS = new Set<string>([
@@ -130,7 +328,8 @@ export function grantAdRewardUnlock(
 ): UserCustomizationState {
   const nextAdsWatched = (state.adsWatchedCount || 0) + 1;
   const unlockedSet = new Set<string>([...FREE_UNLOCK_KEYS, ...(state.unlockedItems || [])]);
-  if (itemKey && itemKey !== 'diy:custom-publish') {
+  const isMediaKey = itemKey.startsWith('ep:') || itemKey.startsWith('ch:');
+  if (itemKey && itemKey !== 'diy:custom-publish' && !isMediaKey) {
     unlockedSet.add(itemKey);
   }
   const badges = new Set<ProfileBadgeId>(state.discordProfile.badges || ['early-supporter']);
@@ -166,7 +365,14 @@ export function applyTemplateToCustomizationState(
 ): UserCustomizationState {
   return {
     ...state,
-    siteTheme: { ...template.siteTheme },
+    siteTheme: {
+      ...DEFAULT_SITE_THEME,
+      ...template.siteTheme,
+      // Keep user's accessibility preferences when switching palette templates
+      fontScale: state.siteTheme.fontScale || DEFAULT_SITE_THEME.fontScale,
+      eyeComfortWarmth: state.siteTheme.eyeComfortWarmth || 0,
+      reduceMotion: Boolean(state.siteTheme.reduceMotion),
+    },
     discordProfile: {
       ...state.discordProfile,
       ...template.discordProfilePatch,
@@ -175,27 +381,23 @@ export function applyTemplateToCustomizationState(
   };
 }
 
-export function sanitizeCustomizationState(
-  raw: unknown
-): UserCustomizationState {
-  const base = DEFAULT_USER_CUSTOMIZATION_STATE;
-  if (!raw || typeof raw !== 'object') return base;
-  const r = raw as Record<string, unknown>;
-  const rawTheme = (r.siteTheme && typeof r.siteTheme === 'object'
-    ? r.siteTheme
-    : {}) as Record<string, unknown>;
-  const rawDiscord = (r.discordProfile && typeof r.discordProfile === 'object'
-    ? r.discordProfile
-    : {}) as Record<string, unknown>;
-
+export function sanitizeSiteThemeConfig(raw: unknown): SiteThemeConfig {
+  const rawTheme = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const validSurface = new Set(['obsidian', 'glass', 'amoled', 'midnight', 'sakura-dusk']);
   const validRadius = new Set(['sharp', 'balanced', 'pill']);
   const validGlow = new Set(['subtle', 'vivid', 'hyper']);
-  const validAmbience = new Set(['none', 'aurora', 'stars', 'cybergrid', 'sakura']);
-  const validFont = new Set(['Outfit', 'Plus Jakarta Sans', 'Oswald', 'Playfair Display']);
-  const validStatus = new Set(['online', 'idle', 'dnd', 'invisible']);
+  const validAmbience = new Set(['none', 'aurora', 'stars', 'cybergrid', 'sakura', 'embers', 'rain']);
+  const validFontScale = new Set(['compact', 'normal', 'large']);
+  const validDensity = new Set(['compact', 'cozy', 'cinematic']);
+  const validNavbar = new Set(['floating', 'classic', 'minimal']);
 
-  const siteTheme: SiteThemeConfig = {
+  const clampInt = (val: unknown, min: number, max: number, fallback: number): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  };
+
+  return {
     templateId:
       typeof rawTheme.templateId === 'string' &&
       (rawTheme.templateId === 'custom' ||
@@ -231,10 +433,42 @@ export function sanitizeCustomizationState(
     ambienceEffect: validAmbience.has(String(rawTheme.ambienceEffect))
       ? (rawTheme.ambienceEffect as SiteThemeConfig['ambienceEffect'])
       : DEFAULT_SITE_THEME.ambienceEffect,
-    fontDisplay: validFont.has(String(rawTheme.fontDisplay))
-      ? (rawTheme.fontDisplay as SiteThemeConfig['fontDisplay'])
+    fontDisplay: VALID_FONT_SET.has(String(rawTheme.fontDisplay))
+      ? (rawTheme.fontDisplay as UiFontFamily)
       : DEFAULT_SITE_THEME.fontDisplay,
+    fontBody: VALID_FONT_SET.has(String(rawTheme.fontBody))
+      ? (rawTheme.fontBody as UiFontFamily)
+      : DEFAULT_SITE_THEME.fontBody,
+    fontScale: validFontScale.has(String(rawTheme.fontScale))
+      ? (rawTheme.fontScale as SiteThemeConfig['fontScale'])
+      : DEFAULT_SITE_THEME.fontScale,
+    cardDensity: validDensity.has(String(rawTheme.cardDensity))
+      ? (rawTheme.cardDensity as SiteThemeConfig['cardDensity'])
+      : DEFAULT_SITE_THEME.cardDensity,
+    navbarStyle: validNavbar.has(String(rawTheme.navbarStyle))
+      ? (rawTheme.navbarStyle as SiteThemeConfig['navbarStyle'])
+      : DEFAULT_SITE_THEME.navbarStyle,
+    glassBlur: clampInt(rawTheme.glassBlur, 0, 32, DEFAULT_SITE_THEME.glassBlur),
+    customWallpaperUrl: sanitizeWallpaperUrl(rawTheme.customWallpaperUrl),
+    wallpaperBlur: clampInt(rawTheme.wallpaperBlur, 0, 24, DEFAULT_SITE_THEME.wallpaperBlur),
+    wallpaperDim: clampInt(rawTheme.wallpaperDim, 20, 95, DEFAULT_SITE_THEME.wallpaperDim),
+    eyeComfortWarmth: clampInt(rawTheme.eyeComfortWarmth, 0, 40, DEFAULT_SITE_THEME.eyeComfortWarmth),
+    reduceMotion: Boolean(rawTheme.reduceMotion),
   };
+}
+
+export function sanitizeCustomizationState(
+  raw: unknown
+): UserCustomizationState {
+  const base = DEFAULT_USER_CUSTOMIZATION_STATE;
+  if (!raw || typeof raw !== 'object') return base;
+  const r = raw as Record<string, unknown>;
+  const rawDiscord = (r.discordProfile && typeof r.discordProfile === 'object'
+    ? r.discordProfile
+    : {}) as Record<string, unknown>;
+
+  const validStatus = new Set(['online', 'idle', 'dnd', 'invisible']);
+  const siteTheme = sanitizeSiteThemeConfig(r.siteTheme);
 
   const validDecorations = new Set(AVATAR_DECORATION_OPTIONS.map((d) => d.id));
   const validEffects = new Set(PROFILE_EFFECT_OPTIONS.map((e) => e.id));
@@ -275,6 +509,12 @@ export function sanitizeCustomizationState(
       ? (rawDiscord.profileEffect as ProfileEffectId)
       : DEFAULT_DISCORD_PROFILE.profileEffect,
     badges: (badgesRaw.length > 0 ? badgesRaw : ['early-supporter']) as ProfileBadgeId[],
+    ...(typeof rawDiscord.customPhotoUrl === 'string'
+      ? { customPhotoUrl: sanitizeProfileMediaUrl(rawDiscord.customPhotoUrl, MAX_CUSTOM_AVATAR_URL_CHARS) }
+      : {}),
+    ...(typeof rawDiscord.customBannerUrl === 'string'
+      ? { customBannerUrl: sanitizeProfileMediaUrl(rawDiscord.customBannerUrl, MAX_CUSTOM_BANNER_URL_CHARS) }
+      : {}),
   };
 
   const unlockedSet = new Set<string>(FREE_UNLOCK_KEYS);
@@ -286,14 +526,90 @@ export function sanitizeCustomizationState(
     }
   }
 
+  const savedPresets: SavedThemePreset[] = [];
+  if (Array.isArray(r.savedPresets)) {
+    for (const preset of r.savedPresets.slice(0, 16)) {
+      if (!preset || typeof preset !== 'object') continue;
+      const p = preset as Record<string, unknown>;
+      const id = typeof p.id === 'string' && p.id.trim() ? p.id.trim().slice(0, 48) : '';
+      const name = typeof p.name === 'string' && p.name.trim() ? p.name.trim().slice(0, 48) : '';
+      if (!id || !name) continue;
+      savedPresets.push({
+        id,
+        name,
+        createdAtMs: Number(p.createdAtMs) || Date.now(),
+        siteTheme: sanitizeSiteThemeConfig(p.siteTheme),
+      });
+    }
+  }
+
   return {
     siteTheme,
     discordProfile,
     unlockedItems: Array.from(unlockedSet),
+    savedPresets,
     adsWatchedCount: Math.max(0, Math.floor(Number(r.adsWatchedCount) || 0)),
     adCredits: Math.max(0, Math.floor(Number(r.adCredits) || 0)),
-    updatedAtMs: Number(r.updatedAtMs) || Date.now(),
+    updatedAtMs:
+      typeof r.updatedAtMs === 'number' && Number.isFinite(r.updatedAtMs) && r.updatedAtMs > 0
+        ? r.updatedAtMs
+        : Number(r.updatedAtMs) > 0
+          ? Number(r.updatedAtMs)
+          : 0,
   };
+}
+
+export const ACTIVE_DEVICE_CUSTOMIZATION_KEY = 'soraka_active_device_theme_v1';
+
+export function mergeCustomizationStates(
+  localState: UserCustomizationState,
+  remoteState: UserCustomizationState | null | undefined,
+  opts?: { preferRemoteWhenEqual?: boolean }
+): UserCustomizationState {
+  const cleanLocal = sanitizeCustomizationState(localState);
+  if (!remoteState) return cleanLocal;
+  const cleanRemote = sanitizeCustomizationState(remoteState);
+
+  const localTs = cleanLocal.updatedAtMs || 0;
+  const remoteTs = cleanRemote.updatedAtMs || 0;
+  const preferRemote =
+    remoteTs > localTs || (Boolean(opts?.preferRemoteWhenEqual) && remoteTs === localTs && remoteTs > 0);
+  const winner = preferRemote ? cleanRemote : cleanLocal;
+
+  const mergedUnlocked = Array.from(
+    new Set([...(cleanLocal.unlockedItems || []), ...(cleanRemote.unlockedItems || [])])
+  );
+  const presetMap = new Map<string, SavedThemePreset>();
+  const primaryPresets = (preferRemote ? cleanRemote.savedPresets : cleanLocal.savedPresets) || [];
+  const secondaryPresets = (preferRemote ? cleanLocal.savedPresets : cleanRemote.savedPresets) || [];
+  for (const preset of [...primaryPresets, ...secondaryPresets]) {
+    if (preset?.id && !presetMap.has(preset.id)) {
+      presetMap.set(preset.id, preset);
+    }
+  }
+
+  const winnerPhoto = winner.discordProfile.customPhotoUrl;
+  const loserPhoto = (preferRemote ? cleanLocal : cleanRemote).discordProfile.customPhotoUrl;
+  const winnerBanner = winner.discordProfile.customBannerUrl;
+  const loserBanner = (preferRemote ? cleanLocal : cleanRemote).discordProfile.customBannerUrl;
+  const mergedPhoto = mergeProfileMediaUrl(winnerPhoto, loserPhoto, MAX_CUSTOM_AVATAR_URL_CHARS);
+  const mergedBanner = mergeProfileMediaUrl(winnerBanner, loserBanner, MAX_CUSTOM_BANNER_URL_CHARS);
+
+  const mergedState: UserCustomizationState = {
+    ...winner,
+    discordProfile: {
+      ...winner.discordProfile,
+      ...(mergedPhoto !== undefined ? { customPhotoUrl: mergedPhoto } : {}),
+      ...(mergedBanner !== undefined ? { customBannerUrl: mergedBanner } : {}),
+    },
+    unlockedItems: mergedUnlocked,
+    savedPresets: Array.from(presetMap.values()).slice(0, 16),
+    adsWatchedCount: Math.max(cleanLocal.adsWatchedCount || 0, cleanRemote.adsWatchedCount || 0),
+    adCredits: Math.max(cleanLocal.adCredits || 0, cleanRemote.adCredits || 0),
+    updatedAtMs: Math.max(localTs, remoteTs),
+  };
+
+  return fitProfileMediaToPayloadBudget(mergedState);
 }
 
 export function computeAdRevenueEstimateUsd(
@@ -331,17 +647,21 @@ export function sanitizeAdNetworkConfig(raw: unknown): AdNetworkConfig {
 
   const rawEcpm = Number(r.ecpmUsd);
   const ecpmUsd = Number.isFinite(rawEcpm)
-    ? Math.max(0.1, Math.min(100, Number(rawEcpm.toFixed(2))))
+    ? Math.max(0, Math.min(100, Number(rawEcpm.toFixed(2))))
     : DEFAULT_AD_CONFIG.ecpmUsd;
 
   return {
     enabled: r.enabled !== false,
-    vipSkipsAds: Boolean(r.vipSkipsAds),
+    vipSkipsAds: true,
     countdownSeconds,
     ecpmUsd,
     adsensePublisherId: safePub,
     adsenseSlotId: safeSlot,
-    directAdUrl: safeHttpUrl(r.directAdUrl),
+    directAdUrl: (() => {
+      const u = safeHttpUrl(r.directAdUrl);
+      if (!u || isFrameBlockedStreamUrl(u)) return '';
+      return u;
+    })(),
     sponsorTitle:
       typeof r.sponsorTitle === 'string' && r.sponsorTitle.trim()
         ? r.sponsorTitle.trim().slice(0, 80)
